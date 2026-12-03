@@ -35,7 +35,8 @@ class IconParse(ModelParse):
         for run in ['00', '06', '12', '18']:
             try:
                 req = requests.get(f"{self.BASE_URL}{run}/", timeout=10)
-                if req.status_code != 200:
+                sc = getattr(req, "status_code", 200)
+                if isinstance(sc, int) and sc >= 400:
                     continue
                 soup = BeautifulSoup(req.content, "html.parser")
                 raw_date = None
@@ -45,7 +46,6 @@ class IconParse(ModelParse):
                         raw_date = str(tag.next_sibling)
                         break
                 if not raw_date:
-                    # Fallback: any directory link with a timestamp sibling
                     for tag in soup.find_all("a", href=True):
                         if tag["href"].endswith("/") and tag["href"] != "../" and tag.next_sibling:
                             cand = str(tag.next_sibling).strip()
@@ -54,10 +54,10 @@ class IconParse(ModelParse):
                                 break
                 if not raw_date:
                     continue
-                # Extract 'DD Mon YYYY HH:MM' cleanly even if size column follows
-                m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2})", raw_date)
+                m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2}(?::\d{2})?)", raw_date)
                 date_str = m_dt.group(1).replace("-", " ") if m_dt else raw_date.replace("-", " ").strip()
-                formatted_date = datetime.strptime(date_str, "%d %b %Y %H:%M").strftime("%Y%m%d")
+                dt_fmt = "%d %b %Y %H:%M:%S" if date_str.count(":") == 2 else "%d %b %Y %H:%M"
+                formatted_date = datetime.strptime(date_str, dt_fmt).strftime("%Y%m%d")
                 dates_and_runs[formatted_date].append(run)
             except Exception:
                 continue
@@ -67,8 +67,7 @@ class IconParse(ModelParse):
         for random_var in IconParse.RANDOM_VARS:
             try:
                 request = requests.get(f"{self.BASE_URL}{run}/{random_var}/", timeout=10)
-                if request.status_code != 200:
-                    continue
+                request.raise_for_status()
                 parser = BeautifulSoup(request.content, "html.parser")
                 found = False
                 for element in parser.find_all('a', href=True):
