@@ -8,6 +8,164 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+# Target regular lon-lat grid definitions matching CDO ICON grid descriptions
+ICON_GRIDS: dict[float, dict[str, float | int]] = {
+    0.125: {"xsize": 2879, "ysize": 1441, "xfirst": -180.0, "xinc": 0.125, "yfirst": -90.0, "yinc": 0.125},
+    0.25: {"xsize": 1440, "ysize": 721, "xfirst": -180.0, "xinc": 0.25, "yfirst": -90.0, "yinc": 0.25},
+}
+_ICON_KDTREE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_ICON_CACHE_DIR = Path.home() / ".metplot_cache" / "icon_grids"
+
+
+def _latlon_to_xyz(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
+    lat_r = np.deg2rad(lat_deg.astype(np.float32, copy=False))
+    lon_r = np.deg2rad(lon_deg.astype(np.float32, copy=False))
+    cos_lat = np.cos(lat_r)
+    return np.column_stack((cos_lat * np.cos(lon_r), cos_lat * np.sin(lon_r), np.sin(lat_r)))
+
+
+def _is_unstructured_dataset(ds: xr.Dataset) -> str | None:
+    """Return the 1D unstructured spatial dim name (e.g. 'values' or 'ncells') if present."""
+    for cand in ("values", "ncells", "cell"):
+        if cand in ds.dims and ds.sizes[cand] > 100:
+            return cand
+    return None
+
+
+def _fetch_dwd_icon_global_latlon(n_points: int) -> tuple[np.ndarray, np.ndarray]:
+    """Download (once) and disk-cache DWD ICON Global CLAT/CLON cell coordinates."""
+    import bz2
+    import re
+    import tempfile
+    import httpx
+
+    _ICON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = _ICON_CACHE_DIR / f"icon_global_{n_points}_latlon.npz"
+    if cache_file.exists():
+        npz = np.load(cache_file)
+        return npz["lat"], npz["lon"]
+
+    if n_points != 2949120:
+        raise ValueError(
+            f"Unstructured grid has {n_points} points with no embedded lat/lon coordinates "
+            f"(only ICON Global R03B07 with 2,949,120 points can be auto-fetched from DWD)."
+        )
+
+    def _download_coord(var_name: str) -> np.ndarray:
+        for run in ("00", "12", "06", "18"):
+            base = f"https://opendata.dwd.de/weather/nwp/icon/grib/{run}/{var_name}/"
+            resp = httpx.get(base, follow_redirects=True, timeout=30)
+            if not resp.is_success:
+                continue
+            matches = re.findall(
+                r'href="(icon_global_icosahedral_time-invariant_[^"]+\.grib2\.bz2)"',
+                resp.text,
+            )
+            if not matches:
+                continue
+            file_resp = httpx.get(base + matches[-1], follow_redirects=True, timeout=120)
+            if not file_resp.is_success:
+                continue
+            raw_grib = bz2.decompress(file_resp.content)
+            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                tf.write(raw_grib)
+                tmp_path = tf.name
+            try:
+                dsets = cfgrib.open_datasets(tmp_path, backend_kwargs={"indexpath": ""})
+                arr = np.asarray(next(iter(dsets[0].data_vars.values())).values, dtype=np.float32).ravel()
+                for d in dsets:
+                    d.close()
+                return arr
+            finally:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+        raise RuntimeError(f"Could not download DWD ICON {var_name.upper()} grid coordinates.")
+
+    lat = _download_coord("clat")
+    lon = _download_coord("clon")
+    np.savez_compressed(cache_file, lat=lat, lon=lon)
+    return lat, lon
+
+
+def regrid_unstructured_dataset(ds: xr.Dataset, resolution: float = 0.25) -> xr.Dataset:
+    """Regrid an unstructured ICON icosahedral dataset onto a regular lon-lat grid (0.125° or 0.25°)."""
+    spatial_dim = _is_unstructured_dataset(ds)
+    if spatial_dim is None:
+        return ds
+
+    from scipy.spatial import cKDTree
+
+    n_pts = int(ds.sizes[spatial_dim])
+    has_embedded = (
+        "latitude" in ds.coords
+        and "longitude" in ds.coords
+        and ds.coords["latitude"].dims == (spatial_dim,)
+        and ds.coords["longitude"].dims == (spatial_dim,)
+    )
+
+    res_key = 0.125 if resolution <= 0.18 else 0.25
+    grid = ICON_GRIDS[res_key]
+    full_lons = grid["xfirst"] + np.arange(grid["xsize"], dtype=np.float64) * grid["xinc"]
+    full_lats = grid["yfirst"] + np.arange(grid["ysize"], dtype=np.float64) * grid["yinc"]
+
+    if has_embedded:
+        src_lat = np.asarray(ds.coords["latitude"].values, dtype=np.float64)
+        src_lon = np.asarray(ds.coords["longitude"].values, dtype=np.float64)
+        src_lon_norm = ((src_lon + 180.0) % 360.0) - 180.0
+        lat_min, lat_max = float(np.nanmin(src_lat)), float(np.nanmax(src_lat))
+        lon_min, lon_max = float(np.nanmin(src_lon_norm)), float(np.nanmax(src_lon_norm))
+        tgt_lats = full_lats[(full_lats >= lat_min - res_key) & (full_lats <= lat_max + res_key)] if (lat_max - lat_min) < 170.0 else full_lats
+        tgt_lons = full_lons[(full_lons >= lon_min - res_key) & (full_lons <= lon_max + res_key)] if (lon_max - lon_min) < 350.0 else full_lons
+        cache_key = (n_pts, round(float(src_lat[0]), 4), round(float(src_lat[-1]), 4), round(float(src_lon_norm[0]), 4), res_key, tgt_lats.size, tgt_lons.size)
+        disk_idx_path = None
+    else:
+        tgt_lats = full_lats
+        tgt_lons = full_lons
+        cache_key = ("dwd_global", n_pts, res_key)
+        _ICON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tag = "0p125" if res_key == 0.125 else "0p25"
+        disk_idx_path = _ICON_CACHE_DIR / f"icon_idx_{n_pts}_{tag}.npy"
+
+    if cache_key in _ICON_KDTREE_CACHE:
+        idx_map, tgt_lats, tgt_lons = _ICON_KDTREE_CACHE[cache_key]
+    elif disk_idx_path is not None and disk_idx_path.exists():
+        idx_map = np.load(disk_idx_path)
+        _ICON_KDTREE_CACHE[cache_key] = (idx_map, tgt_lats, tgt_lons)
+    else:
+        if not has_embedded:
+            src_lat, src_lon = _fetch_dwd_icon_global_latlon(n_pts)
+            src_lon_norm = ((src_lon.astype(np.float64) + 180.0) % 360.0) - 180.0
+        src_xyz = _latlon_to_xyz(src_lat, src_lon_norm)
+        lon_2d, lat_2d = np.meshgrid(tgt_lons, tgt_lats)
+        tgt_xyz = _latlon_to_xyz(lat_2d.ravel(), lon_2d.ravel())
+        tree = cKDTree(src_xyz)
+        _, idx = tree.query(tgt_xyz, workers=-1)
+        idx_map = idx.astype(np.int32).reshape(tgt_lats.size, tgt_lons.size)
+        if disk_idx_path is not None:
+            np.save(disk_idx_path, idx_map)
+        _ICON_KDTREE_CACHE[cache_key] = (idx_map, tgt_lats, tgt_lons)
+
+    new_vars = {}
+    for vname, da in ds.data_vars.items():
+        if spatial_dim not in da.dims:
+            new_vars[vname] = da
+            continue
+        other_dims = [d for d in da.dims if d != spatial_dim]
+        da_ordered = da.transpose(*other_dims, spatial_dim)
+        arr = np.asarray(da_ordered.values)
+        regridded = arr[..., idx_map]
+        new_vars[vname] = (tuple(other_dims) + ("latitude", "longitude"), regridded, dict(da.attrs))
+
+    new_coords = {
+        k: v for k, v in ds.coords.items()
+        if spatial_dim not in v.dims and k not in ("latitude", "longitude")
+    }
+    new_coords["latitude"] = ("latitude", tgt_lats, {"units": "degrees_north", "standard_name": "latitude"})
+    new_coords["longitude"] = ("longitude", tgt_lons, {"units": "degrees_east", "standard_name": "longitude"})
+    return xr.Dataset(new_vars, coords=new_coords, attrs=dict(ds.attrs))
+
 
 def _promote_to_valid_time(ds: xr.Dataset) -> xr.Dataset:
     """Ensure a dataset has a 1D `valid_time` dimension"""
@@ -87,9 +245,10 @@ def consolidate_grib_datasets(datasets: list[xr.Dataset]) -> list[xr.Dataset]:
 class GribInterpolator:
     """Fill missing forecast steps (default: hourly) by linear interpolation. Writes NetCDF."""
 
-    def __init__(self, file_path: str | Path, freq: str = "1h"):
+    def __init__(self, file_path: str | Path, freq: str = "1h", icon_res: float = 0.125):
         self.file_path = Path(file_path)
         self.freq = freq
+        self.icon_res = icon_res
         self.datasets: list[xr.Dataset] = []
 
     def __enter__(self):
@@ -98,7 +257,8 @@ class GribInterpolator:
             str(self.file_path),
             backend_kwargs={"indexpath": ""},
         )
-        self.datasets = consolidate_grib_datasets(raw)
+        regridded = [regrid_unstructured_dataset(ds, resolution=self.icon_res) for ds in raw]
+        self.datasets = consolidate_grib_datasets(regridded)
         return self
 
     def __exit__(self, *exc):
@@ -124,12 +284,19 @@ class GribInterpolator:
             new_steps = pd.timedelta_range(ds.step.min().values, ds.step.max().values, freq=self.freq)
             ds = ds.drop_vars("valid_time", errors="ignore")  # stale coordinate, rebuilt below
             ds = ds.interp(step=new_steps, method="linear")
+            for v in ds.data_vars:
+                if np.issubdtype(ds[v].dtype, np.floating):
+                    ds[v] = ds[v].astype(np.float32)
             ds = ds.assign_coords(valid_time=ds.time + ds.step)  # real timestamps
             return ds.swap_dims({"step": "valid_time"})  # index by date instead of step
 
         # Already indexed by valid_time (e.g., consolidated mixed-interval precip)
         new_times = pd.date_range(ds.valid_time.min().values, ds.valid_time.max().values, freq=self.freq)
-        return ds.interp(valid_time=new_times, method="linear")
+        ds = ds.interp(valid_time=new_times, method="linear")
+        for v in ds.data_vars:
+            if np.issubdtype(ds[v].dtype, np.floating):
+                ds[v] = ds[v].astype(np.float32)
+        return ds
 
     def run(self) -> list[xr.Dataset]:
         consolidated = consolidate_grib_datasets(self.datasets)
@@ -159,3 +326,49 @@ class GribInterpolator:
             if t:
                 return t
         return f"group_{fallback}"
+
+
+def regrid_to_netcdf(
+    src_path: str | Path,
+    dst_nc: str | Path,
+    resolution: float = 0.125,
+    interp_freq: str | None = None,
+    grouped: bool = False,
+) -> Path:
+    """Regrid an unstructured ICON GRIB/NetCDF file to a regular lon-lat NetCDF (and optionally time-interpolate)."""
+    src = Path(src_path)
+    dst = Path(dst_nc)
+    ext = src.suffix.lower()
+
+    if ext in (".grib", ".grib2", ".grb", ".grb2"):
+        raw = cfgrib.open_datasets(str(src), backend_kwargs={"indexpath": ""})
+    else:
+        raw = [xr.open_dataset(str(src))]
+
+    try:
+        regridded = [regrid_unstructured_dataset(ds, resolution=resolution) for ds in raw]
+        datasets = consolidate_grib_datasets(regridded)
+        if interp_freq:
+            gi = GribInterpolator(src, freq=interp_freq, icon_res=resolution)
+            gi.datasets = datasets
+            datasets = gi.run()
+
+        if grouped:
+            for i, ds in enumerate(datasets):
+                level_type = GribInterpolator._level_name(ds, i)
+                ds.to_netcdf(dst, mode="w" if i == 0 else "a", group=level_type)
+        else:
+            try:
+                merged = xr.merge(datasets, compat="override", join="outer")
+                merged.to_netcdf(dst)
+            except Exception:
+                for i, ds in enumerate(datasets):
+                    level_type = GribInterpolator._level_name(ds, i)
+                    ds.to_netcdf(dst, mode="w" if i == 0 else "a", group=level_type)
+    finally:
+        for ds in raw:
+            try:
+                ds.close()
+            except Exception:
+                pass
+    return dst

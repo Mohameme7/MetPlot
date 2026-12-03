@@ -165,12 +165,12 @@ class GEMUSE(GEM, WeatherModel):
     def finalize(self, filename: str, sel: Selection) -> None:
         if not sel.subregion:
             return
-        cropped = filename.replace('.grib', '_Cropped.grib')
+        cropped = f"{filename}.cropped.tmp"
         crop_coords(filename, cropped,
                     sel.subregion[2], sel.subregion[3],
                     sel.subregion[1], sel.subregion[0])
-        if os.path.exists(filename):
-            os.remove(filename)
+        if os.path.exists(cropped):
+            os.replace(cropped, filename)
 
     def run_options(self) -> dict:
         return self.get_available_runs()

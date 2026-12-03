@@ -14,6 +14,7 @@ hiddenimports += collect_submodules('pyproj')
 hiddenimports += collect_submodules('nicegui')
 hiddenimports += collect_submodules('matplotlib.backends')
 hiddenimports += collect_submodules('cfgrib')
+hiddenimports += collect_submodules('websockets')
 hiddenimports += [
     'eccodes',
     'gribapi',
@@ -25,6 +26,19 @@ hiddenimports += [
     'PIL',
     'modeldownloads',
     'plotting_backend',
+    'presets_and_formulas',
+    'meteo_analysis',
+    'state',
+    'components',
+    'components.navbar',
+    'components.coords',
+    'pages',
+    'pages.home',
+    'pages.download',
+    'pages.plot',
+    'pages.analysis_dialogs',
+    'pages.process',
+    'pages.misc',
     'EventBus_Observers',
 ]
 

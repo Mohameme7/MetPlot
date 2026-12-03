@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>MetPlot WebGL Multi-Layer Map</title>
+<title>MetPlot Multi-Layer Map</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
@@ -15,6 +15,7 @@
   #map {
     position: absolute; inset: 0; width: 100%; height: 100%;
     background: #1a1d24;
+    z-index: 1;
   }
   #gl-canvas {
     position: absolute; top: 0; left: 0;
@@ -24,7 +25,7 @@
   #overlay-canvas {
     position: absolute; top: 0; left: 0;
     pointer-events: none;
-    z-index: 410;
+    z-index: 450;
   }
   #title-hud {
     position: absolute; top: 12px; left: 56px; z-index: 800;
@@ -92,9 +93,169 @@
     border-radius: 6px;
     font-size: 11px;
     pointer-events: none;
+    display: none;
+  }
+  .leaflet-control-attribution {
+    display: none !important;
   }
   .label-place-cursor {
     cursor: crosshair !important;
+  }
+  /* ---- Flexible Scrollable Panel Grid Overlay ---- */
+  #panel-grid-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    background: #0b1120;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #panel-grid-overlay.open {
+    display: flex;
+  }
+  #panel-grid-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 14px;
+    background: #18181b;
+    border-bottom: 1px solid #27272a;
+    flex-shrink: 0;
+  }
+  #panel-grid-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  #panel-grid-status {
+    font-size: 11px;
+    color: #94a3b8;
+    margin-left: 8px;
+  }
+  .pg-btn {
+    background: #27272a;
+    color: #f8fafc;
+    border: 1px solid #3f3f46;
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .pg-btn:hover { background: #3f3f46; }
+  .pg-btn.primary { background: #ef4444; border-color: #ef4444; }
+  .pg-btn.primary:hover { background: #dc2626; }
+  #panel-grid-scroll {
+    flex: 1;
+    overflow: auto;
+    padding: 12px;
+  }
+  #panel-grid-container {
+    display: grid;
+    gap: 10px;
+    align-items: start;
+  }
+  .pg-card {
+    background: #111827;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .pg-card-hdr {
+    padding: 4px 8px;
+    background: rgba(15, 23, 42, 0.92);
+    border-bottom: 1px solid #1e293b;
+    font-size: 11px;
+    font-weight: 600;
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pg-card canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: #0f172a;
+  }
+  #panel-grid-footer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: #18181b;
+    border-top: 1px solid #27272a;
+    flex-shrink: 0;
+  }
+  #colorbar-hud.pos-bottom-center {
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 14px;
+    top: auto;
+  }
+  #colorbar-hud.pos-top-right {
+    top: 14px;
+    bottom: auto;
+    right: 14px;
+    left: auto;
+  }
+  #colorbar-hud.pos-dock-bottom {
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 6px;
+    top: auto;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    padding: 4px 10px 2px 10px;
+  }
+  #watermark-hud {
+    display: none;
+    position: fixed;
+    left: 14px;
+    bottom: 42px;
+    z-index: 650;
+    pointer-events: none;
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.72);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+    letter-spacing: 0.5px;
+  }
+  #swipe-divider {
+    display: none;
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 3px;
+    background: #ef4444;
+    z-index: 800;
+    cursor: ew-resize;
+    box-shadow: 0 0 10px rgba(0, 0, 0, 0.7);
+  }
+  #swipe-divider::after {
+    content: '◀ ▶';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: #ef4444;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 6px 8px;
+    border-radius: 14px;
+    white-space: nowrap;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   }
 </style>
 </head>
@@ -102,13 +263,43 @@
 <div id="map"></div>
 <canvas id="gl-canvas"></canvas>
 <canvas id="overlay-canvas"></canvas>
+<div id="swipe-divider"></div>
+<div id="watermark-hud"></div>
+
+<div id="panel-grid-overlay">
+  <div id="panel-grid-header">
+    <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+      <span id="panel-grid-title">Panel Grid</span>
+      <span id="panel-grid-status"></span>
+    </div>
+    <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+      <button class="pg-btn" id="pg-zoom-out" title="Zoom out grid only (Ctrl+Wheel)">−</button>
+      <span id="pg-zoom-lbl" style="font-size:11px; color:#cbd5e1; min-width:38px; text-align:center;">100%</span>
+      <button class="pg-btn" id="pg-zoom-in" title="Zoom in grid only (Ctrl+Wheel)">+</button>
+      <button class="pg-btn" id="pg-fit-all" title="Fit all panels on one screen">Fit All</button>
+      <button class="pg-btn primary" id="pg-export-btn">Export PNG</button>
+      <button class="pg-btn" id="pg-export-vid-btn" style="background:#2563eb; border-color:#2563eb;">Export MP4/GIF</button>
+      <button class="pg-btn" id="pg-close-btn">Back to Map</button>
+    </div>
+  </div>
+  <div id="panel-grid-scroll">
+    <div id="panel-grid-container"></div>
+  </div>
+  <div id="panel-grid-footer" style="display:none;">
+    <span id="pg-cb-title" style="font-size:11px; color:#cbd5e1; font-weight:600;"></span>
+    <div style="display:flex; flex-direction:column; align-items:stretch;">
+      <canvas id="pg-cb-canvas" width="320" height="14" style="border-radius:3px; border:1px solid rgba(255,255,255,0.2);"></canvas>
+      <div id="pg-cb-ticks" style="display:flex; justify-content:space-between; font-size:10px; color:#cbd5e1; margin-top:2px;"></div>
+    </div>
+  </div>
+</div>
 
 <div id="title-hud">
   <div class="var-title" id="hud-var-title"></div>
   <div class="time-sub" id="hud-time-sub"></div>
 </div>
 
-<div id="hint-hud">Shift + Drag to select export region</div>
+<div id="hint-hud"></div>
 <div id="hover-hud">Move cursor over data to inspect values</div>
 
 <div id="colorbar-hud">
@@ -148,21 +339,349 @@
     center: [25, 20],
     zoom: 3,
     zoomControl: true,
+    attributionControl: false,
     preferCanvas: true,
     worldCopyJump: false,
   });
 
   let currentTileLayer = null;
+  let activeOverlayTiles = [];
+
+  // Crisp 60 FPS Vector Coastlines, Country Borders & Place Labels (Natural Earth 50m)
+  const vectorBorders = {
+    enabled: true,
+    showLabels: true,
+    color: '#111111',
+    width: 1.4,
+    coasts: [],   // [{ pts: [[lon, lat], ...], minLon, maxLon, minLat, maxLat }]
+    borders: [],
+    countries: [], // [[name, lon, lat], ...]
+    cities: [],    // [[name, lon, lat, rank], ...]
+  };
+
+  function prepBorderLines(rawLines) {
+    const out = [];
+    for (const pts of (rawLines || [])) {
+      let minLon = 999, maxLon = -999, minLat = 999, maxLat = -999;
+      for (let i = 0; i < pts.length; i++) {
+        const lo = pts[i][0], la = pts[i][1];
+        if (lo < minLon) minLon = lo;
+        if (lo > maxLon) maxLon = lo;
+        if (la < minLat) minLat = la;
+        if (la > maxLat) maxLat = la;
+      }
+      out.push({ pts, minLon, maxLon, minLat, maxLat });
+    }
+    return out;
+  }
+
+  fetch('/api/plot/borders')
+    .then(r => r.json())
+    .then(data => {
+      vectorBorders.coasts = prepBorderLines(data.coasts);
+      vectorBorders.borders = prepBorderLines(data.borders);
+      vectorBorders.countries = data.countries || [];
+      vectorBorders.cities = data.cities || [];
+      renderOverlay();
+    })
+    .catch(() => {});
+
+  // Crisp 60 FPS Ensemble Spaghetti Contours Overlay
+  const spaghettiState = {
+    enabled: false,
+    varKey: '',
+    isoValue: 5520,
+    levelIdx: 0,
+    dimIndices: {},
+    ensDim: '',
+    scale: 1.0,
+    offset: 0.0,
+    lastTimeIdx: -1,
+    data: null, // { members: [[[[lon,lat],...]]], mean: [...] }
+  };
+
+  async function refreshSpaghetti(force = false) {
+    if (!spaghettiState.enabled || !spaghettiState.varKey) {
+      spaghettiState.data = null;
+      renderOverlay();
+      return;
+    }
+    const ti = Math.max(0, Math.round(currentT));
+    if (!force && spaghettiState.lastTimeIdx === ti && spaghettiState.data) return;
+    spaghettiState.lastTimeIdx = ti;
+    try {
+      const qs = new URLSearchParams({
+        var_key: spaghettiState.varKey,
+        iso_value: String(spaghettiState.isoValue),
+        time_idx: String(ti),
+        level_idx: String(spaghettiState.levelIdx || 0),
+        dim_indices: JSON.stringify(spaghettiState.dimIndices || {}),
+        ens_dim: spaghettiState.ensDim || '',
+        scale: String(spaghettiState.scale ?? 1.0),
+        offset: String(spaghettiState.offset ?? 0.0),
+      });
+      const resp = await fetch(`/api/plot/spaghetti?${qs.toString()}`);
+      if (!resp.ok) return;
+      spaghettiState.data = await resp.json();
+      renderOverlay();
+    } catch (_) {}
+  }
+
+  function setSpaghettiConfig(cfg) {
+    if (!cfg || !cfg.enabled) {
+      spaghettiState.enabled = false;
+      spaghettiState.data = null;
+      renderOverlay();
+      return;
+    }
+    Object.assign(spaghettiState, cfg, { enabled: true, lastTimeIdx: -1 });
+    refreshSpaghetti(true);
+  }
+
+  function drawSpaghettiOverlay(ctx, W, H) {
+    if (!spaghettiState.enabled || !spaghettiState.data) return;
+    const isMerc = projState.mode === 'mercator';
+    const shifts = isMerc ? [-360, 0, 360] : [0];
+    const strokePoly = (pts) => {
+      if (!pts || pts.length < 2) return;
+      for (let si = 0; si < shifts.length; si++) {
+        const sh = shifts[si];
+        let started = false;
+        let prevX = 0, prevY = 0;
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i++) {
+          const p = projectLatLon(pts[i][1], pts[i][0] + sh, W, H);
+          if (!p) { started = false; continue; }
+          if (!started || Math.hypot(p[0] - prevX, p[1] - prevY) > 120) {
+            ctx.moveTo(p[0], p[1]);
+            started = true;
+          } else {
+            ctx.lineTo(p[0], p[1]);
+          }
+          prevX = p[0]; prevY = p[1];
+        }
+        ctx.stroke();
+      }
+    };
+
+    ctx.save();
+    const members = spaghettiState.data.members || [];
+    const nMem = Math.max(1, members.length);
+    ctx.lineWidth = 1.25;
+    for (let m = 0; m < members.length; m++) {
+      const hue = Math.round((m * 360) / nMem);
+      ctx.strokeStyle = `hsla(${hue}, 82%, 55%, 0.62)`;
+      for (const poly of members[m]) strokePoly(poly);
+    }
+    // Bold ensemble mean contour on top
+    const meanLines = spaghettiState.data.mean || [];
+    if (meanLines.length) {
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = (projState.theme === 'light' && projState.mode !== 'mercator')
+        ? 'rgba(255,255,255,0.9)' : 'rgba(0,0,0,0.9)';
+      for (const poly of meanLines) strokePoly(poly);
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = (projState.theme === 'light' && projState.mode !== 'mercator')
+        ? '#0f172a' : '#ffffff';
+      for (const poly of meanLines) strokePoly(poly);
+    }
+    ctx.restore();
+  }
+
+  // Air Parcel Trajectories Overlay (Forward / Backward RK4 tracks + live parcel dot)
+  let trajectories = [];
+
+  function setTrajectories(list) {
+    trajectories = Array.isArray(list) ? list : [];
+    renderOverlay();
+  }
+
+  function drawTrajectories(ctx, W, H) {
+    if (!trajectories.length) return;
+    const isMerc = projState.mode === 'mercator';
+    const shifts = isMerc ? [-360, 0, 360] : [0];
+    const isLight = (projState.theme === 'light' && !isMerc);
+
+    ctx.save();
+    for (const group of trajectories) {
+      const tracks = group.tracks || [];
+      for (const tr of tracks) {
+        const pts = tr.points || [];
+        if (pts.length < 2) continue;
+        const isFwd = tr.direction === 'forward';
+        const isPrimary = Boolean(tr.isPrimary);
+
+        for (let si = 0; si < shifts.length; si++) {
+          const sh = shifts[si];
+          // 1. Draw colored trajectory segments
+          for (let i = 0; i < pts.length - 1; i++) {
+            const p0 = projectLatLon(pts[i].lat, pts[i].lon + sh, W, H);
+            const p1 = projectLatLon(pts[i + 1].lat, pts[i + 1].lon + sh, W, H);
+            if (!p0 || !p1) continue;
+            if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 140) continue;
+            const frac = i / Math.max(1, pts.length - 1);
+            const hue = isFwd ? Math.round(190 - frac * 175) : Math.round(270 - frac * 80);
+            ctx.strokeStyle = isPrimary
+              ? `hsla(${hue}, 92%, ${isLight ? 42 : 58}%, 0.95)`
+              : `hsla(${hue}, 80%, ${isLight ? 48 : 62}%, 0.42)`;
+            ctx.lineWidth = isPrimary ? 3.0 : 1.4;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(p0[0], p0[1]);
+            ctx.lineTo(p1[0], p1[1]);
+            ctx.stroke();
+
+            // Subtle directional arrowhead every ~6 segments on primary track
+            if (isPrimary && i > 0 && i % 6 === 0) {
+              const ang = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
+              const mx = (p0[0] + p1[0]) * 0.5, my = (p0[1] + p1[1]) * 0.5;
+              const ah = 6.5;
+              ctx.beginPath();
+              ctx.moveTo(mx + Math.cos(ang) * ah, my + Math.sin(ang) * ah);
+              ctx.lineTo(mx + Math.cos(ang + 2.4) * ah, my + Math.sin(ang + 2.4) * ah);
+              ctx.lineTo(mx + Math.cos(ang - 2.4) * ah, my + Math.sin(ang - 2.4) * ah);
+              ctx.closePath();
+              ctx.fillStyle = ctx.strokeStyle;
+              ctx.fill();
+            }
+          }
+
+          if (!isPrimary) continue;
+
+          // 2. Day marker dots & labels (D0, D+1, D+2 / D-1, D-2...)
+          ctx.font = 'bold 10.5px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (let i = 0; i < pts.length; i++) {
+            const pt = pts[i];
+            if (!pt.isDayMark && i !== 0 && i !== pts.length - 1) continue;
+            const p = projectLatLon(pt.lat, pt.lon + sh, W, H);
+            if (!p) continue;
+            const isStart = (i === 0);
+            ctx.beginPath();
+            ctx.arc(p[0], p[1], isStart ? 5.5 : 4.2, 0, Math.PI * 2);
+            ctx.fillStyle = isStart ? '#ffffff' : (isFwd ? '#f97316' : '#a855f7');
+            ctx.fill();
+            ctx.lineWidth = 1.8;
+            ctx.strokeStyle = isStart ? '#ef4444' : '#0f172a';
+            ctx.stroke();
+
+            if (pt.isDayMark && pt.day !== 0) {
+              const lbl = pt.day > 0 ? `D+${pt.day}` : `D${pt.day}`;
+              const tw = ctx.measureText(lbl).width + 8;
+              const bx = p[0] - tw / 2, by = p[1] - 20;
+              ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.85)' : 'rgba(15, 23, 42, 0.90)';
+              ctx.beginPath();
+              ctx.roundRect(bx, by, tw, 15, 4);
+              ctx.fill();
+              ctx.fillStyle = '#f8fafc';
+              ctx.fillText(lbl, p[0], by + 7.5);
+            }
+          }
+
+          // 3. Live animated parcel dot interpolated at currentT
+          for (let i = 0; i < pts.length - 1; i++) {
+            const tA = pts[i].t, tB = pts[i + 1].t;
+            const loT = Math.min(tA, tB), hiT = Math.max(tA, tB);
+            if (currentT >= loT - 0.001 && currentT <= hiT + 0.001) {
+              const f = Math.abs(tB - tA) > 1e-6 ? (currentT - tA) / (tB - tA) : 0;
+              const la = pts[i].lat + (pts[i + 1].lat - pts[i].lat) * f;
+              let dlo = pts[i + 1].lon - pts[i].lon;
+              if (dlo > 180) dlo -= 360;
+              if (dlo < -180) dlo += 360;
+              const lo = pts[i].lon + dlo * f;
+              const p = projectLatLon(la, lo + sh, W, H);
+              if (p) {
+                ctx.beginPath();
+                ctx.arc(p[0], p[1], 7.5, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+                ctx.fill();
+                ctx.beginPath();
+                ctx.arc(p[0], p[1], 4.5, 0, Math.PI * 2);
+                ctx.fillStyle = '#ffffff';
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = '#ef4444';
+                ctx.stroke();
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function setVectorBorders(cfg) {
+    if (!cfg) return;
+    if (cfg.enabled !== undefined) vectorBorders.enabled = Boolean(cfg.enabled);
+    if (cfg.showLabels !== undefined) vectorBorders.showLabels = Boolean(cfg.showLabels);
+    if (cfg.color !== undefined) vectorBorders.color = String(cfg.color);
+    if (cfg.width !== undefined) vectorBorders.width = Math.max(0.5, Number(cfg.width) || 1.4);
+    renderOverlay();
+  }
+
   function setBasemap(key) {
     const cfg = BASEMAPS[key] || BASEMAPS.osm;
+    setBasemapConfig(cfg);
+  }
+
+  function setBasemapConfig(cfg) {
+    if (!cfg || !cfg.url) return;
     if (currentTileLayer) map.removeLayer(currentTileLayer);
     currentTileLayer = L.tileLayer(cfg.url, {
-      attribution: cfg.attr,
-      maxZoom: cfg.maxZoom,
+      attribution: '',
+      maxZoom: Number(cfg.maxZoom || 18),
+      opacity: Number(cfg.opacity ?? 1.0),
       crossOrigin: 'anonymous',
     }).addTo(map);
   }
+
+  function setTileOverlays(overlayCfgs) {
+    for (const tl of activeOverlayTiles) map.removeLayer(tl);
+    activeOverlayTiles = [];
+    if (!Array.isArray(overlayCfgs)) return;
+    for (const cfg of overlayCfgs) {
+      if (!cfg || !cfg.url) continue;
+      const tl = L.tileLayer(cfg.url, {
+        attribution: '',
+        maxZoom: Number(cfg.maxZoom || 18),
+        opacity: Number(cfg.opacity ?? 0.9),
+        crossOrigin: 'anonymous',
+      }).addTo(map);
+      activeOverlayTiles.push(tl);
+    }
+  }
   setBasemap('osm');
+
+  // ---------------- Swipe / Split-Screen Compare Divider ----------------
+  const swipeCfg = { enabled: false, leftId: null, rightId: null, pos: 0.5 };
+  const swipeDiv = document.getElementById('swipe-divider');
+  let draggingSwipe = false;
+
+  swipeDiv.addEventListener('mousedown', (e) => {
+    draggingSwipe = true;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!draggingSwipe) return;
+    const rect = document.getElementById('map').getBoundingClientRect();
+    swipeCfg.pos = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    swipeDiv.style.left = `${(swipeCfg.pos * 100).toFixed(2)}%`;
+    render();
+  });
+  window.addEventListener('mouseup', () => { draggingSwipe = false; });
+
+  function setSwipeCompare(cfg) {
+    swipeCfg.enabled = Boolean(cfg && cfg.enabled);
+    swipeCfg.leftId = cfg ? (cfg.leftId || null) : null;
+    swipeCfg.rightId = cfg ? (cfg.rightId || null) : null;
+    swipeDiv.style.display = swipeCfg.enabled ? 'block' : 'none';
+    swipeDiv.style.left = `${(swipeCfg.pos * 100).toFixed(2)}%`;
+    render();
+  }
 
   // ---------------- 2. Shift+Drag Box & Click-to-Place Label ----------------
   let regionRect = null;
@@ -175,19 +694,127 @@
   let pendingLabelColor = '#ffffff';
   let mapLabels = []; // [{ id, lat, lon, text, color, fontSize }]
 
+  // Analysis pick modes: null | 'meteogram' | 'skewt' | 'xsec'
+  let analysisPickMode = null;
+  let xsecStartLatLng = null;
+  let analysisOverlayGroup = L.layerGroup().addTo(map);
+
+  function clearAnalysisGraphics() {
+    analysisOverlayGroup.clearLayers();
+    xsecStartLatLng = null;
+  }
+
+  function setAnalysisPickMode(mode) {
+    analysisPickMode = mode || null;
+    xsecStartLatLng = null;
+    const mapEl = document.getElementById('map');
+    const hint = document.getElementById('hint-hud');
+    if (analysisPickMode === 'meteogram') {
+      labelPlaceMode = false;
+      mapEl.classList.add('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
+      hint.textContent = 'Click anywhere on map to open Point Meteogram / Ensemble Plume';
+      hint.style.color = '#38bdf8';
+      hint.style.display = 'block';
+    } else if (analysisPickMode === 'skewt') {
+      labelPlaceMode = false;
+      mapEl.classList.add('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
+      hint.textContent = 'Click anywhere on map to open Skew-T Log-P + Hodograph + STP/SHIP';
+      hint.style.color = '#facc15';
+      hint.style.display = 'block';
+    } else if (analysisPickMode === 'xsec') {
+      labelPlaceMode = false;
+      mapEl.classList.add('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
+      hint.textContent = 'Cross-Section: Click Point A, then click Point B on map';
+      hint.style.color = '#f87171';
+      hint.style.display = 'block';
+    } else if (analysisPickMode === 'trajectory') {
+      labelPlaceMode = false;
+      mapEl.classList.add('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
+      hint.textContent = 'Trajectory: Click anywhere on map to trace air parcel path';
+      hint.style.color = '#22d3ee';
+      hint.style.display = 'block';
+    } else {
+      mapEl.classList.remove('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'grab';
+      hint.textContent = '';
+      hint.style.display = 'none';
+    }
+  }
+
   const hudConfig = {
     customTitle: '',
     customSubtitle: '',
+    colorbarPos: 'bottom-right',
     showTitle: true,
     showColorbar: true,
+    showZoomControl: true,
+    showHoverHud: true,
   };
 
-  map.on('click', (e) => {
+  function applyColorbarDock() {
+    const dockBottom = (hudConfig.colorbarPos === 'dock-bottom') && hudConfig.showColorbar;
+    const mapEl = document.getElementById('map');
+    const hoverEl = document.getElementById('hover-hud');
+    if (mapEl) {
+      mapEl.style.height = dockBottom ? 'calc(100% - 64px)' : '100%';
+      mapEl.style.bottom = dockBottom ? '64px' : '0';
+    }
+    if (hoverEl) {
+      hoverEl.style.bottom = dockBottom ? '70px' : '14px';
+    }
+    if (dockBottom) {
+      document.body.style.background = _projBgColor();
+    }
+    map.invalidateSize({ animate: false });
+  }
+
+  function handleMapClickLatLon(lat, lon) {
+    lat = Number(lat.toFixed(4));
+    lon = Number(lon.toFixed(4));
+    if (analysisPickMode === 'meteogram' || analysisPickMode === 'skewt' || analysisPickMode === 'trajectory') {
+      const modeNow = analysisPickMode;
+      analysisOverlayGroup.clearLayers();
+      if (modeNow !== 'trajectory') {
+        L.circleMarker([lat, lon], {
+          radius: 6, color: '#ffffff', weight: 2, fillColor: modeNow === 'skewt' ? '#facc15' : '#38bdf8', fillOpacity: 0.95,
+        }).addTo(analysisOverlayGroup);
+      }
+      setAnalysisPickMode(null);
+      window.parent.postMessage({ type: 'metplot_point_picked', mode: modeNow, lat, lon }, '*');
+      return;
+    }
+    if (analysisPickMode === 'xsec') {
+      if (!xsecStartLatLng) {
+        xsecStartLatLng = [lat, lon];
+        analysisOverlayGroup.clearLayers();
+        L.circleMarker([lat, lon], {
+          radius: 6, color: '#ffffff', weight: 2, fillColor: '#ef4444', fillOpacity: 1,
+        }).bindTooltip('A', { permanent: true, direction: 'top' }).addTo(analysisOverlayGroup);
+        document.getElementById('hint-hud').textContent = `Point A (${lat.toFixed(2)}, ${lon.toFixed(2)}) set — now click Point B`;
+        renderOverlay();
+      } else {
+        const [lat1, lon1] = xsecStartLatLng;
+        L.circleMarker([lat, lon], {
+          radius: 6, color: '#ffffff', weight: 2, fillColor: '#ef4444', fillOpacity: 1,
+        }).bindTooltip('B', { permanent: true, direction: 'top' }).addTo(analysisOverlayGroup);
+        L.polyline([[lat1, lon1], [lat, lon]], {
+          color: '#ef4444', weight: 2.5, dashArray: '6,5',
+        }).addTo(analysisOverlayGroup);
+        setAnalysisPickMode(null);
+        renderOverlay();
+        window.parent.postMessage({ type: 'metplot_xsec_picked', lat1, lon1, lat2: lat, lon2: lon }, '*');
+      }
+      return;
+    }
     if (!labelPlaceMode) return;
     const lbl = {
       id: 'lbl_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
-      lat: Number(e.latlng.lat.toFixed(4)),
-      lon: Number(e.latlng.lng.toFixed(4)),
+      lat,
+      lon,
       text: pendingLabelText || 'Label',
       color: pendingLabelColor || '#ffffff',
       fontSize: 13,
@@ -195,6 +822,10 @@
     mapLabels.push(lbl);
     renderOverlay();
     window.parent.postMessage({ type: 'metplot_label_added', label: lbl }, '*');
+  }
+
+  map.on('click', (e) => {
+    handleMapClickLatLon(e.latlng.lat, e.latlng.lng);
   });
 
   map.on('mousedown', (e) => {
@@ -269,6 +900,8 @@
   uniform vec2 u_gridSize;
   uniform vec4 u_dataBounds;     // (lonMin, lonMax, latMin, latMax)
   uniform vec4 u_viewBounds;     // (lonMin, lonMax, mercTop, mercBot)
+  uniform int u_projMode;        // 0=mercator, 1=orthographic, 2=polar_north, 3=polar_south, 4=equirectangular
+  uniform vec4 u_projParams;     // (centerLonDeg, centerLatDeg, scale, aspect)
   uniform float u_vmin;
   uniform float u_vmax;
   uniform float u_opacity;
@@ -279,70 +912,94 @@
   uniform int u_clipOutOfRange;
   uniform int u_maskBelow;
   uniform float u_maskThreshold;
-  uniform int u_interpMode;      // 0=bilinear, 1=bicubic (Catmull-Rom 16-tap)
+  uniform int u_isUint16A;
+  uniform vec2 u_qRangeA;
+  uniform int u_isUint16B;
+  uniform vec2 u_qRangeB;
 
   const float PI = 3.141592653589793;
   const float SENTINEL = -1.0e20;
 
-  vec4 catmullRomWeights(float f) {
-    float f2 = f * f;
-    float f3 = f2 * f;
-    return vec4(
-      -0.5 * f3 + f2 - 0.5 * f,
-       1.5 * f3 - 2.5 * f2 + 1.0,
-      -1.5 * f3 + 2.0 * f2 + 0.5 * f,
-       0.5 * f3 - 0.5 * f2
-    );
+  float fetchRaw(sampler2D tex, ivec2 coord, int isU16, vec2 qRange, out bool ok) {
+    if (isU16 == 1) {
+      vec2 rg = texelFetch(tex, coord, 0).rg;
+      float q = floor(rg.r * 255.0 + 0.5) + floor(rg.g * 255.0 + 0.5) * 256.0;
+      if (q >= 65534.5) { ok = false; return 0.0; }
+      ok = true;
+      return mix(qRange.x, qRange.y, q / 65534.0);
+    }
+    float v = texelFetch(tex, coord, 0).r;
+    if (v < SENTINEL) { ok = false; return 0.0; }
+    ok = true;
+    return v;
   }
 
-  float sampleTex(sampler2D tex, vec2 normUV, out bool valid) {
+  float sampleTex(sampler2D tex, vec2 normUV, int isU16, vec2 qRange, out bool valid) {
     ivec2 maxC = ivec2(u_gridSize) - ivec2(1, 1);
     vec2 fc = normUV * (u_gridSize - 1.0);
     ivec2 i0 = clamp(ivec2(floor(fc)), ivec2(0, 0), maxC);
     ivec2 i1 = min(i0 + ivec2(1, 1), maxC);
     vec2 f = fract(fc);
 
-    float v00 = texelFetch(tex, i0, 0).r;
-    float v10 = texelFetch(tex, ivec2(i1.x, i0.y), 0).r;
-    float v01 = texelFetch(tex, ivec2(i0.x, i1.y), 0).r;
-    float v11 = texelFetch(tex, i1, 0).r;
+    bool ok00, ok10, ok01, ok11;
+    float v00 = fetchRaw(tex, i0, isU16, qRange, ok00);
+    float v10 = fetchRaw(tex, ivec2(i1.x, i0.y), isU16, qRange, ok10);
+    float v01 = fetchRaw(tex, ivec2(i0.x, i1.y), isU16, qRange, ok01);
+    float v11 = fetchRaw(tex, i1, isU16, qRange, ok11);
 
-    if (v00 < SENTINEL || v10 < SENTINEL || v01 < SENTINEL || v11 < SENTINEL) {
+    if (!ok00 || !ok10 || !ok01 || !ok11) {
       valid = false;
       return 0.0;
     }
     valid = true;
-    float bilin = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
-    if (u_interpMode == 0) {
-      return bilin;
-    }
-
-    // 16-tap Bicubic Catmull-Rom interpolation with NaN fallback & ringing clamp
-    vec4 wx = catmullRomWeights(f.x);
-    vec4 wy = catmullRomWeights(f.y);
-    float sum = 0.0;
-    for (int dy = -1; dy <= 2; dy++) {
-      int yy = clamp(i0.y + dy, 0, maxC.y);
-      float rowVal = 0.0;
-      for (int dx = -1; dx <= 2; dx++) {
-        int xx = clamp(i0.x + dx, 0, maxC.x);
-        float s = texelFetch(tex, ivec2(xx, yy), 0).r;
-        if (s < SENTINEL) {
-          return bilin; // fallback cleanly near coastline/NaN boundary
-        }
-        rowVal += s * wx[dx + 1];
-      }
-      sum += rowVal * wy[dy + 1];
-    }
-    float lo = min(min(v00, v10), min(v01, v11));
-    float hi = max(max(v00, v10), max(v01, v11));
-    return clamp(sum, lo, hi);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
   }
 
   void main() {
-    float lon = mix(u_viewBounds.x, u_viewBounds.y, v_uv.x);
-    float mercY = mix(u_viewBounds.z, u_viewBounds.w, v_uv.y);
-    float lat = degrees(2.0 * atan(exp(mercY)) - 0.5 * PI);
+    float lon = 0.0;
+    float lat = 0.0;
+
+    if (u_projMode == 0) {
+      lon = mix(u_viewBounds.x, u_viewBounds.y, v_uv.x);
+      float mercY = mix(u_viewBounds.z, u_viewBounds.w, v_uv.y);
+      lat = degrees(2.0 * atan(exp(mercY)) - 0.5 * PI);
+    } else {
+      float cLon = u_projParams.x;
+      float cLat = u_projParams.y;
+      float pScale = max(u_projParams.z, 0.05);
+      float aspect = max(u_projParams.w, 0.1);
+      vec2 p = vec2((v_uv.x * 2.0 - 1.0) * aspect, 1.0 - v_uv.y * 2.0) / pScale;
+
+      if (u_projMode == 1) {
+        // Orthographic 3D Globe
+        float rho = length(p);
+        if (rho > 1.0) discard;
+        float c = asin(clamp(rho, 0.0, 1.0));
+        float lat0 = radians(cLat);
+        float lon0 = radians(cLon);
+        float sinC = sin(c), cosC = cos(c);
+        lat = degrees(asin(clamp(cosC * sin(lat0) + (rho > 1e-6 ? (p.y * sinC * cos(lat0)) / rho : 0.0), -1.0, 1.0)));
+        lon = degrees(lon0 + atan(p.x * sinC, rho * cos(lat0) * cosC - p.y * sin(lat0) * sinC));
+      } else if (u_projMode == 2) {
+        // North Polar Stereographic
+        float rho = length(p);
+        if (rho > 1.15) discard;
+        lat = 90.0 - degrees(2.0 * atan(rho));
+        lon = cLon + degrees(atan(p.x, -p.y));
+      } else if (u_projMode == 3) {
+        // South Polar Stereographic
+        float rho = length(p);
+        if (rho > 1.15) discard;
+        lat = -90.0 + degrees(2.0 * atan(rho));
+        lon = cLon + degrees(atan(p.x, p.y));
+      } else {
+        // Equirectangular (Plate Carree)
+        lon = cLon + p.x * 90.0;
+        lat = cLat + p.y * 90.0;
+        if (lat < -90.0 || lat > 90.0) discard;
+      }
+      lon = mod(lon + 180.0, 360.0) - 180.0;
+    }
 
     float lonMin = u_dataBounds.x;
     float lonMax = u_dataBounds.y;
@@ -364,13 +1021,13 @@
     float v = (latMax - lat) / max(latMax - latMin, 1e-6);
 
     bool validA = false;
-    float valA = sampleTex(u_dataTexA, vec2(u, v), validA);
+    float valA = sampleTex(u_dataTexA, vec2(u, v), u_isUint16A, u_qRangeA, validA);
     if (!validA) discard;
 
     float val = valA;
     if (u_blend > 0.0005) {
       bool validB = false;
-      float valB = sampleTex(u_dataTexB, vec2(u, v), validB);
+      float valB = sampleTex(u_dataTexB, vec2(u, v), u_isUint16B, u_qRangeB, validB);
       if (validB) val = mix(valA, valB, u_blend);
     }
 
@@ -461,10 +1118,11 @@
 
     const uNames = [
       'u_dataTexA', 'u_dataTexB', 'u_cmapTex', 'u_blend', 'u_scale', 'u_offset',
-      'u_gridSize', 'u_dataBounds', 'u_viewBounds',
+      'u_gridSize', 'u_dataBounds', 'u_viewBounds', 'u_projMode', 'u_projParams',
       'u_vmin', 'u_vmax', 'u_opacity', 'u_mode', 'u_contourLevels',
       'u_lineWidth', 'u_lineColor', 'u_clipOutOfRange',
-      'u_maskBelow', 'u_maskThreshold', 'u_interpMode',
+      'u_maskBelow', 'u_maskThreshold',
+      'u_isUint16A', 'u_qRangeA', 'u_isUint16B', 'u_qRangeB',
     ];
     for (const n of uNames) uniforms[n] = gl.getUniformLocation(program, n);
     gl.uniform1i(uniforms.u_dataTexA, 0);
@@ -483,14 +1141,256 @@
   let currentT = 0.0;
   let currentTimeLabel = '';
 
-  // WebGL Upscaling & Interpolation Quality (SSAA + Bicubic Catmull-Rom)
+  // Display options
   const renderQuality = {
-    renderScale: 2.0,  // 2x supersampling by default (4x pixel density)
-    interpMode: 1,     // 1 = 16-tap Bicubic Catmull-Rom, 0 = 4-tap Bilinear
+    blendMode: 'normal',
   };
+  canvas.style.mixBlendMode = renderQuality.blendMode;
+
+  // ---------------- Multi-Projection Engine (Mercator / Orthographic / Polar N & S / Equirectangular) ----------------
+  const PROJ_MODES = { mercator: 0, orthographic: 1, polar_north: 2, polar_south: 3, equirectangular: 4 };
+  const projState = { mode: 'mercator', centerLon: 20, centerLat: 30, scale: 0.90, theme: 'dark' };
+  let projDragging = false;
+  let projDragStart = null;
+
+  function _projBgColor() {
+    if (projState.mode === 'mercator') return '#0f1117';
+    return projState.theme === 'light' ? '#f8fafc' : '#060b16';
+  }
+
+  function setCanvasTheme(theme) {
+    projState.theme = (theme === 'light') ? 'light' : 'dark';
+    const isLight = projState.theme === 'light';
+    if (projState.mode !== 'mercator') {
+      document.body.style.background = _projBgColor();
+    }
+    const titleHud = document.getElementById('title-hud');
+    const cbHud = document.getElementById('colorbar-hud');
+    if (titleHud) {
+      titleHud.style.background = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(18, 18, 24, 0.84)';
+      titleHud.style.color = isLight ? '#0f172a' : '#f3f4f6';
+      titleHud.style.borderColor = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.14)';
+      const subEl = document.getElementById('hud-time-sub');
+      if (subEl) subEl.style.color = isLight ? '#475569' : '#cbd5e1';
+    }
+    if (cbHud) {
+      cbHud.style.background = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.84)';
+      cbHud.style.color = isLight ? '#0f172a' : '#f3f4f6';
+      cbHud.style.borderColor = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.14)';
+      const tEl = document.getElementById('colorbar-title');
+      if (tEl) tEl.style.color = isLight ? '#0f172a' : '#e2e8f0';
+      const ticksEl = document.getElementById('colorbar-ticks');
+      if (ticksEl) ticksEl.style.color = isLight ? '#334155' : '#cbd5e1';
+    }
+    render();
+  }
+
+  function setProjection(cfg) {
+    if (!cfg) return;
+    if (cfg.mode && cfg.mode in PROJ_MODES) projState.mode = cfg.mode;
+    if (cfg.centerLon !== undefined) projState.centerLon = Number(cfg.centerLon);
+    if (cfg.centerLat !== undefined) projState.centerLat = Math.max(-89, Math.min(89, Number(cfg.centerLat)));
+    if (cfg.scale !== undefined) projState.scale = Math.max(0.25, Math.min(8.0, Number(cfg.scale)));
+
+    const isMerc = projState.mode === 'mercator';
+    const mapEl = document.getElementById('map');
+    mapEl.style.visibility = isMerc ? 'visible' : 'hidden';
+    const titleHud = document.getElementById('title-hud');
+    if (titleHud) titleHud.style.left = (isMerc && hudConfig.showZoomControl) ? '56px' : '14px';
+    document.body.style.background = _projBgColor();
+    applyColorbarDock();
+    canvas.style.pointerEvents = isMerc ? 'none' : 'auto';
+    canvas.style.cursor = isMerc ? '' : 'grab';
+    if (cfg.reset) {
+      projState.centerLon = 20;
+      projState.centerLat = (projState.mode === 'polar_south') ? -90 : (projState.mode === 'polar_north' ? 90 : 30);
+      projState.scale = (projState.mode === 'equirectangular') ? 0.50 : 0.82;
+    }
+    render();
+  }
+
+  // Interactive drag-to-rotate & wheel-to-zoom for non-Mercator projections
+  canvas.addEventListener('mousedown', (e) => {
+    if (projState.mode === 'mercator' || e.button !== 0) return;
+    projDragging = true;
+    projDragStart = { x: e.clientX, y: e.clientY, lon: projState.centerLon, lat: projState.centerLat };
+    canvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (projState.mode !== 'mercator') {
+      const rect = canvas.getBoundingClientRect();
+      const ll = unprojectXY(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      if (ll) updateHoverReadout({ lat: ll[0], lng: ll[1] });
+    }
+    if (!projDragging || !projDragStart) return;
+    const dx = e.clientX - projDragStart.x;
+    const dy = e.clientY - projDragStart.y;
+    const sens = 0.35 / Math.max(0.3, projState.scale);
+    projState.centerLon = ((projDragStart.lon - dx * sens) + 540) % 360 - 180;
+    if (projState.mode !== 'polar_north' && projState.mode !== 'polar_south') {
+      projState.centerLat = Math.max(-85, Math.min(85, projDragStart.lat + dy * sens));
+    }
+    render();
+    notifyParentCamera();
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (projDragging) {
+      const moved = projDragStart ? Math.hypot(e.clientX - projDragStart.x, e.clientY - projDragStart.y) : 99;
+      projDragging = false;
+      projDragStart = null;
+      if (projState.mode !== 'mercator') {
+        canvas.style.cursor = (analysisPickMode || labelPlaceMode) ? 'crosshair' : 'grab';
+        // Treat stationary click (< 5px movement) as map click for Skew-T / Meteogram / Cross-Sec / Pins!
+        if (moved < 5 && (analysisPickMode || labelPlaceMode)) {
+          const rect = canvas.getBoundingClientRect();
+          const ll = unprojectXY(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+          if (ll) handleMapClickLatLon(ll[0], ll[1]);
+        }
+      }
+    }
+  });
+  canvas.addEventListener('wheel', (e) => {
+    if (projState.mode === 'mercator') return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    projState.scale = Math.max(0.25, Math.min(8.0, projState.scale * factor));
+    render();
+    notifyParentCamera();
+  }, { passive: false });
+
+  let syncingCamera = false;
+  function notifyParentCamera() {
+    if (syncingCamera) return;
+    if (projState.mode === 'mercator') {
+      const c = map.getCenter();
+      window.parent.postMessage({
+        type: 'metplot_camera_sync',
+        mode: 'mercator',
+        lat: c.lat,
+        lng: c.lng,
+        zoom: map.getZoom(),
+      }, '*');
+    } else {
+      window.parent.postMessage({
+        type: 'metplot_camera_sync',
+        mode: projState.mode,
+        centerLon: projState.centerLon,
+        centerLat: projState.centerLat,
+        scale: projState.scale,
+      }, '*');
+    }
+  }
+  function applyCameraSync(cam) {
+    if (!cam) return;
+    syncingCamera = true;
+    try {
+      if (cam.mode === 'mercator' && projState.mode === 'mercator') {
+        map.setView([cam.lat, cam.lng], cam.zoom, { animate: false });
+      } else if (cam.mode !== 'mercator' && projState.mode !== 'mercator') {
+        if (cam.centerLon !== undefined) projState.centerLon = Number(cam.centerLon);
+        if (projState.mode !== 'polar_north' && projState.mode !== 'polar_south' && cam.centerLat !== undefined) {
+          projState.centerLat = Number(cam.centerLat);
+        }
+        if (cam.scale !== undefined) projState.scale = Number(cam.scale);
+        render();
+      }
+    } finally {
+      setTimeout(() => { syncingCamera = false; }, 20);
+    }
+  }
+
+  function projectLatLon(lat, lon, W, H) {
+    if (projState.mode === 'mercator') {
+      const pt = map.latLngToContainerPoint([lat, lon]);
+      return [pt.x, pt.y];
+    }
+    const aspect = W / Math.max(1, H);
+    const sc = projState.scale;
+    const DEG = Math.PI / 180;
+    let px = 0, py = 0;
+
+    if (projState.mode === 'orthographic') {
+      const phi = lat * DEG, lam = lon * DEG;
+      const phi0 = projState.centerLat * DEG, lam0 = projState.centerLon * DEG;
+      const cosC = Math.sin(phi0) * Math.sin(phi) + Math.cos(phi0) * Math.cos(phi) * Math.cos(lam - lam0);
+      if (cosC < 0) return null; // far side of globe
+      px = Math.cos(phi) * Math.sin(lam - lam0);
+      py = Math.cos(phi0) * Math.sin(phi) - Math.sin(phi0) * Math.cos(phi) * Math.cos(lam - lam0);
+    } else if (projState.mode === 'polar_north') {
+      if (lat < -15) return null;
+      const rho = Math.tan((90 - lat) * DEG * 0.5);
+      if (rho > 1.18) return null;
+      const dlon = (lon - projState.centerLon) * DEG;
+      px = rho * Math.sin(dlon);
+      py = -rho * Math.cos(dlon);
+    } else if (projState.mode === 'polar_south') {
+      if (lat > 15) return null;
+      const rho = Math.tan((90 + lat) * DEG * 0.5);
+      if (rho > 1.18) return null;
+      const dlon = (lon - projState.centerLon) * DEG;
+      px = rho * Math.sin(dlon);
+      py = rho * Math.cos(dlon);
+    } else {
+      // Equirectangular
+      let dlon = ((lon - projState.centerLon) + 540) % 360 - 180;
+      px = dlon / 90.0;
+      py = (lat - projState.centerLat) / 90.0;
+    }
+
+    const u = ((px * sc) / aspect + 1.0) * 0.5;
+    const v = (1.0 - py * sc) * 0.5;
+    return [u * W, v * H];
+  }
+
+  function unprojectXY(screenX, screenY, W, H) {
+    if (projState.mode === 'mercator') {
+      const ll = map.containerPointToLatLng([screenX, screenY]);
+      return [ll.lat, ll.lng];
+    }
+    const aspect = W / Math.max(1, H);
+    const sc = Math.max(0.05, projState.scale);
+    const u = screenX / Math.max(1, W);
+    const v = screenY / Math.max(1, H);
+    const px = ((u * 2.0 - 1.0) * aspect) / sc;
+    const py = (1.0 - v * 2.0) / sc;
+    const RAD2DEG = 180 / Math.PI;
+    const DEG = Math.PI / 180;
+
+    if (projState.mode === 'orthographic') {
+      const rho = Math.hypot(px, py);
+      if (rho > 1.0) return null;
+      const c = Math.asin(Math.min(1.0, rho));
+      const lat0 = projState.centerLat * DEG, lon0 = projState.centerLon * DEG;
+      const sinC = Math.sin(c), cosC = Math.cos(c);
+      const lat = Math.asin(Math.max(-1, Math.min(1, cosC * Math.sin(lat0) + (rho > 1e-6 ? (py * sinC * Math.cos(lat0)) / rho : 0)))) * RAD2DEG;
+      let lon = (lon0 + Math.atan2(px * sinC, rho * Math.cos(lat0) * cosC - py * Math.sin(lat0) * sinC)) * RAD2DEG;
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;
+      return [lat, lon];
+    } else if (projState.mode === 'polar_north') {
+      const rho = Math.hypot(px, py);
+      if (rho > 1.15) return null;
+      const lat = 90.0 - 2.0 * Math.atan(rho) * RAD2DEG;
+      let lon = projState.centerLon + Math.atan2(px, -py) * RAD2DEG;
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;
+      return [lat, lon];
+    } else if (projState.mode === 'polar_south') {
+      const rho = Math.hypot(px, py);
+      if (rho > 1.15) return null;
+      const lat = -90.0 + 2.0 * Math.atan(rho) * RAD2DEG;
+      let lon = projState.centerLon + Math.atan2(px, py) * RAD2DEG;
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;
+      return [lat, lon];
+    } else {
+      const lat = projState.centerLat + py * 90.0;
+      if (lat < -90 || lat > 90) return null;
+      let lon = projState.centerLon + px * 90.0;
+      lon = ((lon + 180) % 360 + 360) % 360 - 180;
+      return [lat, lon];
+    }
+  }
 
   function getEffectiveDpr() {
-    return Math.min((window.devicePixelRatio || 1) * renderQuality.renderScale, 4.0);
+    return Math.min(window.devicePixelRatio || 1, 2);
   }
 
   const playback = {
@@ -502,13 +1402,93 @@
     lastNotifyTs: 0,
   };
 
-  // Shared LRU Frame Cache: key = `${varKey}|${levelIdx}|${idx}`
-  const MAX_CACHE = 260;
+  // Shared Byte-Capped LRU Frame Cache: key = `${varKey}|${levelIdx}|${idx}`
+  const MAX_CACHE_ITEMS = 260;
+  const MAX_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB cap prevents WebView2 OOM on 1.4GB+ files
   const frameCache = new Map();
   const inflightFetches = new Map();
+  let cacheBytes = 0;
+  let lastFrameBytes = 0;
 
-  function fetchFrameCached(varKey, levelIdx, idx) {
-    const k = `${varKey}|${levelIdx}|${idx}`;
+  function evictCacheIfNeeded() {
+    while (frameCache.size > 4 && (cacheBytes > MAX_CACHE_BYTES || frameCache.size > MAX_CACHE_ITEMS)) {
+      const oldestKey = frameCache.keys().next().value;
+      const oldest = frameCache.get(oldestKey);
+      frameCache.delete(oldestKey);
+      if (oldest && oldest.arr) cacheBytes -= oldest.arr.byteLength;
+    }
+  }
+
+  // Dedicated Binary WebSocket client (separate port from NiceGUI -> zero UI blocking)
+  const textDecoder = new TextDecoder('utf-8');
+  let gridWs = null;
+  let gridWsConnecting = null;
+  let wsReqCounter = 1;
+  const wsPending = new Map(); // reqId -> { resolve, reject }
+
+  function ensureGridWs() {
+    const port = window.__METPLOT_WS_PORT__;
+    if (!port) return Promise.resolve(null);
+    if (gridWs && gridWs.readyState === WebSocket.OPEN) return Promise.resolve(gridWs);
+    if (gridWsConnecting) return gridWsConnecting;
+
+    gridWsConnecting = new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        gridWs = ws;
+        gridWsConnecting = null;
+        resolve(ws);
+      };
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try {
+            const errObj = JSON.parse(ev.data);
+            const p = wsPending.get(errObj.reqId);
+            if (p) {
+              wsPending.delete(errObj.reqId);
+              p.reject(new Error(errObj.error || 'Grid WS error'));
+            }
+          } catch (e) {}
+          return;
+        }
+        const buf = ev.data;
+        const dv = new DataView(buf);
+        const headerLen = dv.getUint32(0, true);
+        const headerBytes = new Uint8Array(buf, 4, headerLen);
+        const meta = JSON.parse(textDecoder.decode(headerBytes));
+        const p = wsPending.get(meta.reqId);
+        if (!p) return;
+        wsPending.delete(meta.reqId);
+        const dataOffset = 4 + headerLen;
+        const isU16 = meta.dtype === 'uint16';
+        // Zero-copy aligned TypedArray view directly over the WebSocket ArrayBuffer!
+        const arr = isU16
+          ? new Uint16Array(buf, dataOffset)
+          : new Float32Array(buf, dataOffset);
+        p.resolve({ arr, isU16, meta });
+      };
+      ws.onerror = () => {
+        gridWsConnecting = null;
+        resolve(null);
+      };
+      ws.onclose = () => {
+        if (gridWs === ws) gridWs = null;
+        for (const [, p] of wsPending) p.reject(new Error('Grid WS closed'));
+        wsPending.clear();
+      };
+    });
+    return gridWsConnecting;
+  }
+  ensureGridWs();
+
+  function frameKey(varKey, levelIdx, dimIndices, idx) {
+    const dk = dimIndices && Object.keys(dimIndices).length ? JSON.stringify(dimIndices) : '';
+    return `${varKey}|${levelIdx}|${dk}|${idx}`;
+  }
+
+  function fetchFrameCached(varKey, levelIdx, idx, dimIndices = null) {
+    const k = frameKey(varKey, levelIdx, dimIndices, idx);
     if (frameCache.has(k)) {
       const hit = frameCache.get(k);
       frameCache.delete(k);
@@ -517,21 +1497,39 @@
     }
     if (inflightFetches.has(k)) return inflightFetches.get(k);
 
-    const url = `/api/plot/grid?var_key=${encodeURIComponent(varKey)}&time_idx=${idx}&level_idx=${levelIdx}`;
-    const prom = fetch(url)
-      .then(async (resp) => {
+    const prom = (async () => {
+      const ws = await ensureGridWs();
+      let arr, isU16, meta;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const reqId = wsReqCounter++;
+        const res = await new Promise((resolve, reject) => {
+          wsPending.set(reqId, { resolve, reject });
+          ws.send(JSON.stringify({ reqId, varKey, timeIdx: idx, levelIdx, dimIndices: dimIndices || {} }));
+        });
+        ({ arr, isU16, meta } = res);
+      } else {
+        // Fallback to HTTP only if WebSocket is unavailable
+        const diParam = dimIndices && Object.keys(dimIndices).length
+          ? `&dim_indices=${encodeURIComponent(JSON.stringify(dimIndices))}`
+          : '';
+        const url = `/api/plot/grid?var_key=${encodeURIComponent(varKey)}&time_idx=${idx}&level_idx=${levelIdx}${diParam}`;
+        const resp = await fetch(url);
         if (!resp.ok) throw new Error(`Grid fetch failed: ${resp.status}`);
-        const meta = JSON.parse(resp.headers.get('X-Grid-Meta'));
+        meta = JSON.parse(resp.headers.get('X-Grid-Meta'));
         const buf = await resp.arrayBuffer();
-        const entry = { key: k, idx, arr: new Float32Array(buf), meta };
+        isU16 = meta.dtype === 'uint16';
+        arr = isU16 ? new Uint16Array(buf) : new Float32Array(buf);
+      }
+
+      lastFrameBytes = arr.byteLength;
+      const entry = { key: k, idx, arr, isU16, meta };
+      if (!frameCache.has(k)) {
         frameCache.set(k, entry);
-        if (frameCache.size > MAX_CACHE) {
-          const oldest = frameCache.keys().next().value;
-          frameCache.delete(oldest);
-        }
-        return entry;
-      })
-      .finally(() => inflightFetches.delete(k));
+        cacheBytes += arr.byteLength;
+        evictCacheIfNeeded();
+      }
+      return entry;
+    })().finally(() => inflightFetches.delete(k));
 
     inflightFetches.set(k, prom);
     return prom;
@@ -569,22 +1567,31 @@
 
   function uploadLayerTex(layer, slot, entry) {
     if (!gl || !entry) return;
+    const upload = (unit, tex) => {
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (entry.isU16) {
+        const bytes = new Uint8Array(entry.arr.buffer, entry.arr.byteOffset, entry.arr.byteLength);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, entry.meta.width, entry.meta.height, 0, gl.RG, gl.UNSIGNED_BYTE, bytes);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, entry.meta.width, entry.meta.height, 0, gl.RED, gl.FLOAT, entry.arr);
+      }
+    };
     if (slot === 'A') {
       if (layer.uploadedKeyA === entry.key) return;
       if (!layer.texA) layer.texA = makeDataTex();
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, layer.texA);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, entry.meta.width, entry.meta.height, 0, gl.RED, gl.FLOAT, entry.arr);
+      upload(gl.TEXTURE0, layer.texA);
       layer.uploadedKeyA = entry.key;
+      layer.isU16A = entry.isU16 ? 1 : 0;
+      layer.qRangeA = [entry.meta.frameMin, entry.meta.frameMax];
     } else {
       if (layer.uploadedKeyB === entry.key) return;
       if (!layer.texB) layer.texB = makeDataTex();
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, layer.texB);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, entry.meta.width, entry.meta.height, 0, gl.RED, gl.FLOAT, entry.arr);
+      upload(gl.TEXTURE2, layer.texB);
       layer.uploadedKeyB = entry.key;
+      layer.isU16B = entry.isU16 ? 1 : 0;
+      layer.qRangeB = [entry.meta.frameMin, entry.meta.frameMax];
     }
   }
 
@@ -715,7 +1722,7 @@
   }
 
   // ---------------- 5. CPU Grid Sampler (for Wind Vectors & Hover) ----------------
-  function sampleLayerCPU(gridA, gridB, blend, meta, lat, lon) {
+  function sampleLayerCPU(gridA, gridB, blend, meta, lat, lon, metaB = null) {
     if (!gridA || !meta) return null;
     if (lat < meta.latMin || lat > meta.latMax) return null;
     let adjLon = lon;
@@ -738,19 +1745,28 @@
     const y1 = Math.min(meta.height - 1, y0 + 1);
     const tx = fx - x0, ty = fy - y0;
 
-    function bilerp(arr) {
-      const v00 = arr[y0 * meta.width + x0];
-      const v10 = arr[y0 * meta.width + x1];
-      const v01 = arr[y1 * meta.width + x0];
-      const v11 = arr[y1 * meta.width + x1];
-      if (v00 < -1e20 || v10 < -1e20 || v01 < -1e20 || v11 < -1e20) return null;
+    function bilerp(arr, m) {
+      const isU16 = arr instanceof Uint16Array;
+      const readAt = (i) => {
+        const raw = arr[i];
+        if (isU16) {
+          if (raw >= 65535) return null;
+          return m.frameMin + (raw / 65534.0) * (m.frameMax - m.frameMin);
+        }
+        return raw < -1e20 ? null : raw;
+      };
+      const v00 = readAt(y0 * m.width + x0);
+      const v10 = readAt(y0 * m.width + x1);
+      const v01 = readAt(y1 * m.width + x0);
+      const v11 = readAt(y1 * m.width + x1);
+      if (v00 === null || v10 === null || v01 === null || v11 === null) return null;
       return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
     }
 
-    const valA = bilerp(gridA);
+    const valA = bilerp(gridA, meta);
     if (valA === null) return null;
     if (blend > 0.0005 && gridB) {
-      const valB = bilerp(gridB);
+      const valB = bilerp(gridB, metaB || meta);
       if (valB !== null) return valA + (valB - valA) * blend;
     }
     return valA;
@@ -890,12 +1906,20 @@
       ctx.save();
       ctx.globalAlpha = Number(layer.opacity ?? 0.9);
 
+      if (style === 'streamlines') {
+        ensureStreamlineLoop();
+        drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor);
+        ctx.restore();
+        continue;
+      }
+
       for (let py = spacing * 0.5; py < H; py += spacing) {
         for (let px = spacing * 0.5; px < W; px += spacing) {
-          const ll = map.containerPointToLatLng([px, py]);
-          const uRaw = sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll.lat, ll.lng);
+          const ll = unprojectXY(px, py, W, H);
+          if (!ll) continue;
+          const uRaw = sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll[0], ll[1]);
           if (uRaw === null) continue;
-          const vRaw = sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll.lat, ll.lng);
+          const vRaw = sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll[0], ll[1]);
           if (vRaw === null) continue;
 
           const u = uRaw * uScale;
@@ -916,9 +1940,33 @@
       ctx.restore();
     }
 
-    // 2. Draw all custom Map Labels / Pins
+    // 1b. Draw Numeric Contour Labels & Auto H / L Centers for scalar layers
+    for (const layer of layers) {
+      if (layer.type !== 'scalar' || !layer.visible || !layer.hasData || !layer.meta) continue;
+      if (layer.showContourLabels) {
+        drawContourLabels(ctx, layer, W, H);
+      }
+      if (layer.showHL) {
+        drawHLCenters(ctx, layer, W, H);
+      }
+    }
+
+    // 1c. Draw Ensemble Spaghetti Contours (all members + bold mean)
+    drawSpaghettiOverlay(ctx, W, H);
+
+    // 1d. Draw Air Parcel Trajectories (Forward / Backward RK4 + Day markers + live dot)
+    drawTrajectories(ctx, W, H);
+
+    // 1c. Crisp 60 FPS Vector Coastlines & Country Borders ALWAYS ON TOP of 100% solid data!
+    if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
+      drawVectorBorders(ctx, W, H);
+    }
+
+    // 2. Draw all custom Map Labels / Pins (works on ALL projections!)
     for (const lbl of mapLabels) {
-      const pt = map.latLngToContainerPoint([lbl.lat, lbl.lon]);
+      const pArr = projectLatLon(lbl.lat, lbl.lon, W, H);
+      if (!pArr) continue;
+      const pt = { x: pArr[0], y: pArr[1] };
       if (pt.x < -80 || pt.x > W + 80 || pt.y < -40 || pt.y > H + 40) continue;
 
       const fSize = Number(lbl.fontSize || 13);
@@ -957,6 +2005,352 @@
     ctx.restore();
   }
 
+  // ---------------- 6b. Vector Coastlines/Borders, Contour Labels, Auto H/L & Streamlines ----------------
+  function drawVectorBorders(ctx, W, H) {
+    const isMerc = projState.mode === 'mercator';
+    let minLat = -90, maxLat = 90, minLon = -180, maxLon = 180;
+    let shifts = [0];
+    let projPt;
+
+    if (isMerc) {
+      const b = map.getBounds();
+      minLat = b.getSouth() - 1; maxLat = b.getNorth() + 1;
+      minLon = b.getWest() - 2; maxLon = b.getEast() + 2;
+      const tl = map.containerPointToLatLng([0, 0]);
+      const br = map.containerPointToLatLng([W, H]);
+      const lonSpan = br.lng - tl.lng;
+      const mTop = mercY(tl.lat);
+      const mBot = mercY(br.lat);
+      const mSpan = mTop - mBot;
+      if (!(Math.abs(lonSpan) > 1e-6) || !(Math.abs(mSpan) > 1e-6)) return;
+      if (minLon < -180) shifts.push(-360);
+      if (maxLon > 180) shifts.push(360);
+      projPt = (lon, lat) => [((lon - tl.lng) / lonSpan) * W, ((mTop - mercY(lat)) / mSpan) * H];
+    } else {
+      projPt = (lon, lat) => projectLatLon(lat, lon, W, H);
+    }
+
+    const traceSet = (items) => {
+      ctx.beginPath();
+      for (let k = 0; k < items.length; k++) {
+        const it = items[k];
+        if (isMerc && (it.maxLat < minLat || it.minLat > maxLat)) continue;
+        for (let si = 0; si < shifts.length; si++) {
+          const sh = shifts[si];
+          if (isMerc && (it.maxLon + sh < minLon || it.minLon + sh > maxLon)) continue;
+          const pts = it.pts;
+          let prev = null;
+          for (let i = 0; i < pts.length; i++) {
+            const p = projPt(pts[i][0] + sh, pts[i][1]);
+            if (!p) { prev = null; continue; }
+            if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.25) {
+              ctx.lineTo(p[0], p[1]);
+            } else {
+              ctx.moveTo(p[0], p[1]);
+            }
+            prev = p;
+          }
+        }
+      }
+      ctx.stroke();
+    };
+
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    // In non-Mercator projections, draw subtle graticule & globe/polar outer rim
+    if (!isMerc) {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      for (let lat = -75; lat <= 75; lat += 15) {
+        let prev = null;
+        for (let lon = -180; lon <= 180; lon += 4) {
+          const p = projPt(lon, lat);
+          if (!p) { prev = null; continue; }
+          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.2) ctx.lineTo(p[0], p[1]);
+          else ctx.moveTo(p[0], p[1]);
+          prev = p;
+        }
+      }
+      for (let lon = -180; lon < 180; lon += 30) {
+        let prev = null;
+        for (let lat = -85; lat <= 85; lat += 4) {
+          const p = projPt(lon, lat);
+          if (!p) { prev = null; continue; }
+          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.2) ctx.lineTo(p[0], p[1]);
+          else ctx.moveTo(p[0], p[1]);
+          prev = p;
+        }
+      }
+      ctx.stroke();
+
+      if (projState.mode === 'orthographic' || projState.mode === 'polar_north' || projState.mode === 'polar_south') {
+        const rimR = (projState.mode === 'orthographic' ? 1.0 : 1.15) * projState.scale * (H * 0.5);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(W * 0.5, H * 0.5, rimR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    const baseW = Number(vectorBorders.width || 1.4);
+    const isLight = (vectorBorders.color === '#ffffff' || vectorBorders.color === '#fde047');
+
+    // Subtle contrasting halo so lines stay crisp on ANY colormap
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.55)' : 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = baseW + 1.2;
+    traceSet(vectorBorders.coasts);
+    traceSet(vectorBorders.borders);
+
+    // Crisp foreground coastlines (full width) & country borders (slightly finer)
+    ctx.strokeStyle = vectorBorders.color || '#111111';
+    ctx.lineWidth = baseW;
+    traceSet(vectorBorders.coasts);
+    ctx.lineWidth = Math.max(0.8, baseW * 0.85);
+    traceSet(vectorBorders.borders);
+
+    // Zoom-aware, collision-avoided Country & City Labels on top!
+    if (vectorBorders.showLabels) {
+      const z = isMerc ? map.getZoom() : Math.round(3 + Math.log2(Math.max(0.5, projState.scale)) * 2);
+      const placedBoxes = [];
+      const fits = (x1, y1, x2, y2) => {
+        if (x1 < 6 || x2 > W - 6 || y1 < 6 || y2 > H - 6) return false;
+        for (let i = 0; i < placedBoxes.length; i++) {
+          const pb = placedBoxes[i];
+          if (!(x2 < pb[0] || x1 > pb[2] || y2 < pb[1] || y1 > pb[3])) return false;
+        }
+        placedBoxes.push([x1, y1, x2, y2]);
+        return true;
+      };
+
+      const txtCol = isLight ? '#ffffff' : '#111827';
+      const haloCol = isLight ? 'rgba(0, 0, 0, 0.85)' : 'rgba(255, 255, 255, 0.88)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      if (z >= 3 && vectorBorders.countries.length) {
+        const cFontPx = z >= 6 ? 12 : (z >= 4 ? 11 : 10);
+        ctx.font = `700 ${cFontPx}px system-ui, sans-serif`;
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = haloCol;
+        ctx.fillStyle = txtCol;
+        for (let i = 0; i < vectorBorders.countries.length; i++) {
+          const [cname, lon, lat] = vectorBorders.countries[i];
+          if (isMerc && (lat < minLat || lat > maxLat)) continue;
+          for (let si = 0; si < shifts.length; si++) {
+            const lonS = lon + shifts[si];
+            if (isMerc && (lonS < minLon || lonS > maxLon)) continue;
+            const p = projPt(lonS, lat);
+            if (!p) continue;
+            const label = cname.toUpperCase();
+            const tw = ctx.measureText(label).width + 10;
+            if (fits(p[0] - tw / 2, p[1] - 9, p[0] + tw / 2, p[1] + 9)) {
+              ctx.strokeText(label, p[0], p[1]);
+              ctx.fillText(label, p[0], p[1]);
+            }
+          }
+        }
+      }
+
+      if (z >= 4 && vectorBorders.cities.length) {
+        const maxRank = z >= 7 ? 10 : (z >= 6 ? 6 : (z >= 5 ? 4 : 2));
+        ctx.font = '600 10.5px system-ui, sans-serif';
+        ctx.lineWidth = 2.8;
+        ctx.strokeStyle = haloCol;
+        ctx.fillStyle = txtCol;
+        for (let i = 0; i < vectorBorders.cities.length; i++) {
+          const [name, lon, lat, rank] = vectorBorders.cities[i];
+          if (rank > maxRank || (isMerc && (lat < minLat || lat > maxLat))) continue;
+          for (let si = 0; si < shifts.length; si++) {
+            const lonS = lon + shifts[si];
+            if (isMerc && (lonS < minLon || lonS > maxLon)) continue;
+            const p = projPt(lonS, lat);
+            if (!p) continue;
+            const tw = ctx.measureText(name).width + 10;
+            if (fits(p[0] - tw / 2, p[1] - 15, p[0] + tw / 2, p[1] + 4)) {
+              ctx.beginPath();
+              ctx.arc(p[0], p[1], 2.2, 0, Math.PI * 2);
+              ctx.fillStyle = txtCol;
+              ctx.fill();
+              ctx.strokeText(name, p[0], p[1] - 8);
+              ctx.fillText(name, p[0], p[1] - 8);
+            }
+          }
+        }
+      }
+    }
+    ctx.restore();
+  }
+  function drawContourLabels(ctx, layer, W, H) {
+    const vmin = Number(layer.vmin), vmax = Number(layer.vmax);
+    const span = vmax - vmin;
+    if (!(span > 1e-9)) return;
+    const step = (layer.contourStep && Number(layer.contourStep) > 0)
+      ? Number(layer.contourStep)
+      : span / Math.max(2, Number(layer.contourLevels || 12));
+    if (!(step > 1e-9)) return;
+
+    const sc = Number(layer.scale ?? 1.0), off = Number(layer.offset ?? 0.0);
+    const placed = [];
+    const minDist2 = 90 * 90;
+    const gridStep = 28;
+
+    ctx.save();
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let py = gridStep; py < H - gridStep; py += gridStep) {
+      for (let px = gridStep; px < W - gridStep; px += gridStep) {
+        const ll = unprojectXY(px, py, W, H);
+        if (!ll) continue;
+        const r0 = sampleLayerCPU(layer.gridA, layer.gridB, layer.blend || 0, layer.meta, ll[0], ll[1]);
+        if (r0 === null) continue;
+        const v0 = r0 * sc + off;
+        if (v0 < vmin || v0 > vmax) continue;
+        const nearestLvl = Math.round((v0 - vmin) / step) * step + vmin;
+        if (Math.abs(v0 - nearestLvl) > step * 0.14) continue;
+
+        let tooClose = false;
+        for (const [qx, qy] of placed) {
+          if ((px - qx) * (px - qx) + (py - qy) * (py - qy) < minDist2) { tooClose = true; break; }
+        }
+        if (tooClose) continue;
+        placed.push([px, py]);
+
+        const txt = Math.abs(step) >= 1 ? String(Math.round(nearestLvl)) : nearestLvl.toFixed(1);
+        const tw = ctx.measureText(txt).width + 8;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.beginPath(); ctx.roundRect(px - tw / 2, py - 8, tw, 16, 4); ctx.fill();
+        ctx.fillStyle = (layer.lineColorName === 'Dark') ? '#f8fafc' : '#fde047';
+        ctx.fillText(txt, px, py + 0.5);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawHLCenters(ctx, layer, W, H) {
+    const sc = Number(layer.scale ?? 1.0), off = Number(layer.offset ?? 0.0);
+    const nx = 36, ny = 24;
+    const vals = new Float32Array(nx * ny);
+    const pxs = new Float32Array(nx * ny);
+    const pys = new Float32Array(nx * ny);
+    for (let j = 0; j < ny; j++) {
+      const py = ((j + 0.5) / ny) * H;
+      for (let i = 0; i < nx; i++) {
+        const px = ((i + 0.5) / nx) * W;
+        const ll = unprojectXY(px, py, W, H);
+        const r = ll ? sampleLayerCPU(layer.gridA, layer.gridB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
+        vals[j * nx + i] = (r === null) ? NaN : (r * sc + off);
+        pxs[j * nx + i] = px;
+        pys[j * nx + i] = py;
+      }
+    }
+    const centers = [];
+    for (let j = 2; j < ny - 2; j++) {
+      for (let i = 2; i < nx - 2; i++) {
+        const v = vals[j * nx + i];
+        if (!Number.isFinite(v)) continue;
+        let isMax = true, isMin = true;
+        for (let dj = -2; dj <= 2; dj++) {
+          for (let di = -2; di <= 2; di++) {
+            if (di === 0 && dj === 0) continue;
+            const nv = vals[(j + dj) * nx + (i + di)];
+            if (!Number.isFinite(nv)) { isMax = false; isMin = false; break; }
+            if (nv >= v) isMax = false;
+            if (nv <= v) isMin = false;
+          }
+          if (!isMax && !isMin) break;
+        }
+        if (isMax || isMin) {
+          centers.push({ kind: isMax ? 'H' : 'L', val: v, x: pxs[j * nx + i], y: pys[j * nx + i] });
+        }
+      }
+    }
+    // Keep strongest well-separated H/L centers
+    centers.sort((a, b) => (a.kind === 'H' ? b.val - a.val : a.val - b.val));
+    const kept = [];
+    for (const c of centers) {
+      if (kept.length >= 14) break;
+      if (kept.some(k => k.kind === c.kind && Math.hypot(k.x - c.x, k.y - c.y) < 115)) continue;
+      kept.push(c);
+    }
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const c of kept) {
+      const col = c.kind === 'H' ? '#38bdf8' : '#ef4444';
+      ctx.font = '900 22px system-ui, sans-serif';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.strokeText(c.kind, c.x, c.y);
+      ctx.fillStyle = col;
+      ctx.fillText(c.kind, c.x, c.y);
+      const valTxt = Math.abs(c.val) >= 100 ? String(Math.round(c.val)) : c.val.toFixed(1);
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.strokeText(valTxt, c.x, c.y + 16);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(valTxt, c.x, c.y + 16);
+    }
+    ctx.restore();
+  }
+
+  let streamParticles = [];
+  let streamRafId = null;
+
+  function ensureStreamlineLoop() {
+    if (streamRafId) return;
+    const tick = () => {
+      const hasStream = !panelGridActive && layers.some(l => l.type === 'wind' && l.visible && l.hasData && l.vectorStyle === 'streamlines');
+      if (!hasStream) {
+        streamRafId = null;
+        return;
+      }
+      renderOverlay();
+      streamRafId = requestAnimationFrame(tick);
+    };
+    streamRafId = requestAnimationFrame(tick);
+  }
+
+  function drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor) {
+    const count = 420;
+    if (streamParticles.length !== count) {
+      streamParticles = Array.from({ length: count }, () => ({
+        x: Math.random() * W, y: Math.random() * H, age: Math.floor(Math.random() * 45),
+      }));
+    }
+    const speedFactor = 0.22 * Number(layer.vectorScale ?? 1.0);
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    for (const p of streamParticles) {
+      const ll = unprojectXY(p.x, p.y, W, H);
+      const uRaw = ll ? sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
+      const vRaw = ll ? sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
+      if (uRaw === null || vRaw === null || p.age > 48 || p.x < 0 || p.x > W || p.y < 0 || p.y > H) {
+        p.x = Math.random() * W;
+        p.y = Math.random() * H;
+        p.age = 0;
+        continue;
+      }
+      const u = uRaw * uScale, v = vRaw * uScale;
+      const spd = Math.hypot(u, v);
+      const nx = p.x + u * speedFactor;
+      const ny = p.y - v * speedFactor;
+      ctx.strokeStyle = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(nx, ny);
+      ctx.stroke();
+      p.x = nx;
+      p.y = ny;
+      p.age++;
+    }
+  }
+
   // ---------------- 7. Main WebGL + Overlay Render ----------------
   function render() {
     if (!gl) return;
@@ -972,11 +2366,10 @@
 
     gl.useProgram(program);
     gl.uniform4f(uniforms.u_viewBounds, tl.lng, br.lng, viewMercTop, viewMercBot);
+    gl.uniform1i(uniforms.u_projMode, PROJ_MODES[projState.mode] || 0);
+    gl.uniform4f(uniforms.u_projParams, projState.centerLon, projState.centerLat, projState.scale, size.x / Math.max(1, size.y));
 
-    for (const layer of layers) {
-      if (layer.type !== 'scalar' || !layer.visible || !layer.hasData || !layer.texA || !layer.cmapTex) {
-        continue;
-      }
+    function drawScalarLayer(layer) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, layer.texA);
       gl.activeTexture(gl.TEXTURE1);
@@ -993,22 +2386,70 @@
       gl.uniform1f(uniforms.u_vmax, Number(layer.vmax));
       gl.uniform1f(uniforms.u_opacity, Number(layer.opacity));
       gl.uniform1i(uniforms.u_mode, Number(layer.mode));
-      gl.uniform1f(uniforms.u_contourLevels, Number(layer.contourLevels));
-      gl.uniform1f(uniforms.u_lineWidth, Number(layer.lineWidth) * Math.max(1.0, renderQuality.renderScale * 0.85));
+      const effLevels = (layer.contourStep && Number(layer.contourStep) > 0)
+        ? Math.max(1.0, (Number(layer.vmax) - Number(layer.vmin)) / Number(layer.contourStep))
+        : Number(layer.contourLevels);
+      gl.uniform1f(uniforms.u_contourLevels, effLevels);
+      gl.uniform1f(uniforms.u_lineWidth, Number(layer.lineWidth));
       const lc = layer.lineColor || [0.08, 0.08, 0.08];
       gl.uniform3f(uniforms.u_lineColor, lc[0], lc[1], lc[2]);
       gl.uniform1i(uniforms.u_clipOutOfRange, layer.clipOutOfRange ? 1 : 0);
       gl.uniform1i(uniforms.u_maskBelow, layer.maskBelow ? 1 : 0);
       gl.uniform1f(uniforms.u_maskThreshold, Number(layer.maskThreshold ?? 0.0));
-      gl.uniform1i(uniforms.u_interpMode, Number(renderQuality.interpMode));
+      gl.uniform1i(uniforms.u_isUint16A, layer.isU16A || 0);
+      const qA = layer.qRangeA || [0, 1];
+      gl.uniform2f(uniforms.u_qRangeA, qA[0], qA[1]);
+      gl.uniform1i(uniforms.u_isUint16B, layer.isU16B || 0);
+      const qB = layer.qRangeB || qA;
+      gl.uniform2f(uniforms.u_qRangeB, qB[0], qB[1]);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    // Pass 1: Shaded / filled layers in stack order (with optional Swipe Compare scissor!)
+    const splitPx = Math.round(canvas.width * swipeCfg.pos);
+    for (const layer of layers) {
+      if (layer.type !== 'scalar' || !layer.visible || !layer.hasData || !layer.texA || !layer.cmapTex) continue;
+      if (Number(layer.mode) === 4) continue;
+      if (swipeCfg.enabled && (layer.id === swipeCfg.leftId || layer.id === swipeCfg.rightId)) {
+        gl.enable(gl.SCISSOR_TEST);
+        if (layer.id === swipeCfg.leftId) {
+          gl.scissor(0, 0, splitPx, canvas.height);
+        } else {
+          gl.scissor(splitPx, 0, canvas.width - splitPx, canvas.height);
+        }
+        drawScalarLayer(layer);
+        gl.disable(gl.SCISSOR_TEST);
+      } else {
+        drawScalarLayer(layer);
+      }
+    }
+
+    // Pass 2: Contour-Lines-Only layers ALWAYS on top of shaded fills
+    for (const layer of layers) {
+      if (layer.type !== 'scalar' || !layer.visible || !layer.hasData || !layer.texA || !layer.cmapTex) continue;
+      if (Number(layer.mode) !== 4) continue;
+      if (swipeCfg.enabled && (layer.id === swipeCfg.leftId || layer.id === swipeCfg.rightId)) {
+        gl.enable(gl.SCISSOR_TEST);
+        if (layer.id === swipeCfg.leftId) {
+          gl.scissor(0, 0, splitPx, canvas.height);
+        } else {
+          gl.scissor(splitPx, 0, canvas.width - splitPx, canvas.height);
+        }
+        drawScalarLayer(layer);
+        gl.disable(gl.SCISSOR_TEST);
+      } else {
+        drawScalarLayer(layer);
+      }
     }
 
     renderOverlay();
   }
 
-  map.on('move zoom resize moveend zoomend', render);
+  map.on('move zoom resize moveend zoomend', () => {
+    render();
+    if (projState.mode === 'mercator' && !syncingCamera) notifyParentCamera();
+  });
   window.addEventListener('resize', () => { map.invalidateSize(); render(); });
 
   // ---------------- 8. Multi-Layer Hover Inspection ----------------
@@ -1044,18 +2485,30 @@
   }
 
   // ---------------- 9. Multi-Layer Frame Loading & 60 FPS Sync ----------------
-  function prefetchAllLayers(fromIdx, count = 6) {
+  let lastPrefetchedIdx = -1;
+
+  function prefetchAllLayers(fromIdx, count = 4, force = false) {
     if (numTimes <= 1) return;
+    if (!force && fromIdx === lastPrefetchedIdx) return;
+    lastPrefetchedIdx = fromIdx;
+
+    const isLargeGrid = lastFrameBytes > 4 * 1024 * 1024;
+    const ahead = isLargeGrid ? 2 : count;
+    const maxInflight = isLargeGrid ? 2 : 4;
+
     for (const layer of layers) {
       if (!layer.visible) continue;
       const lMax = Math.max(1, layer.numTimes || numTimes);
-      for (let k = 1; k <= count; k++) {
+      for (let k = 1; k <= ahead; k++) {
+        if (inflightFetches.size >= maxInflight) return;
         const idx = (fromIdx + k) % lMax;
         if (layer.type === 'scalar' && layer.varKey) {
-          fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx).catch(() => {});
+          fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
         } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx).catch(() => {});
-          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx).catch(() => {});
+          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+          if (inflightFetches.size < maxInflight) {
+            fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+          }
         }
       }
     }
@@ -1079,8 +2532,8 @@
       const blend = (a === b) ? 0.0 : frac;
 
       if (layer.type === 'scalar' && layer.varKey) {
-        const eA = await fetchFrameCached(layer.varKey, layer.levelIdx || 0, a);
-        const eB = (b !== a) ? await fetchFrameCached(layer.varKey, layer.levelIdx || 0, b) : eA;
+        const eA = await fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices);
+        const eB = (b !== a) ? await fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices) : eA;
         layer.gridA = eA.arr;
         layer.gridB = eB.arr;
         layer.blend = blend;
@@ -1092,13 +2545,13 @@
         if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
         const [uA, vA] = await Promise.all([
-          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a),
-          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a),
+          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices),
+          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices),
         ]);
         const [uB, vB] = (b !== a)
           ? await Promise.all([
-              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b),
-              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b),
+              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices),
+              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices),
             ])
           : [uA, vA];
         layer.uA = uA.arr; layer.uB = uB.arr;
@@ -1112,6 +2565,7 @@
     }));
 
     currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
+    if (spaghettiState.enabled) refreshSpaghetti(false);
 
     if (fitBounds && firstMeta) {
       const spanLon = firstMeta.lonMax - firstMeta.lonMin;
@@ -1128,7 +2582,7 @@
   }
 
   function notifyParentTime(nowMs, force = false) {
-    if (!force && nowMs - playback.lastNotifyTs < 80) return;
+    if (!force && nowMs - playback.lastNotifyTs < 32) return;
     playback.lastNotifyTs = nowMs;
     window.parent.postMessage({
       type: 'metplot_time_sync',
@@ -1166,19 +2620,19 @@
       const b = Math.min(idxB, lMax);
       const needB = (frac > 0.0005 && b !== a);
       if (layer.type === 'scalar' && layer.varKey) {
-        const kA = `${layer.varKey}|${layer.levelIdx || 0}|${a}`;
-        const kB = `${layer.varKey}|${layer.levelIdx || 0}|${b}`;
-        if (!frameCache.has(kA)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, a).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kB)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, b).catch(() => {}); allReady = false; }
+        const kA = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a);
+        const kB = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b);
+        if (!frameCache.has(kA)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kB)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const kuA = `${layer.uVarKey}|${layer.levelIdx || 0}|${a}`;
-        const kvA = `${layer.vVarKey}|${layer.levelIdx || 0}|${a}`;
-        const kuB = `${layer.uVarKey}|${layer.levelIdx || 0}|${b}`;
-        const kvB = `${layer.vVarKey}|${layer.levelIdx || 0}|${b}`;
-        if (!frameCache.has(kuA)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a).catch(() => {}); allReady = false; }
-        if (!frameCache.has(kvA)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kuB)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kvB)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b).catch(() => {}); allReady = false; }
+        const kuA = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a);
+        const kvA = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a);
+        const kuB = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b);
+        const kvB = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b);
+        if (!frameCache.has(kuA)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
+        if (!frameCache.has(kvA)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kuB)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kvB)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
       }
     }
 
@@ -1196,18 +2650,18 @@
       const blend = (a === b) ? 0.0 : frac;
 
       if (layer.type === 'scalar' && layer.varKey) {
-        const eA = frameCache.get(`${layer.varKey}|${layer.levelIdx || 0}|${a}`);
-        const eB = (b !== a) ? frameCache.get(`${layer.varKey}|${layer.levelIdx || 0}|${b}`) : eA;
+        const eA = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a));
+        const eB = (b !== a) ? frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b)) : eA;
         layer.gridA = eA.arr; layer.gridB = eB.arr;
         layer.blend = blend; layer.meta = eA.meta; layer.hasData = true;
         uploadLayerTex(layer, 'A', eA);
         if (blend > 0.0005) uploadLayerTex(layer, 'B', eB);
         if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const uA = frameCache.get(`${layer.uVarKey}|${layer.levelIdx || 0}|${a}`);
-        const vA = frameCache.get(`${layer.vVarKey}|${layer.levelIdx || 0}|${a}`);
-        const uB = (b !== a) ? frameCache.get(`${layer.uVarKey}|${layer.levelIdx || 0}|${b}`) : uA;
-        const vB = (b !== a) ? frameCache.get(`${layer.vVarKey}|${layer.levelIdx || 0}|${b}`) : vA;
+        const uA = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a));
+        const vA = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a));
+        const uB = (b !== a) ? frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b)) : uA;
+        const vB = (b !== a) ? frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b)) : vA;
         layer.uA = uA.arr; layer.uB = uB.arr;
         layer.vA = vA.arr; layer.vB = vB.arr;
         layer.blend = blend; layer.meta = uA.meta; layer.hasData = true;
@@ -1216,6 +2670,7 @@
     }
 
     currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
+    if (spaghettiState.enabled) refreshSpaghetti(false);
     updateHUD();
     render();
     notifyParentTime(nowMs, false);
@@ -1254,25 +2709,48 @@
     });
   }
 
-  function compositeFrameToBlob(includeHud, exportScale = 1) {
+  function compositeFrameToBlob(includeHud) {
     const mapEl = document.getElementById('map');
     const mapRect = mapEl.getBoundingClientRect();
     const W = Math.max(2, Math.round(mapRect.width));
     const H = Math.max(2, Math.round(mapRect.height));
-    const sc = Math.max(1, Math.min(2, Number(exportScale || 1)));
+    const dockBottom = Boolean(includeHud && hudConfig.showColorbar && hudConfig.colorbarPos === 'dock-bottom');
+    const extraH = dockBottom ? 64 : 0;
+    const isLight = (projState.theme === 'light' && projState.mode !== 'mercator');
 
     const off = document.createElement('canvas');
-    off.width = Math.round(W * sc);
-    off.height = Math.round(H * sc);
+    off.width = W;
+    off.height = H + extraH;
     const ctx = off.getContext('2d');
-    ctx.scale(sc, sc);
 
-    ctx.fillStyle = '#1a1d24';
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = _projBgColor();
+    ctx.fillRect(0, 0, W, H + extraH);
 
-    // 1. OSM tiles
-    const tiles = mapEl.querySelectorAll('.leaflet-tile-pane img.leaflet-tile');
-    for (const img of tiles) {
+    // 1. OSM tiles (Mercator mode only)
+    if (projState.mode === 'mercator') {
+      const tiles = mapEl.querySelectorAll('.leaflet-tile-pane img.leaflet-tile');
+      for (const img of tiles) {
+        if (!img.complete || img.naturalWidth === 0) continue;
+        const r = img.getBoundingClientRect();
+        if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
+        try {
+          ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+        } catch (e) {}
+      }
+    }
+
+    // 2. All scalar/contour layers
+    render();
+    ctx.save();
+    if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
+      ctx.globalCompositeOperation = renderQuality.blendMode;
+    }
+    ctx.drawImage(canvas, 0, 0, W, H);
+    ctx.restore();
+
+    // 2b. Top Borders & City Labels Overlay Tiles (drawn ABOVE everything!)
+    const topTiles = document.querySelectorAll('#top-borders-map .leaflet-tile-pane img.leaflet-tile');
+    for (const img of topTiles) {
       if (!img.complete || img.naturalWidth === 0) continue;
       const r = img.getBoundingClientRect();
       if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
@@ -1280,10 +2758,6 @@
         ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
       } catch (e) {}
     }
-
-    // 2. All WebGL scalar/contour layers
-    render();
-    ctx.drawImage(canvas, 0, 0, W, H);
 
     // 3. Wind vectors + custom map labels
     renderOverlay(ctx, W, H);
@@ -1301,14 +2775,14 @@
           const boxW = Math.min(W - 32, Math.max(w1, w2) + 28);
           const boxH = subText ? 48 : 32;
 
-          ctx.fillStyle = 'rgba(18, 18, 24, 0.84)';
+          ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.84)';
           ctx.beginPath(); ctx.roundRect(14, 14, boxW, boxH, 8); ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.stroke();
+          ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; ctx.stroke();
 
-          ctx.fillStyle = '#f3f4f6'; ctx.font = 'bold 14px "Segoe UI", sans-serif';
+          ctx.fillStyle = isLight ? '#0f172a' : '#f3f4f6'; ctx.font = 'bold 14px "Segoe UI", sans-serif';
           ctx.fillText(titleText, 26, 33);
           if (subText) {
-            ctx.fillStyle = '#cbd5e1'; ctx.font = '12px "Segoe UI", sans-serif';
+            ctx.fillStyle = isLight ? '#475569' : '#cbd5e1'; ctx.font = '12px "Segoe UI", sans-serif';
             ctx.fillText(subText, 26, 51);
           }
         }
@@ -1317,18 +2791,30 @@
       const primary = getPrimaryScalarLayer();
       if (primary && hudConfig.showColorbar) {
         const cbW = 284, cbH = 54;
-        const cbX = W - cbW - 14, cbY = H - cbH - 14;
-        ctx.fillStyle = 'rgba(18, 18, 24, 0.86)';
-        ctx.beginPath(); ctx.roundRect(cbX, cbY, cbW, cbH, 8); ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.stroke();
+        let cbX = W - cbW - 14, cbY = H - cbH - 14;
+        if (hudConfig.colorbarPos === 'dock-bottom') {
+          cbX = Math.round((W - cbW) / 2);
+          cbY = H + 5;
+        } else if (hudConfig.colorbarPos === 'bottom-center') {
+          cbX = Math.round((W - cbW) / 2);
+          cbY = H - cbH - 14;
+        } else if (hudConfig.colorbarPos === 'top-right') {
+          cbX = W - cbW - 14;
+          cbY = 14;
+        }
+        if (!dockBottom) {
+          ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.86)';
+          ctx.beginPath(); ctx.roundRect(cbX, cbY, cbW, cbH, 8); ctx.fill();
+          ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; ctx.stroke();
+        }
 
         const cbTitle = document.getElementById('colorbar-title').textContent;
-        ctx.fillStyle = '#cbd5e1'; ctx.font = '11px "Segoe UI", sans-serif'; ctx.textAlign = 'center';
+        ctx.fillStyle = isLight ? '#0f172a' : '#cbd5e1'; ctx.font = '11px "Segoe UI", sans-serif'; ctx.textAlign = 'center';
         ctx.fillText(cbTitle, cbX + cbW / 2, cbY + 14);
 
         ctx.drawImage(document.getElementById('colorbar-canvas'), cbX + 12, cbY + 20, 260, 14);
 
-        ctx.fillStyle = '#e2e8f0'; ctx.font = '10px "Segoe UI", sans-serif';
+        ctx.fillStyle = isLight ? '#334155' : '#e2e8f0'; ctx.font = '10px "Segoe UI", sans-serif';
         const span = primary.vmax - primary.vmin;
         for (let i = 0; i < 5; i++) {
           const tx = cbX + 12 + (260 * i) / 4;
@@ -1355,7 +2841,6 @@
     }
 
     const subframes = Math.max(1, Math.round(opts.subframes || 1));
-    const exportScale = Math.max(1, Math.min(2, Number(opts.exportScale || 1)));
     const prevSmooth = playback.smooth;
     playback.smooth = subframes > 1;
     let frameNum = 0;
@@ -1365,7 +2850,7 @@
         const kMax = (t < opts.endIdx) ? subframes : 1;
         for (let k = 0; k < kMax; k++) {
           await loadAllLayersAtTime(t + (k / subframes), false);
-          const blob = await compositeFrameToBlob(opts.includeHud, exportScale);
+          const blob = await compositeFrameToBlob(opts.includeHud);
           const resp = await fetch(
             `/api/plot/export/frame?sid=${encodeURIComponent(opts.sessionId)}&idx=${frameNum}`,
             { method: 'POST', body: blob }
@@ -1378,6 +2863,534 @@
       playback.smooth = prevSmooth;
     }
     return frameNum;
+  }
+
+  // ---------------- 10b. Flexible Scrollable Panel Grid Renderer ----------------
+  let panelGridActive = false;
+  let panelGridGen = 0;
+  let panelGridConfig = null; // { panelSpecs, opts, cardCanvases, tileW, tileH, savedDims, savedT }
+  let panelGridPlayTimer = null;
+  let lastPanelGridData = null; // { cols, panels: [{ title, canvas }], gridTitle, primary }
+
+  const pgOverlay = document.getElementById('panel-grid-overlay');
+  const pgScroll = document.getElementById('panel-grid-scroll');
+  const pgContainer = document.getElementById('panel-grid-container');
+  const pgTitleEl = document.getElementById('panel-grid-title');
+  const pgStatusEl = document.getElementById('panel-grid-status');
+  const pgZoomLbl = document.getElementById('pg-zoom-lbl');
+  const pgFooterEl = document.getElementById('panel-grid-footer');
+  const pgCbTitleEl = document.getElementById('pg-cb-title');
+  const pgCbCanvas = document.getElementById('pg-cb-canvas');
+  const pgCbTicksEl = document.getElementById('pg-cb-ticks');
+
+  let pgZoom = 1.0;
+
+  function applyPanelGridZoom(z) {
+    pgZoom = Math.max(0.25, Math.min(2.5, Number(z) || 1.0));
+    pgContainer.style.zoom = String(pgZoom);
+    pgZoomLbl.textContent = `${Math.round(pgZoom * 100)}%`;
+  }
+
+  function fitAllPanelsOnScreen() {
+    if (!panelGridConfig || !panelGridConfig.panelSpecs.length) return;
+    const n = panelGridConfig.panelSpecs.length;
+    const availW = Math.max(300, pgScroll.clientWidth - 28);
+    const availH = Math.max(200, pgScroll.clientHeight - 28);
+    const aspect = (panelGridConfig.tileH && panelGridConfig.tileW)
+      ? (panelGridConfig.tileH / panelGridConfig.tileW) : 0.62;
+    const gap = 8;
+    const hdrH = 24;
+
+    // Find column count that maximizes panel size while fitting ALL panels inside availW × availH
+    let bestCols = 1;
+    let bestPanelW = 0;
+    for (let c = 1; c <= n; c++) {
+      const r = Math.ceil(n / c);
+      const maxWByWidth = (availW - gap * (c - 1)) / c;
+      const maxHByHeight = (availH - gap * (r - 1)) / r - hdrH;
+      const maxWByHeight = maxHByHeight / aspect;
+      const pw = Math.min(maxWByWidth, maxWByHeight);
+      if (pw > bestPanelW) {
+        bestPanelW = pw;
+        bestCols = c;
+      }
+    }
+    const finalW = Math.max(80, Math.floor(bestPanelW));
+    pgContainer.style.gap = `${gap}px`;
+    pgContainer.style.gridTemplateColumns = `repeat(${bestCols}, ${finalW}px)`;
+    pgContainer.style.justifyContent = 'center';
+    applyPanelGridZoom(1.0);
+    if (lastPanelGridData) {
+      lastPanelGridData.cols = bestCols;
+    }
+  }
+
+  document.getElementById('pg-zoom-out').addEventListener('click', () => applyPanelGridZoom(pgZoom - 0.15));
+  document.getElementById('pg-zoom-in').addEventListener('click', () => applyPanelGridZoom(pgZoom + 0.15));
+  document.getElementById('pg-fit-all').addEventListener('click', fitAllPanelsOnScreen);
+  pgScroll.addEventListener('wheel', (e) => {
+    if (e.ctrlKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      const step = e.deltaY < 0 ? 0.1 : -0.1;
+      applyPanelGridZoom(pgZoom + step);
+    }
+  }, { passive: false });
+
+  function stopPanelGridPlayback() {
+    if (panelGridPlayTimer) {
+      clearTimeout(panelGridPlayTimer);
+      panelGridPlayTimer = null;
+    }
+  }
+
+  function closePanelGrid() {
+    panelGridActive = false;
+    panelGridGen++;
+    stopPanelGridPlayback();
+    pgOverlay.classList.remove('open');
+    if (panelGridConfig) {
+      const cfg = panelGridConfig;
+      panelGridConfig = null;
+      for (let li = 0; li < layers.length && li < cfg.savedDims.length; li++) {
+        layers[li].dimIndices = { ...cfg.savedDims[li].dimIndices };
+      }
+      loadAllLayersAtTime(currentT, false);
+    }
+  }
+
+  document.getElementById('pg-close-btn').addEventListener('click', closePanelGrid);
+  document.getElementById('pg-export-btn').addEventListener('click', () => {
+    window.parent.postMessage({ type: 'metplot_panel_export_png' }, '*');
+  });
+  document.getElementById('pg-export-vid-btn').addEventListener('click', () => {
+    window.parent.postMessage({ type: 'metplot_panel_export_video' }, '*');
+  });
+
+  function drawPanelSharedColorbar(primary) {
+    if (!primary || primary.type !== 'scalar') {
+      pgFooterEl.style.display = 'none';
+      return;
+    }
+    pgFooterEl.style.display = 'flex';
+    const unitStr = primary.displayUnit ? ` (${primary.displayUnit})` : '';
+    pgCbTitleEl.textContent = `${primary.customName || primary.varKey}${unitStr}`;
+    const ctx = pgCbCanvas.getContext('2d');
+    const w = pgCbCanvas.width, h = pgCbCanvas.height;
+    const grad = ctx.createLinearGradient(0, 0, w, 0);
+    const stops = primary.cmapStops || [[0, 0, 0, 255], [1, 255, 0, 0]];
+    for (const s of stops) {
+      grad.addColorStop(Math.max(0, Math.min(1, s[0])), `rgb(${s[1]},${s[2]},${s[3]})`);
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    const span = primary.vmax - primary.vmin;
+    pgCbTicksEl.innerHTML = '';
+    for (let i = 0; i <= 4; i++) {
+      const sp = document.createElement('span');
+      sp.textContent = formatNum(primary.vmin + span * (i / 4));
+      pgCbTicksEl.appendChild(sp);
+    }
+  }
+
+  function buildPanelGridCanvas() {
+    if (!lastPanelGridData || !lastPanelGridData.panels.length) return null;
+    const { cols, panels, gridTitle, primary } = lastPanelGridData;
+    const n = panels.length;
+    const actualCols = Math.max(1, Math.min(cols, n));
+    const rows = Math.ceil(n / actualCols);
+    const pw = panels[0].canvas.width;
+    const ph = panels[0].canvas.height;
+    const hdrH = 26;
+    const pad = 12;
+    const topBannerH = 38;
+    const cbH = (primary && primary.type === 'scalar') ? 54 : 0;
+
+    // Ensure even dimensions for H.264/MP4 compatibility
+    let totalW = pad + actualCols * (pw + pad);
+    let totalH = topBannerH + pad + rows * (ph + hdrH + pad) + cbH;
+    if (totalW % 2 !== 0) totalW += 1;
+    if (totalH % 2 !== 0) totalH += 1;
+
+    const out = document.createElement('canvas');
+    out.width = totalW;
+    out.height = totalH;
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, totalW, totalH);
+
+    // Top title
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 18px system-ui, sans-serif';
+    ctx.fillText(gridTitle || 'MetPlot Panel Grid', pad, 26);
+
+    for (let idx = 0; idx < n; idx++) {
+      const r = Math.floor(idx / actualCols);
+      const c = idx % actualCols;
+      const x = pad + c * (pw + pad);
+      const y = topBannerH + pad + r * (ph + hdrH + pad);
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(x, y, pw, hdrH + ph);
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, pw - 1, hdrH + ph - 1);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '600 13px system-ui, sans-serif';
+      ctx.fillText(panels[idx].title, x + 8, y + 18, pw - 16);
+      ctx.drawImage(panels[idx].canvas, x, y + hdrH, pw, ph);
+    }
+
+    if (cbH > 0 && primary) {
+      const cbW = Math.min(440, totalW - 40);
+      const cbX = Math.round((totalW - cbW) / 2);
+      const cbY = totalH - cbH + 14;
+      const grad = ctx.createLinearGradient(cbX, 0, cbX + cbW, 0);
+      for (const s of (primary.cmapStops || [[0, 0, 0, 255], [1, 255, 0, 0]])) {
+        grad.addColorStop(Math.max(0, Math.min(1, s[0])), `rgb(${s[1]},${s[2]},${s[3]})`);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(cbX, cbY, cbW, 14);
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.strokeRect(cbX, cbY, cbW, 14);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '11px system-ui, sans-serif';
+      const span = primary.vmax - primary.vmin;
+      for (let i = 0; i <= 4; i++) {
+        ctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
+        ctx.fillText(formatNum(primary.vmin + span * (i / 4)), cbX + cbW * (i / 4), cbY + 30);
+      }
+      ctx.textAlign = 'left';
+    }
+    return out;
+  }
+
+  async function uploadPanelGridPng(saveUrl) {
+    const out = buildPanelGridCanvas();
+    if (!out) return false;
+    const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));
+    const resp = await fetch(saveUrl, { method: 'POST', body: blob });
+    if (!resp.ok) throw new Error('Failed to save panel grid PNG');
+    return true;
+  }
+
+  async function exportPanelGridVideo(opts) {
+    if (!panelGridActive || !panelGridConfig) throw new Error('Panel grid is not open');
+    stopPanelGridPlayback();
+    playback.playing = false;
+    let frameNum = 0;
+    for (let t = opts.startIdx; t <= opts.endIdx; t++) {
+      await renderPanelGridPass(t);
+      const out = buildPanelGridCanvas();
+      if (!out) throw new Error('Panel grid canvas unavailable');
+      const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));
+      const resp = await fetch(
+        `/api/plot/export/frame?sid=${encodeURIComponent(opts.sessionId)}&idx=${frameNum}`,
+        { method: 'POST', body: blob }
+      );
+      if (!resp.ok) throw new Error('Failed to upload panel grid frame');
+      frameNum++;
+    }
+    return frameNum;
+  }
+
+  function snapshotTilePaneCanvas(tileW, tileH, selector, fillBg) {
+    const mapEl = document.getElementById('map');
+    const mapRect = mapEl.getBoundingClientRect();
+    const W = Math.max(2, Math.round(mapRect.width));
+    const H = Math.max(2, Math.round(mapRect.height));
+    const sx = tileW / W;
+    const sy = tileH / H;
+
+    const snap = document.createElement('canvas');
+    snap.width = tileW;
+    snap.height = tileH;
+    const ctx = snap.getContext('2d');
+    if (fillBg) {
+      ctx.fillStyle = '#1a1d24';
+      ctx.fillRect(0, 0, tileW, tileH);
+    }
+
+    const tiles = document.querySelectorAll(selector);
+    for (const img of tiles) {
+      if (!img.complete || img.naturalWidth === 0) continue;
+      const r = img.getBoundingClientRect();
+      if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
+      try {
+        ctx.drawImage(
+          img,
+          (r.left - mapRect.left) * sx,
+          (r.top - mapRect.top) * sy,
+          r.width * sx,
+          r.height * sy
+        );
+      } catch (e) {}
+    }
+    return snap;
+  }
+
+  function snapshotBasemapCanvas(tileW, tileH) {
+    if (projState.mode !== 'mercator') {
+      const snap = document.createElement('canvas');
+      snap.width = tileW;
+      snap.height = tileH;
+      const ctx = snap.getContext('2d');
+      ctx.fillStyle = _projBgColor();
+      ctx.fillRect(0, 0, tileW, tileH);
+      return snap;
+    }
+    return snapshotTilePaneCanvas(tileW, tileH, '#map .leaflet-tile-pane img.leaflet-tile', true);
+  }
+
+  function snapshotTopOverlaysCanvas(tileW, tileH) {
+    return snapshotTilePaneCanvas(tileW, tileH, '#top-borders-map .leaflet-tile-pane img.leaflet-tile', false);
+  }
+
+  async function renderPanelGridPass(overrideTimeIdx = null) {
+    if (!panelGridActive || !panelGridConfig || !layers.length) return null;
+    const myGen = ++panelGridGen;
+    const cfg = panelGridConfig;
+    const { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap } = cfg;
+    const liveTime = Boolean(opts.liveTime);
+    const timesList = opts.timesList || [];
+    const activeT = (overrideTimeIdx !== null)
+      ? Math.max(0, Math.min(numTimes - 1, Math.round(overrideTimeIdx)))
+      : Math.max(0, Math.min(numTimes - 1, Math.round(currentT)));
+
+    if (liveTime && overrideTimeIdx !== null) {
+      currentT = activeT;
+    }
+
+    const tLabel = timesList[activeT] || `Step ${activeT + 1}`;
+    const titleNow = liveTime
+      ? `${opts.baseTitle || 'Panel Grid'} — ${opts.dimName || 'Dim'} Panels @ ${tLabel}`
+      : (opts.gridTitle || 'Panel Grid');
+    pgTitleEl.textContent = titleNow;
+    pgStatusEl.textContent = `Fetching ${panelSpecs.length} panels in parallel...`;
+
+    const primary = layers.find(l => l.id === activeLayerId && l.visible) || layers.find(l => l.visible && l.type === 'scalar') || layers[0];
+    drawPanelSharedColorbar(primary);
+
+    // Phase 1: Prefetch ALL panels & ALL visible layers concurrently in ONE parallel burst!
+    const panelPlans = [];
+    const fetchJobs = [];
+    for (let i = 0; i < panelSpecs.length; i++) {
+      const spec = panelSpecs[i];
+      const overrides = spec.dimOverrides || {};
+      let panelT = Number(spec.timeIdx || 0);
+      if (liveTime) {
+        panelT = activeT;
+      } else if (overrideTimeIdx !== null && opts.anchorTimeIdx !== undefined) {
+        const delta = activeT - Number(opts.anchorTimeIdx || 0);
+        panelT = Math.max(0, Math.min(numTimes - 1, panelT + delta));
+      }
+
+      const layerDims = layers.map((l, li) => {
+        const baseD = (savedDims[li] && savedDims[li].dimIndices) ? savedDims[li].dimIndices : {};
+        return { ...baseD, ...overrides };
+      });
+      panelPlans.push({ spec, panelT, layerDims });
+
+      for (let li = 0; li < layers.length; li++) {
+        const layer = layers[li];
+        if (!layer.visible) continue;
+        const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
+        const ti = Math.min(panelT, lMax);
+        const dims = layerDims[li];
+        if (layer.type === 'scalar' && layer.varKey) {
+          fetchJobs.push(fetchFrameCached(layer.varKey, layer.levelIdx || 0, ti, dims));
+        } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
+          fetchJobs.push(fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, ti, dims));
+          fetchJobs.push(fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, ti, dims));
+        }
+      }
+    }
+
+    await Promise.all(fetchJobs);
+    if (!panelGridActive || myGen !== panelGridGen) return null;
+
+    // Phase 2: Synchronous single-frame GPU stamp (ZERO toBlob / PNG encode, ALL panels update together!)
+    const prevSmooth = playback.smooth;
+    playback.smooth = false;
+    const hasOverlay = vectorBorders.enabled || layers.some(l => l.visible && (l.type === 'wind' || l.showContourLabels || l.showHL)) || mapLabels.length > 0;
+    const renderedPanels = [];
+
+    try {
+      for (let i = 0; i < panelPlans.length; i++) {
+        const { spec, panelT, layerDims } = panelPlans[i];
+        for (let li = 0; li < layers.length; li++) {
+          const layer = layers[li];
+          if (!layer.visible) continue;
+          const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
+          const ti = Math.min(panelT, lMax);
+          const dims = layerDims[li];
+          layer.dimIndices = dims;
+          if (layer.type === 'scalar' && layer.varKey) {
+            const entry = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, dims, ti));
+            if (entry) {
+              layer.gridA = entry.arr;
+              layer.gridB = entry.arr;
+              layer.blend = 0.0;
+              layer.meta = entry.meta;
+              layer.hasData = true;
+              uploadLayerTex(layer, 'A', entry);
+            }
+          } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
+            const uE = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, dims, ti));
+            const vE = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, dims, ti));
+            if (uE && vE) {
+              layer.uA = uE.arr; layer.uB = uE.arr;
+              layer.vA = vE.arr; layer.vB = vE.arr;
+              layer.blend = 0.0;
+              layer.meta = uE.meta;
+              layer.hasData = true;
+            }
+          }
+        }
+
+        render();
+
+        const ctx = cardCanvases[i].getContext('2d');
+        ctx.drawImage(basemapSnap, 0, 0, tileW, tileH);
+        ctx.save();
+        if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
+          ctx.globalCompositeOperation = renderQuality.blendMode;
+        }
+        ctx.drawImage(canvas, 0, 0, tileW, tileH);
+        ctx.restore();
+        if (topOvSnap) {
+          ctx.drawImage(topOvSnap, 0, 0, tileW, tileH);
+        }
+        if (hasOverlay) {
+          renderOverlay();
+          ctx.drawImage(overlayCanvas, 0, 0, tileW, tileH);
+        }
+
+        if (!liveTime && overrideTimeIdx !== null && opts.anchorTimeIdx !== undefined && cardHeaders[i]) {
+          const pLbl = timesList[panelT] || `Step ${panelT + 1}`;
+          cardHeaders[i].textContent = spec.dimPrefix ? `${spec.dimPrefix} • ${pLbl}` : `[${panelT + 1}] ${pLbl}`;
+        }
+        const cardTitle = cardHeaders[i] ? cardHeaders[i].textContent : (spec.title || `Panel ${i + 1}`);
+        renderedPanels.push({ title: cardTitle, canvas: cardCanvases[i] });
+      }
+
+      const requestedCols = Number(opts.cols || 0);
+      const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
+      const computedCols = (lastPanelGridData && lastPanelGridData.cols)
+        ? lastPanelGridData.cols
+        : (requestedCols > 0
+          ? requestedCols
+          : Math.max(1, Math.floor((pgContainer.clientWidth || 1200) / (minW + 10))));
+      lastPanelGridData = {
+        cols: computedCols,
+        panels: renderedPanels,
+        gridTitle: titleNow,
+        primary,
+      };
+      pgStatusEl.textContent = `${renderedPanels.length} panels ready — scrub bottom time bar to update live`;
+
+      // Quietly prefetch next time step in background for smooth playback
+      if (liveTime && numTimes > 1) {
+        const nextT = (activeT + 1) % numTimes;
+        for (let i = 0; i < panelPlans.length; i++) {
+          const { layerDims } = panelPlans[i];
+          for (let li = 0; li < layers.length; li++) {
+            const layer = layers[li];
+            if (!layer.visible) continue;
+            const ti = Math.min(nextT, Math.max(0, (layer.numTimes || numTimes) - 1));
+            if (layer.type === 'scalar' && layer.varKey) {
+              fetchFrameCached(layer.varKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
+            } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
+              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
+              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
+            }
+          }
+        }
+      }
+    } finally {
+      playback.smooth = prevSmooth;
+    }
+    return { timeLabel: tLabel, count: renderedPanels.length };
+  }
+
+  async function renderPanelGrid(panelSpecs, opts = {}) {
+    if (!panelSpecs || !panelSpecs.length || !layers.length) return 0;
+    setPlayback({ playing: false });
+    stopPanelGridPlayback();
+
+    const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
+    const requestedCols = Number(opts.cols || 0);
+    const mapRect = document.getElementById('map').getBoundingClientRect();
+    const aspect = (mapRect.height > 40 && mapRect.width > 40) ? (mapRect.height / mapRect.width) : 0.62;
+    const tileW = Math.max(320, Math.min(640, Math.round(minW * 1.15)));
+    const tileH = Math.max(180, Math.round(tileW * aspect));
+
+    pgContainer.innerHTML = '';
+    if (requestedCols > 0) {
+      pgContainer.style.gridTemplateColumns = `repeat(${requestedCols}, minmax(${minW}px, 1fr))`;
+    } else {
+      pgContainer.style.gridTemplateColumns = `repeat(auto-fill, minmax(${minW}px, 1fr))`;
+    }
+
+    const savedDims = layers.map(l => ({ id: l.id, dimIndices: { ...(l.dimIndices || {}) } }));
+    const cardCanvases = [];
+    const cardHeaders = [];
+    for (const spec of panelSpecs) {
+      const card = document.createElement('div');
+      card.className = 'pg-card';
+      const hdr = document.createElement('div');
+      hdr.className = 'pg-card-hdr';
+      hdr.textContent = spec.title || 'Panel';
+      const cv = document.createElement('canvas');
+      cv.width = tileW;
+      cv.height = tileH;
+      card.appendChild(hdr);
+      card.appendChild(cv);
+      pgContainer.appendChild(card);
+      cardHeaders.push(hdr);
+      cardCanvases.push(cv);
+    }
+
+    await waitForTiles(800);
+    const basemapSnap = snapshotBasemapCanvas(tileW, tileH);
+    const topOvSnap = snapshotTopOverlaysCanvas(tileW, tileH);
+
+    lastPanelGridData = null;
+    panelGridConfig = { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap };
+    panelGridActive = true;
+    pgContainer.style.justifyContent = '';
+    pgContainer.style.gap = '10px';
+    applyPanelGridZoom(1.0);
+    pgOverlay.classList.add('open');
+
+    if (opts.fitAll) {
+      fitAllPanelsOnScreen();
+    }
+
+    const res = await renderPanelGridPass(null);
+    return res ? res.count : 0;
+  }
+
+  function schedulePanelGridPlayStep() {
+    stopPanelGridPlayback();
+    if (!panelGridActive || !playback.playing || numTimes <= 1) return;
+    const delayMs = Math.max(120, Math.round(1000 / Math.max(0.25, playback.stepsPerSec || 2)));
+    panelGridPlayTimer = setTimeout(async () => {
+      if (!panelGridActive || !playback.playing) return;
+      const nextT = (Math.round(currentT) + 1) % numTimes;
+      currentT = nextT;
+      const res = await renderPanelGridPass(nextT);
+      if (res && panelGridActive) {
+        window.parent.postMessage({
+          type: 'metplot_time_sync',
+          t: nextT,
+          timeLabel: res.timeLabel,
+          numTimes,
+        }, '*');
+      }
+      if (panelGridActive && playback.playing) {
+        schedulePanelGridPlayStep();
+      }
+    }, delayMs);
   }
 
   // ---------------- 11. Public API exposed to NiceGUI parent ----------------
@@ -1424,6 +3437,9 @@
       }
       updateHUD();
       render();
+      if (panelGridActive) {
+        renderPanelGridPass(currentT);
+      }
     },
 
     setActiveLayer(layerId) {
@@ -1432,25 +3448,77 @@
     },
 
     loadTime(tFloat, fitBounds = false) {
+      if (panelGridActive) {
+        return renderPanelGridPass(Math.round(tFloat));
+      }
       return loadAllLayersAtTime(tFloat, fitBounds);
     },
 
-    setPlayback,
+    setPlayback(cfg) {
+      if (panelGridActive) {
+        if (cfg.playing !== undefined) playback.playing = Boolean(cfg.playing);
+        if (cfg.stepsPerSec !== undefined) playback.stepsPerSec = Math.max(0.25, Number(cfg.stepsPerSec));
+        if (cfg.numTimes !== undefined) numTimes = Math.max(1, Number(cfg.numTimes));
+        if (playback.playing) {
+          schedulePanelGridPlayStep();
+        } else {
+          stopPanelGridPlayback();
+        }
+        return;
+      }
+      setPlayback(cfg);
+    },
     setBasemap,
+    setBasemapConfig,
+    setTileOverlays,
+    setVectorBorders,
+    setSpaghettiConfig,
+    setTrajectories,
+    setProjection,
+    setCanvasTheme,
+    applyCameraSync,
+    setSwipeCompare,
+    setViewBounds(bbox) {
+      if (Array.isArray(bbox) && bbox.length === 4) {
+        map.fitBounds([[bbox[1], bbox[2]], [bbox[0], bbox[3]]], { animate: false });
+      }
+    },
 
     setRenderQuality(cfg) {
-      if (cfg.renderScale !== undefined) {
-        renderQuality.renderScale = Math.max(1.0, Math.min(3.0, Number(cfg.renderScale)));
-      }
-      if (cfg.interpMode !== undefined) {
-        renderQuality.interpMode = Number(cfg.interpMode) ? 1 : 0;
+      if (cfg.blendMode !== undefined) {
+        renderQuality.blendMode = String(cfg.blendMode || 'normal');
+        canvas.style.mixBlendMode = renderQuality.blendMode;
       }
       render();
     },
 
     setHudConfig(cfg) {
       Object.assign(hudConfig, cfg);
+      const cb = document.getElementById('colorbar-hud');
+      cb.classList.remove('pos-bottom-center', 'pos-top-right', 'pos-dock-bottom');
+      if (cfg.colorbarPos === 'bottom-center') cb.classList.add('pos-bottom-center');
+      else if (cfg.colorbarPos === 'top-right') cb.classList.add('pos-top-right');
+      else if (cfg.colorbarPos === 'dock-bottom') cb.classList.add('pos-dock-bottom');
+      const wm = document.getElementById('watermark-hud');
+      if (cfg.watermark && cfg.watermark.trim()) {
+        wm.textContent = cfg.watermark.trim();
+        wm.style.display = 'block';
+      } else {
+        wm.style.display = 'none';
+      }
+      if (cfg.showZoomControl !== undefined) {
+        const zc = document.querySelector('.leaflet-control-zoom');
+        if (zc) zc.style.display = hudConfig.showZoomControl ? '' : 'none';
+        const titleHud = document.getElementById('title-hud');
+        if (titleHud) titleHud.style.left = (hudConfig.showZoomControl && projState.mode === 'mercator') ? '56px' : '14px';
+      }
+      if (cfg.showHoverHud !== undefined) {
+        const hh = document.getElementById('hover-hud');
+        if (hh) hh.style.display = hudConfig.showHoverHud ? '' : 'none';
+      }
+      applyColorbarDock();
       updateHUD();
+      render();
     },
 
     setMapLabels(lbls) {
@@ -1468,10 +3536,11 @@
         mapEl.classList.add('label-place-cursor');
         hint.textContent = `Click map to place label: "${pendingLabelText}"`;
         hint.style.color = '#f87171';
+        hint.style.display = 'block';
       } else {
         mapEl.classList.remove('label-place-cursor');
-        hint.textContent = 'Shift + Drag to select export region';
-        hint.style.color = '#94a3b8';
+        hint.textContent = '';
+        hint.style.display = 'none';
       }
     },
 
@@ -1496,6 +3565,13 @@
       map.fitBounds([[m.latMin, m.lonMin], [m.latMax, m.lonMax]], { padding: [24, 24] });
     },
     runExport,
+    compositeFrameToBlob,
+    renderPanelGrid,
+    closePanelGrid,
+    uploadPanelGridPng,
+    exportPanelGridVideo,
+    setAnalysisPickMode,
+    clearAnalysisGraphics,
   };
 })();
 </script>

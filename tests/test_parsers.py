@@ -254,11 +254,19 @@ def test_gemuse_finalize(gemuse, tmp_path):
         gemuse.finalize("x.grib", sel)  # no subregion -> noop
         crop.assert_not_called()
         f = tmp_path / "a.grib"
-        f.write_bytes(b"x")
+        f.write_bytes(b"raw")
+        tmp_cropped = f"{f}.cropped.tmp"
+
+        def _fake_crop(src, dst, *args):
+            with open(dst, "wb") as out:
+                out.write(b"cropped")
+
+        crop.side_effect = _fake_crop
         sel.subregion = [30, 10, 60, 40]
         gemuse.finalize(str(f), sel)
-        crop.assert_called_once_with(str(f), str(f).replace(".grib", "_Cropped.grib"), 60, 40, 10, 30)
-        assert not f.exists()
+        crop.assert_called_once_with(str(f), tmp_cropped, 60, 40, 10, 30)
+        assert f.exists() and f.read_bytes() == b"cropped"
+        assert not (tmp_path / "a.grib.cropped.tmp").exists()
 
 
 # ---------------- ICON ----------------

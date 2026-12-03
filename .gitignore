@@ -4,4 +4,6 @@ dist/
 .idea/
 *.iml
 *.log
+__pycache__/
+archive/
 
