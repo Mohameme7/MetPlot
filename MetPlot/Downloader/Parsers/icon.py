@@ -23,39 +23,63 @@ class IconParse(ModelParse):
                    'h_ice','cape_con']  # specific single-level vars in case one does not exist,
                                         # good for extracting hours
     @staticmethod
-    def find_text_between_element(label, html) -> str:
-        """Finds text inbetween elements
-        Example: <a>label<a>
-                 World
-                 <a>People<a>
-        this function would return World
-        :param label: Content inside the element that comes before the text we want to get
-        :param html: Raw content of the page
-        :return: Text inbetween elements
-        """
+    def find_text_between_element(label, html) -> str | None:
         soup = BeautifulSoup(html, "html.parser")
-        return soup.find("a", string=re.compile(label)).next_sibling
+        tag = soup.find("a", string=re.compile(label))
+        if tag is None:
+            return None
+        return tag.next_sibling
 
     def get_available_runs(self) -> dict:
         dates_and_runs = defaultdict(list)
         for run in ['00', '06', '12', '18']:
-            req = requests.get(f"{self.BASE_URL}/{run}")
-            date = self.find_text_between_element(random.choice(IconParse.RANDOM_VARS), req.content).replace("-", " ").strip()
-            formatted_date = datetime.strptime(date, "%d %b %Y %X").strftime("%Y%m%d")
-            dates_and_runs[formatted_date].append(run)
+            try:
+                req = requests.get(f"{self.BASE_URL}{run}/", timeout=10)
+                if req.status_code != 200:
+                    continue
+                soup = BeautifulSoup(req.content, "html.parser")
+                raw_date = None
+                for rv in IconParse.RANDOM_VARS:
+                    tag = soup.find("a", string=re.compile(rv))
+                    if tag is not None and tag.next_sibling:
+                        raw_date = str(tag.next_sibling)
+                        break
+                if not raw_date:
+                    # Fallback: any directory link with a timestamp sibling
+                    for tag in soup.find_all("a", href=True):
+                        if tag["href"].endswith("/") and tag["href"] != "../" and tag.next_sibling:
+                            cand = str(tag.next_sibling).strip()
+                            if re.search(r"\d{2}-[A-Za-z]{3}-\d{4}", cand):
+                                raw_date = cand
+                                break
+                if not raw_date:
+                    continue
+                # Extract 'DD Mon YYYY HH:MM' cleanly even if size column follows
+                m_dt = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2})", raw_date)
+                date_str = m_dt.group(1).replace("-", " ") if m_dt else raw_date.replace("-", " ").strip()
+                formatted_date = datetime.strptime(date_str, "%d %b %Y %H:%M").strftime("%Y%m%d")
+                dates_and_runs[formatted_date].append(run)
+            except Exception:
+                continue
         return dates_and_runs
 
     def get_forecast_hours(self, run : Literal['00', '06', '12', '18'],):
-        random_var = random.choice(IconParse.RANDOM_VARS)
-        request = requests.get(f"{self.BASE_URL}/{run}/{random_var}")
-        request.raise_for_status()
-        parser = BeautifulSoup(request.content, "html.parser")
-
-        parsed_a = parser.find_all('a')
-        for element in parsed_a:
-          match = re.search(r'_\d{10}_(\d+)_', element['href'])
-          if match:
-            yield match.group(1)
+        for random_var in IconParse.RANDOM_VARS:
+            try:
+                request = requests.get(f"{self.BASE_URL}{run}/{random_var}/", timeout=10)
+                if request.status_code != 200:
+                    continue
+                parser = BeautifulSoup(request.content, "html.parser")
+                found = False
+                for element in parser.find_all('a', href=True):
+                    match = re.search(r'_\d{10}_(\d+)_', element['href'])
+                    if match:
+                        found = True
+                        yield match.group(1)
+                if found:
+                    return
+            except Exception:
+                continue
 
     """https://opendata.dwd.de/weather/nwp/icon/grib/18/alb_rad/
     icon_global_icosahedral_single-level_2025081218_052_ALB_RAD.grib2.bz2"""

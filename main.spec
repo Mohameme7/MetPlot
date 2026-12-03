@@ -36,6 +36,7 @@ hiddenimports += [
     'pages.home',
     'pages.download',
     'pages.plot',
+    'pages.plot_dialogs',
     'pages.analysis_dialogs',
     'pages.process',
     'pages.misc',

@@ -488,22 +488,91 @@
     ctx.restore();
   }
 
-  // Air Parcel Trajectories Overlay (Forward / Backward RK4 tracks + live parcel dot)
+  // Air Parcel Trajectories Overlay (Forward / Backward RK4 tracks + Follow-Cam + live parcel dot)
   let trajectories = [];
+  let trajFollowCam = false;
+
+  function getActiveTrajectories() {
+    const fromLayers = layers
+      .filter(l => l.type === 'trajectory' && l.visible && l.trajData)
+      .map(l => ({ ...l.trajData, opacity: l.opacity ?? 1.0 }));
+    return trajectories.length ? [...fromLayers, ...trajectories] : fromLayers;
+  }
+
+  function getActiveParcelLatLon(tFloat) {
+    const allTr = getActiveTrajectories();
+    if (!allTr.length) return null;
+    const grp = allTr[allTr.length - 1];
+    const tracks = grp.tracks || [];
+    const primary = tracks.find(tr => tr.isPrimary && tr.points && tr.points.length >= 2) || tracks[0];
+    if (!primary || !primary.points || !primary.points.length) return null;
+    const pts = primary.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const tA = pts[i].t, tB = pts[i + 1].t;
+      const loT = Math.min(tA, tB), hiT = Math.max(tA, tB);
+      if (tFloat >= loT - 0.001 && tFloat <= hiT + 0.001) {
+        const f = Math.abs(tB - tA) > 1e-6 ? (tFloat - tA) / (tB - tA) : 0;
+        const la = pts[i].lat + (pts[i + 1].lat - pts[i].lat) * f;
+        let dlo = pts[i + 1].lon - pts[i].lon;
+        if (dlo > 180) dlo -= 360;
+        if (dlo < -180) dlo += 360;
+        const lo = ((pts[i].lon + dlo * f + 540) % 360) - 180;
+        return { lat: la, lon: lo };
+      }
+    }
+    // Clamp to nearest endpoint in time
+    const first = pts[0], last = pts[pts.length - 1];
+    const pNear = Math.abs(tFloat - first.t) <= Math.abs(tFloat - last.t) ? first : last;
+    return { lat: pNear.lat, lon: pNear.lon };
+  }
+
+  function centerCameraOnParcel(tFloat) {
+    if (!trajFollowCam) return;
+    const pos = getActiveParcelLatLon(tFloat);
+    if (!pos) return;
+    if (projState.mode === 'mercator') {
+      syncingCamera = true;
+      try {
+        map.setView([pos.lat, pos.lon], map.getZoom(), { animate: false });
+      } finally {
+        syncingCamera = false;
+      }
+    } else if (projState.mode === 'polar_north' || projState.mode === 'polar_south') {
+      projState.centerLon = pos.lon;
+    } else {
+      projState.centerLon = pos.lon;
+      projState.centerLat = Math.max(-85, Math.min(85, pos.lat));
+    }
+  }
+
+  function setTrajFollowCam(enabled) {
+    trajFollowCam = Boolean(enabled);
+    if (trajFollowCam) {
+      centerCameraOnParcel(currentT);
+    }
+    render();
+  }
 
   function setTrajectories(list) {
     trajectories = Array.isArray(list) ? list : [];
-    renderOverlay();
+    if (trajFollowCam) {
+      centerCameraOnParcel(currentT);
+      render();
+    } else {
+      renderOverlay();
+    }
   }
 
   function drawTrajectories(ctx, W, H) {
-    if (!trajectories.length) return;
+    const allTr = getActiveTrajectories();
+    if (!allTr.length) return;
     const isMerc = projState.mode === 'mercator';
     const shifts = isMerc ? [-360, 0, 360] : [0];
     const isLight = (projState.theme === 'light' && !isMerc);
 
     ctx.save();
-    for (const group of trajectories) {
+    for (const group of allTr) {
+      ctx.globalAlpha = Number(group.opacity ?? 1.0);
       const tracks = group.tracks || [];
       for (const tr of tracks) {
         const pts = tr.points || [];
@@ -521,10 +590,13 @@
             if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 140) continue;
             const frac = i / Math.max(1, pts.length - 1);
             const hue = isFwd ? Math.round(190 - frac * 175) : Math.round(270 - frac * 80);
+            const segT = (pts[i].t + pts[i + 1].t) * 0.5;
+            const isPast = isFwd ? (segT <= currentT + 0.05) : (segT >= currentT - 0.05);
+            const alphaPri = (trajFollowCam && !isPast) ? 0.25 : 0.95;
             ctx.strokeStyle = isPrimary
-              ? `hsla(${hue}, 92%, ${isLight ? 42 : 58}%, 0.95)`
+              ? `hsla(${hue}, 92%, ${isLight ? 42 : 58}%, ${alphaPri})`
               : `hsla(${hue}, 80%, ${isLight ? 48 : 62}%, 0.42)`;
-            ctx.lineWidth = isPrimary ? 3.0 : 1.4;
+            ctx.lineWidth = isPrimary ? (trajFollowCam && isPast ? 3.5 : 2.8) : 1.4;
             ctx.lineCap = 'round';
             ctx.beginPath();
             ctx.moveTo(p0[0], p0[1]);
@@ -619,7 +691,7 @@
     if (cfg.showLabels !== undefined) vectorBorders.showLabels = Boolean(cfg.showLabels);
     if (cfg.color !== undefined) vectorBorders.color = String(cfg.color);
     if (cfg.width !== undefined) vectorBorders.width = Math.max(0.5, Number(cfg.width) || 1.4);
-    renderOverlay();
+    if (!skipOverlay) renderOverlay();
   }
 
   function setBasemap(key) {
@@ -1874,7 +1946,7 @@
     ctx.restore();
   }
 
-  function renderOverlay(targetCtx = null, cssW = null, cssH = null) {
+  function renderOverlay(targetCtx = null, cssW = null, cssH = null, mode = 'all') {
     const size = map.getSize();
     const dpr = targetCtx ? 1 : getEffectiveDpr();
     const W = cssW || size.x;
@@ -1888,7 +1960,8 @@
       ctx.scale(dpr, dpr);
     }
 
-    // 1. Draw all visible Wind Vector layers
+    if (mode !== 'static') {
+      // 1. Draw all visible Wind Vector layers
     for (const layer of layers) {
       if (layer.type !== 'wind' || !layer.visible || !layer.hasData) continue;
       const spacing = Math.max(16, Number(layer.spacing || 36));
@@ -1956,11 +2029,13 @@
 
     // 1d. Draw Air Parcel Trajectories (Forward / Backward RK4 + Day markers + live dot)
     drawTrajectories(ctx, W, H);
+    } // end dynamic overlays
 
-    // 1c. Crisp 60 FPS Vector Coastlines & Country Borders ALWAYS ON TOP of 100% solid data!
-    if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
-      drawVectorBorders(ctx, W, H);
-    }
+    if (mode !== 'dynamic') {
+      // 1c. Crisp 60 FPS Vector Coastlines & Country Borders ALWAYS ON TOP of 100% solid data!
+      if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
+        drawVectorBorders(ctx, W, H);
+      }
 
     // 2. Draw all custom Map Labels / Pins (works on ALL projections!)
     for (const lbl of mapLabels) {
@@ -2001,6 +2076,7 @@
       ctx.textAlign = 'center';
       ctx.fillText(lbl.text, pt.x, by + boxH / 2 + 0.5);
     }
+    } // end static overlays
 
     ctx.restore();
   }
@@ -2352,7 +2428,7 @@
   }
 
   // ---------------- 7. Main WebGL + Overlay Render ----------------
-  function render() {
+  function render(skipOverlay = false) {
     if (!gl) return;
     resizeCanvases();
     gl.clearColor(0, 0, 0, 0);
@@ -2443,7 +2519,7 @@
       }
     }
 
-    renderOverlay();
+    if (!skipOverlay) renderOverlay();
   }
 
   map.on('move zoom resize moveend zoomend', () => {
@@ -2565,6 +2641,7 @@
     }));
 
     currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
+    if (trajFollowCam) centerCameraOnParcel(currentT);
     if (spaghettiState.enabled) refreshSpaghetti(false);
 
     if (fitBounds && firstMeta) {
@@ -2670,6 +2747,7 @@
     }
 
     currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
+    if (trajFollowCam) centerCameraOnParcel(currentT);
     if (spaghettiState.enabled) refreshSpaghetti(false);
     updateHUD();
     render();
@@ -2850,6 +2928,9 @@
         const kMax = (t < opts.endIdx) ? subframes : 1;
         for (let k = 0; k < kMax; k++) {
           await loadAllLayersAtTime(t + (k / subframes), false);
+          if (trajFollowCam && projState.mode === 'mercator') {
+            await waitForTiles(450);
+          }
           const blob = await compositeFrameToBlob(opts.includeHud);
           const resp = await fetch(
             `/api/plot/export/frame?sid=${encodeURIComponent(opts.sessionId)}&idx=${frameNum}`,
@@ -3145,11 +3226,27 @@
     return snapshotTilePaneCanvas(tileW, tileH, '#top-borders-map .leaflet-tile-pane img.leaflet-tile', false);
   }
 
+  function snapshotStaticOverlayCanvas(W, H) {
+    if (!vectorBorders.enabled && !mapLabels.length) return null;
+    const off = document.createElement('canvas');
+    off.width = W;
+    off.height = H;
+    const ctx = off.getContext('2d');
+    const size = map.getSize();
+    const srcW = Math.max(1, size.x);
+    const srcH = Math.max(1, size.y);
+    ctx.save();
+    ctx.scale(W / srcW, H / srcH);
+    renderOverlay(ctx, srcW, srcH, 'static');
+    ctx.restore();
+    return off;
+  }
+
   async function renderPanelGridPass(overrideTimeIdx = null) {
     if (!panelGridActive || !panelGridConfig || !layers.length) return null;
     const myGen = ++panelGridGen;
     const cfg = panelGridConfig;
-    const { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap } = cfg;
+    const { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap, staticOvSnap } = cfg;
     const liveTime = Boolean(opts.liveTime);
     const timesList = opts.timesList || [];
     const activeT = (overrideTimeIdx !== null)
@@ -3208,13 +3305,18 @@
     await Promise.all(fetchJobs);
     if (!panelGridActive || myGen !== panelGridGen) return null;
 
-    // Phase 2: Synchronous single-frame GPU stamp (ZERO toBlob / PNG encode, ALL panels update together!)
+    // Phase 2: Synchronous single-frame GPU stamp (static borders already snapshotted ONCE!)
     const prevSmooth = playback.smooth;
     playback.smooth = false;
-    const hasOverlay = vectorBorders.enabled || layers.some(l => l.visible && (l.type === 'wind' || l.showContourLabels || l.showHL)) || mapLabels.length > 0;
+    const hasDynOverlay = spaghettiState.enabled || layers.some(
+      l => l.visible && (l.type === 'wind' || l.type === 'trajectory' || l.showContourLabels || l.showHL)
+    );
     const renderedPanels = [];
 
     try {
+      const mapSize = map.getSize();
+      const srcW = Math.max(1, mapSize.x);
+      const srcH = Math.max(1, mapSize.y);
       for (let i = 0; i < panelPlans.length; i++) {
         const { spec, panelT, layerDims } = panelPlans[i];
         for (let li = 0; li < layers.length; li++) {
@@ -3247,7 +3349,7 @@
           }
         }
 
-        render();
+        render(true);
 
         const ctx = cardCanvases[i].getContext('2d');
         ctx.drawImage(basemapSnap, 0, 0, tileW, tileH);
@@ -3260,9 +3362,14 @@
         if (topOvSnap) {
           ctx.drawImage(topOvSnap, 0, 0, tileW, tileH);
         }
-        if (hasOverlay) {
-          renderOverlay();
-          ctx.drawImage(overlayCanvas, 0, 0, tileW, tileH);
+        if (staticOvSnap) {
+          ctx.drawImage(staticOvSnap, 0, 0, tileW, tileH);
+        }
+        if (hasDynOverlay) {
+          ctx.save();
+          ctx.scale(tileW / srcW, tileH / srcH);
+          renderOverlay(ctx, srcW, srcH, 'dynamic');
+          ctx.restore();
         }
 
         if (!liveTime && overrideTimeIdx !== null && opts.anchorTimeIdx !== undefined && cardHeaders[i]) {
@@ -3318,11 +3425,12 @@
     stopPanelGridPlayback();
 
     const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
+    const qScale = Math.max(1.0, Math.min(3.5, Number(opts.qualityScale || 1.8)));
     const requestedCols = Number(opts.cols || 0);
     const mapRect = document.getElementById('map').getBoundingClientRect();
     const aspect = (mapRect.height > 40 && mapRect.width > 40) ? (mapRect.height / mapRect.width) : 0.62;
-    const tileW = Math.max(320, Math.min(640, Math.round(minW * 1.15)));
-    const tileH = Math.max(180, Math.round(tileW * aspect));
+    const tileW = Math.max(420, Math.min(1600, Math.round(minW * qScale)));
+    const tileH = Math.max(240, Math.round(tileW * aspect));
 
     pgContainer.innerHTML = '';
     if (requestedCols > 0) {
@@ -3353,9 +3461,10 @@
     await waitForTiles(800);
     const basemapSnap = snapshotBasemapCanvas(tileW, tileH);
     const topOvSnap = snapshotTopOverlaysCanvas(tileW, tileH);
+    const staticOvSnap = snapshotStaticOverlayCanvas(tileW, tileH);
 
     lastPanelGridData = null;
-    panelGridConfig = { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap };
+    panelGridConfig = { panelSpecs, opts, cardCanvases, cardHeaders, tileW, tileH, savedDims, basemapSnap, topOvSnap, staticOvSnap };
     panelGridActive = true;
     pgContainer.style.justifyContent = '';
     pgContainer.style.gap = '10px';
@@ -3474,6 +3583,7 @@
     setVectorBorders,
     setSpaghettiConfig,
     setTrajectories,
+    setTrajFollowCam,
     setProjection,
     setCanvasTheme,
     applyCameraSync,

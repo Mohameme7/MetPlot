@@ -612,7 +612,7 @@ def _make_reduction_helpers() -> dict[str, Any]:
         if isinstance(x, xr.DataArray):
             d = _resolve_dim(x, dim)
             out = x.diff(dim=d, n=int(n))
-            return out.reindex({d: x.coords[d]}, fill_value=0.0)
+            return out.reindex({d: x.coords[d]}).fillna(0.0)
         return np.diff(x, n=int(n))
 
     def fn_cumsum(x, dim="time"):
@@ -640,6 +640,17 @@ def _make_reduction_helpers() -> dict[str, Any]:
     def fn_where(cond, x, y=np.nan):
         return xr.where(cond, x, y)
 
+    def fn_daily_mean(x, dim="time"):
+        """Resample a DataArray to daily calendar means (Day 0, Day 1, ...) along time/valid_time."""
+        if not isinstance(x, xr.DataArray):
+            raise TypeError("daily_mean() requires a DataArray variable.")
+        d = _resolve_dim(x, dim)
+        target = x
+        if "valid_time" in x.coords and x.coords["valid_time"].dims == (d,) and not np.issubdtype(x.coords[d].dtype, np.datetime64):
+            target = x.swap_dims({d: "valid_time"})
+            d = "valid_time"
+        return target.resample({d: "1D"}).mean(skipna=True)
+
     return {
         "sum": fn_sum,
         "mean": fn_mean,
@@ -650,6 +661,7 @@ def _make_reduction_helpers() -> dict[str, Any]:
         "prob": fn_prob,
         "diff": fn_diff,
         "cumsum": fn_cumsum,
+        "daily_mean": fn_daily_mean,
         "sel": fn_sel,
         "isel": fn_isel,
         "where": fn_where,

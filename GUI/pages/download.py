@@ -147,26 +147,72 @@ def model_load(variables_file: str, levels_file: str, model: str, runs_container
     ]
 
     def _build_var_level_ui():
-        with ui.column().style("margin-top: 10px; padding: 10px;") as el:
+        with ui.column().style("margin-top: 10px; padding: 10px; width: 100%;") as el:
             state.temp_elements.append(el)
-            ui.label("Variables").style("font-size: 14px;")
-            keys = list(variables.keys())
-            for i in range(0, len(keys), 12):
-                with ui.row().classes("flex-wrap").style(
-                    "align-items: center; margin-bottom: -8px; justify-content: space-evenly; gap: 5px;"
-                ):
-                    for key in keys[i : i + 12]:
-                        levels_str = ", ".join(variables[key]["levels"])
-                        ui.checkbox(text=key).tooltip(
-                            f'Name: {variables[key]["name"]}, \n Levels: {levels_str}'
-                        ).mark("Variable")
+            var_items: list[tuple[ui.checkbox, str]] = []
+            with ui.row().classes("w-full items-center gap-3 mb-2"):
+                ui.label("Variables").style("font-size: 14px; font-weight: 600;")
+                var_count_lbl = ui.label(f"{len(variables)} / {len(variables)}").style("font-size: 11px; color: #94a3b8;")
 
-        with ui.column().style("margin-top: 15px; padding: 10px;") as el:
+                def _filter_vars(e=None):
+                    q = (var_search.value or "").strip().lower()
+                    toks = q.split()
+                    shown = 0
+                    for cb, hay in var_items:
+                        vis = (not toks) or all(tok in hay for tok in toks)
+                        cb.set_visibility(vis)
+                        if vis:
+                            shown += 1
+                    var_count_lbl.set_text(f"{shown} / {len(var_items)}")
+
+                var_search = ui.input(
+                    placeholder="Search variables by code or name (e.g. HGT, geopo, wind)...",
+                    on_change=_filter_vars,
+                ).props("dense outlined clearable").style("min-width: 280px; max-width: 420px; flex: 1;")
+                with var_search.add_slot("prepend"):
+                    ui.icon("search").props("size=xs color=grey-5")
+
+            with ui.row().classes("flex-wrap").style("align-items: center; gap: 4px 10px; width: 100%;"):
+                for key, info in variables.items():
+                    v_name = info.get("name", "") if isinstance(info, dict) else ""
+                    v_lvls = info.get("levels", []) if isinstance(info, dict) else []
+                    levels_str = ", ".join(str(x) for x in v_lvls)
+                    cb = ui.checkbox(text=key).tooltip(
+                        f"Name: {v_name}\nLevels: {levels_str}"
+                    ).mark("Variable")
+                    hay = f"{key} {v_name} {levels_str}".lower()
+                    var_items.append((cb, hay))
+
+        with ui.column().style("margin-top: 15px; padding: 10px; width: 100%;") as el:
             state.temp_elements.append(el)
-            ui.label("Vertical Levels").style("font-size: 14px;")
-            with ui.row().classes("flex-wrap").style("align-items: center; margin-bottom: -8px;"):
+            lvl_items: list[tuple[ui.checkbox, str]] = []
+            with ui.row().classes("w-full items-center gap-3 mb-2"):
+                ui.label("Vertical Levels").style("font-size: 14px; font-weight: 600;")
+                lvl_count_lbl = ui.label(f"{len(level_data)} / {len(level_data)}").style("font-size: 11px; color: #94a3b8;")
+
+                def _filter_lvls(e=None):
+                    q = (lvl_search.value or "").strip().lower()
+                    toks = q.split()
+                    shown = 0
+                    for cb, hay in lvl_items:
+                        vis = (not toks) or all(tok in hay for tok in toks)
+                        cb.set_visibility(vis)
+                        if vis:
+                            shown += 1
+                    lvl_count_lbl.set_text(f"{shown} / {len(lvl_items)}")
+
+                lvl_search = ui.input(
+                    placeholder="Search levels (e.g. 300, 500, 850, surface)...",
+                    on_change=_filter_lvls,
+                ).props("dense outlined clearable").style("min-width: 240px; max-width: 380px; flex: 1;")
+                with lvl_search.add_slot("prepend"):
+                    ui.icon("search").props("size=xs color=grey-5")
+
+            with ui.row().classes("flex-wrap").style("align-items: center; gap: 4px 10px; width: 100%;"):
                 for original, formatted in level_data:
-                    ui.checkbox(text=formatted).mark(f"Level {original}")
+                    cb = ui.checkbox(text=formatted).mark(f"Level {original}")
+                    hay = f"{formatted} {original}".lower()
+                    lvl_items.append((cb, hay))
 
     if vars_container is not None:
         with vars_container:

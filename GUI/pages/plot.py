@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from nicegui import app, run as run_nc, ui
 
 from components.navbar import global_navbar
+from pages import plot_dialogs
 from pages.analysis_dialogs import (
     open_cross_section_dialog,
     open_meteogram_dialog,
@@ -343,7 +344,7 @@ async def plot_page():
               } else if (e.data.type === 'metplot_panel_export_video') {
                 emitEvent('metplot_panel_export_video', e.data);
               } else if (e.data.type === 'metplot_point_picked') {
-                emitEvent('metplot_point_picked', e.data);
+                emitEvent('metplot_point_picked', Object.assign({}, e.data, { viewIdx }));
               } else if (e.data.type === 'metplot_xsec_picked') {
                 emitEvent('metplot_xsec_picked', e.data);
               }
@@ -383,6 +384,7 @@ async def plot_page():
         vb_cfg={"enabled": True, "showLabels": True, "color": "#111111", "width": 1.4},
         blend_mode="normal",
         trajectories=[],
+        traj_follow_cam=False,
         traj_cfg={"u_key": "", "v_key": "", "direction": "forward", "dim_indices": {}, "cluster": False, "max_days": 5.0},
         swipe_enabled=False,
         swipe_left=None,
@@ -395,6 +397,19 @@ async def plot_page():
             {"layer": "__all__", "proj": "mercator", "title": "", "subtitle": "", "watermark": "", "labels": []},
         ],
     )
+
+    busy_ui: dict = {"row": None, "lbl": None}
+
+    def set_busy(msg: str | None) -> None:
+        row = busy_ui.get("row")
+        lbl = busy_ui.get("lbl")
+        if row is None or lbl is None:
+            return
+        if msg:
+            lbl.set_text(msg)
+            row.set_visibility(True)
+        else:
+            row.set_visibility(False)
 
     def _all_cmap_names():
         return list(BUILTIN_COLORMAPS.keys()) + list(custom_colormaps.keys())
@@ -417,6 +432,8 @@ async def plot_page():
             return 1
         mx = 1
         for l in ps.layers:
+            if l.get("type") == "trajectory":
+                continue
             vk = l.get("varKey") if l["type"] == "scalar" else l.get("uVarKey")
             vi = _get_var_info(vk)
             if vi:
@@ -439,11 +456,21 @@ async def plot_page():
     def _specs_for_view(view_idx: int) -> tuple[list[dict], str | None]:
         vcfg = ps.mv_views[view_idx] if view_idx < len(ps.mv_views) else {"layer": "__all__"}
         chosen = vcfg.get("layer", "__all__")
+        # Trajectory layers targeting this view (or "all") overlay cleanly on top
+        traj_for_view = [
+            _serialize_layer(l)
+            for l in ps.layers
+            if l.get("type") == "trajectory" and str(l.get("targetView", "all")) in ("all", str(view_idx))
+        ]
         if chosen and chosen != "__all__":
             matched = [l for l in ps.layers if l["id"] == chosen]
             if matched:
-                return [_serialize_layer(dict(matched[0], visible=True))], matched[0]["id"]
-        return [_serialize_layer(l) for l in ps.layers], ps.active_id
+                base = [_serialize_layer(dict(matched[0], visible=True))]
+                if matched[0].get("type") != "trajectory":
+                    base.extend(traj_for_view)
+                return base, matched[0]["id"]
+        non_traj = [_serialize_layer(l) for l in ps.layers if l.get("type") != "trajectory"]
+        return non_traj + traj_for_view, ps.active_id
 
     async def sync_view_to_gl(view_idx: int, fit_bounds: bool = False):
         specs, act_id = _specs_for_view(view_idx)
@@ -686,6 +713,8 @@ async def plot_page():
             await open_skewt_dialog(lat, lon, int(round(ps.time_float)), ps.num_times, dims, _pending_png_saves, _run_js)
         elif mode == "trajectory":
             cfg = ps.traj_cfg
+            vi_clicked = int(data.get("viewIdx", 0))
+            set_busy("Tracing RK4 air parcel trajectory...")
             try:
                 res = await run_nc.io_bound(
                     dataset_mgr.compute_air_trajectory,
@@ -700,15 +729,36 @@ async def plot_page():
                     bool(cfg.get("cluster", False)),
                     float(cfg.get("max_days") or 0) or None,
                 )
-                ps.trajectories.append(res)
-                _run_js(f"window._metplotCallAll({_mv_count()}, 'setTrajectories', {json.dumps(ps.trajectories)})")
+                lid = f"traj_{ps.next_layer_num}"
+                ps.next_layer_num += 1
+                d_short = {"forward": "Fwd", "backward": "Bwd", "both": "Fwd+Bwd"}.get(cfg.get("direction", "forward"), "Traj")
+                tv = str(vi_clicked) if _mv_count() > 1 else "all"
+                ps.layers.append({
+                    "id": lid,
+                    "type": "trajectory",
+                    "visible": True,
+                    "opacity": 1.0,
+                    "customName": f"Traj ({d_short}) {lat:.1f}°, {lon:.1f}°",
+                    "targetView": tv,
+                    "trajData": res,
+                })
+                ps.active_id = lid
+                render_layer_stack()
+                populate_style_editor()
+                await sync_layers_to_gl(fit_bounds=False)
+                _run_js(f"window._metplotCallAll({_mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
+                follow_cam_sw.set_visibility(True)
+                follow_cam_sw.set_value(ps.traj_follow_cam)
                 n_pts = sum(len(t.get("points", [])) for t in res.get("tracks", []))
+                view_note = f" on View {vi_clicked + 1}" if tv != "all" else ""
                 ui.notify(
-                    f"Traced {cfg.get('direction', 'forward')} trajectory from ({lat:.2f}°, {lon:.2f}°) — {n_pts} pts.",
+                    f"Added trajectory layer{view_note} ({lat:.2f}°, {lon:.2f}°) — {n_pts} pts.",
                     type="positive",
                 )
             except Exception as exc:
                 ui.notify(f"Trajectory failed: {exc}", type="negative")
+            finally:
+                set_busy(None)
 
     async def _on_xsec_picked(e):
         data = e.args or {}
@@ -851,42 +901,6 @@ async def plot_page():
         populate_style_editor()
         await sync_layers_to_gl(fit_bounds=fit)
 
-    async def open_add_wind_dialog():
-        if not ps.meta or not ps.meta["variables"]:
-            ui.notify("Load a NetCDF or GRIB file first.", type="warning")
-            return
-        var_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
-        keys = list(var_opts.keys())
-        # Auto-guess U and V variables if present
-        guess_u = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("u", "u10", "u100", "ugrd", "u_component_of_wind")), keys[0])
-        guess_v = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("v", "v10", "v100", "vgrd", "v_component_of_wind")), keys[min(1, len(keys) - 1)])
-
-        with ui.dialog() as wdlg, ui.card().style("padding: 20px; width: 400px;"):
-            ui.label("Add Wind Vector Layer").style("font-size: 17px; font-weight: 700;")
-            u_sel = ui.select(label="U-Component (East-West)", options=var_opts, value=guess_u).classes("w-full")
-            v_sel = ui.select(label="V-Component (North-South)", options=var_opts, value=guess_v).classes("w-full")
-            style_sel = ui.select(
-                label="Vector Style",
-                options={"arrows": "Arrows", "barbs": "Wind Barbs (kt)", "streamlines": "Animated Streamlines"},
-                value="arrows",
-            ).classes("w-full")
-
-            async def _confirm_wind():
-                wl = _make_wind_layer(u_sel.value, v_sel.value)
-                wl["vectorStyle"] = style_sel.value
-                ps.layers.append(wl)
-                ps.active_id = wl["id"]
-                wdlg.close()
-                render_layer_stack()
-                populate_style_editor()
-                await sync_layers_to_gl(fit_bounds=False)
-                sidebar_tabs.set_value("Style")
-
-            with ui.row().classes("w-full justify-end gap-2 mt-3"):
-                ui.button("Cancel", on_click=wdlg.close, color="#3f3f46")
-                ui.button("Add Wind Layer", on_click=_confirm_wind, color="#ef4444")
-        wdlg.open()
-
     def _refresh_var_dropdowns():
         if not ps.meta:
             return
@@ -895,161 +909,41 @@ async def plot_page():
         w_u_select.set_options(var_opts)
         w_v_select.set_options(var_opts)
 
+    def _dlg_ctx() -> SimpleNamespace:
+        return SimpleNamespace(
+            ps=ps,
+            run_js=_run_js,
+            mv_count=_mv_count,
+            mv_cols=_mv_cols,
+            mv_ui_state=mv_ui_state,
+            get_var_info=_get_var_info,
+            active_layer=_active_layer,
+            all_cmap_names=_all_cmap_names,
+            make_scalar_layer=_make_scalar_layer,
+            make_wind_layer=_make_wind_layer,
+            autoscale_layer_frame=_autoscale_layer_frame,
+            add_scalar_layer_action=add_scalar_layer_action,
+            render_layer_stack=render_layer_stack,
+            populate_style_editor=populate_style_editor,
+            sync_layers_to_gl=sync_layers_to_gl,
+            push_layer_style=push_layer_style,
+            push_playback=push_playback,
+            refresh_var_dropdowns=_refresh_var_dropdowns,
+            set_busy=set_busy,
+            sidebar_tabs=sidebar_tabs,
+            plot_preset_sel=plot_preset_sel,
+            play_btn=play_btn,
+            follow_cam_sw=follow_cam_sw,
+        )
+
+    async def open_add_wind_dialog():
+        await plot_dialogs.open_add_wind_dialog(_dlg_ctx())
+
     async def open_formula_dialog():
-        if not ps.meta or not ps.meta["variables"]:
-            ui.notify("Load a NetCDF or GRIB file first.", type="warning")
-            return
-
-        # Build concise summary of loaded variable names & their extra/time dimensions
-        var_hints = []
-        for v in ps.meta["variables"]:
-            dims = []
-            if len(v.get("times") or []) > 1:
-                dims.append(f"time({len(v['times'])})")
-            for ed in v.get("extra_dims") or []:
-                dims.append(f"{ed['dim']}({len(ed['values'])})")
-            dim_s = f" [{', '.join(dims)}]" if dims else ""
-            var_hints.append(f"{v['var_name']}{dim_s}")
-        uid_hints = ", ".join(sorted(preset_store.unified_ids.keys()))
-
-        with ui.dialog() as fdlg, ui.card().style("padding: 20px; width: 580px; max-width: 95vw;"):
-            ui.label("Formula Builder & Saved Presets").style("font-size: 18px; font-weight: 700;")
-            ui.label(f"Loaded vars: {', '.join(var_hints)}").style(
-                "font-size: 11px; color: #38bdf8; word-break: break-word;"
-            )
-            ui.label(f"Unified IDs available in formulas: {uid_hints}").style(
-                "font-size: 11px; color: #a1a1aa; word-break: break-word;"
-            )
-            ui.label(
-                "Functions: sqrt, log10, exp, abs, clip, where, sum(x, dim='time'), mean(x, dim='number'), "
-                "std, min, max, percentile(x, 90, dim='number'), prob(x > 10, dim='number'), diff(x, dim='time'), cumsum, sel, isel"
-            ).style("font-size: 10px; color: #94a3b8; margin-bottom: 6px;")
-
-            def _preset_names():
-                return list(preset_store.formulas.keys())
-
-            with ui.row().classes("w-full gap-2 items-center"):
-                f_preset_sel = ui.select(
-                    label="Load Formula Preset",
-                    options=_preset_names(),
-                    value=None,
-                ).props("dense outlined clearable").classes("flex-1")
-
-                def _del_f_preset():
-                    if not f_preset_sel.value:
-                        return
-                    preset_store.delete_formula(f_preset_sel.value)
-                    f_preset_sel.set_options(_preset_names())
-                    f_preset_sel.set_value(None)
-                    ui.notify("Formula preset deleted.", type="info")
-
-                ui.button(icon="delete", on_click=_del_f_preset, color="#3f3f46").props("dense").tooltip("Delete selected preset")
-
-            f_name_in = ui.input(label="Derived Parameter Name", placeholder="e.g. Reflectivity_dBZ or Total_7d_Precip").props("dense outlined").classes("w-full")
-            f_expr_in = ui.textarea(
-                label="Formula Expression",
-                placeholder="e.g. sum(tp, dim='time') * 1000  or  where(tprate > 0, 10*log10(200*(tprate*3600)**1.6 + 1e-6), nan)",
-            ).props("dense outlined rows=3").classes("w-full").style("font-family: monospace;")
-            f_units_in = ui.input(label="Display Units", placeholder="e.g. dBZ, mm, m/s, %").props("dense outlined").classes("w-full")
-            f_desc_lbl = ui.label("").style("font-size: 11px; color: #94a3b8;")
-
-            def _on_pick_f_preset(e):
-                if e.value and e.value in preset_store.formulas:
-                    item = preset_store.formulas[e.value]
-                    f_name_in.set_value(e.value)
-                    f_expr_in.set_value(item.get("expression", ""))
-                    f_units_in.set_value(item.get("units", ""))
-                    f_desc_lbl.set_text(item.get("description", ""))
-
-            f_preset_sel.on_value_change(_on_pick_f_preset)
-
-            def _save_f_preset():
-                nm = (f_name_in.value or "").strip()
-                ex = (f_expr_in.value or "").strip()
-                if not nm or not ex:
-                    ui.notify("Enter both a Name and Expression to save.", type="warning")
-                    return
-                preset_store.upsert_formula(nm, ex, f_units_in.value or "")
-                f_preset_sel.set_options(_preset_names())
-                f_preset_sel.set_value(nm)
-                ui.notify(f"Saved formula preset '{nm}'.", type="positive")
-
-            async def _eval_and_add():
-                nm = (f_name_in.value or "").strip()
-                ex = (f_expr_in.value or "").strip()
-                un = (f_units_in.value or "").strip()
-                if not nm or not ex:
-                    ui.notify("Enter both a Name and Expression.", type="warning")
-                    return
-                try:
-                    new_key, new_meta = await run_nc.io_bound(
-                        dataset_mgr.add_formula_variable, nm, ex, un, preset_store
-                    )
-                    ps.meta = new_meta
-                    _refresh_var_dropdowns()
-                    layer = _make_scalar_layer(new_key, mode=0, opacity=1.0)
-                    layer["customName"] = nm
-                    layer["formulaExpr"] = ex
-                    if un:
-                        layer["displayUnit"] = un
-                    await _autoscale_layer_frame(layer)
-                    ps.layers.append(layer)
-                    ps.active_id = layer["id"]
-                    fdlg.close()
-                    render_layer_stack()
-                    populate_style_editor()
-                    await sync_layers_to_gl(fit_bounds=False)
-                    ui.notify(f"Computed '{nm}' and added layer!", type="positive")
-                except Exception as exc:
-                    ui.notify(f"Formula error: {exc}", type="negative")
-
-            with ui.row().classes("w-full justify-between items-center mt-3"):
-                ui.button("Save as Preset", icon="bookmark_add", on_click=_save_f_preset, color="#27272a").props("dense")
-                with ui.row().classes("gap-2"):
-                    ui.button("Cancel", on_click=fdlg.close, color="#3f3f46").props("dense")
-                    ui.button("Evaluate & Add Layer", icon="functions", on_click=_eval_and_add, color="#ef4444").props("dense")
-        fdlg.open()
+        await plot_dialogs.open_formula_dialog(_dlg_ctx())
 
     async def open_save_plot_preset_dialog():
-        if not ps.layers:
-            ui.notify("Add at least one layer before saving a plot preset.", type="warning")
-            return
-        with ui.dialog() as spdlg, ui.card().style("padding: 20px; width: 400px;"):
-            ui.label("Save Multi-Layer Plot Preset").style("font-size: 16px; font-weight: 700;")
-            ui.label(
-                "Saves your current layer stack (e.g. gh contours + tp shading + wind) so you can "
-                "re-apply it across any model or forecast file."
-            ).style("font-size: 11px; color: #94a3b8;")
-            p_name_in = ui.input(label="Preset Name", placeholder="e.g. 500hPa GH + Total Precip").props("dense outlined").classes("w-full")
-
-            def _confirm_save():
-                nm = (p_name_in.value or "").strip()
-                if not nm:
-                    ui.notify("Enter a preset name.", type="warning")
-                    return
-                saved_layers = []
-                for l in ps.layers:
-                    entry = dict(l)
-                    entry.pop("id", None)
-                    if l["type"] == "scalar":
-                        vi = _get_var_info(l["varKey"])
-                        entry["varSpec"] = vi["var_name"] if vi else l["varKey"]
-                    else:
-                        ui_v = _get_var_info(l["uVarKey"])
-                        vi_v = _get_var_info(l["vVarKey"])
-                        entry["uVarSpec"] = ui_v["var_name"] if ui_v else l["uVarKey"]
-                        entry["vVarSpec"] = vi_v["var_name"] if vi_v else l["vVarKey"]
-                    saved_layers.append(entry)
-                preset_store.upsert_plot_preset(nm, saved_layers)
-                plot_preset_sel.set_options(list(preset_store.plot_presets.keys()))
-                plot_preset_sel.set_value(nm)
-                spdlg.close()
-                ui.notify(f"Saved plot preset '{nm}' ({len(saved_layers)} layers).", type="positive")
-
-            with ui.row().classes("w-full justify-end gap-2 mt-3"):
-                ui.button("Cancel", on_click=spdlg.close, color="#3f3f46").props("dense")
-                ui.button("Save Preset", on_click=_confirm_save, color="#ef4444").props("dense")
-        spdlg.open()
+        await plot_dialogs.open_save_plot_preset_dialog(_dlg_ctx())
 
     async def apply_plot_preset_action():
         nm = plot_preset_sel.value
@@ -1157,13 +1051,17 @@ async def plot_page():
         play_btn.props("icon=play_arrow")
         await push_playback()
         status_label.set_text(f"Loading {Path(path_str).name} ...")
+        set_busy(f"Loading {Path(path_str).name}...")
         try:
             meta = await run_nc.io_bound(dataset_mgr.load_file, path_str, append)
         except Exception as exc:
             status_label.set_text("Load failed")
             ui.notify(f"Failed to load file: {exc}", type="negative")
             return
+        finally:
+            set_busy(None)
 
+        empty_state_overlay.set_visibility(False)
         ps.meta = meta
         if append:
             if path_str not in ps.loaded_files:
@@ -1244,144 +1142,7 @@ async def plot_page():
 
     # ---------------- Export Dialog ----------------
     async def open_export_dialog():
-        if not ps.layers:
-            ui.notify("Load a dataset first before exporting.", type="warning")
-            return
-        ps.playing = False
-        play_btn.props("icon=play_arrow")
-        await push_playback()
-
-        n_times = ps.num_times
-        drawn_box = await ui.run_javascript("window._metplotCall('getRegionBounds')", timeout=10.0)
-        view_box = await ui.run_javascript("window._metplotCall('getCurrentViewBounds')", timeout=10.0)
-        init_box = drawn_box or view_box or [45.0, 10.0, 20.0, 60.0]
-
-        with ui.dialog() as exp_dlg, ui.card().style("padding: 22px; width: 450px;"):
-            ui.label("Export Multi-Layer Animation (Video / GIF)").style("font-size: 18px; font-weight: 700;")
-            ui.label(
-                "Exports all visible layers (shading, contours, wind vectors, map labels, "
-                "OSM basemap & HUD) with smooth transitions."
-            ).style("font-size: 12px; color: #94a3b8; margin-bottom: 8px;")
-
-            fmt_select = ui.select(
-                label="Output Format",
-                options={"mp4": "MP4 Video (.mp4)", "gif": "Animated GIF (.gif)"},
-                value="mp4",
-            ).classes("w-full")
-
-            region_mode = ui.select(
-                label="Region",
-                options={
-                    "view": "Current Map Viewport",
-                    "drawn": "Drawn Box (Shift+Drag)" if drawn_box else "Drawn Box (none drawn yet)",
-                    "custom": "Custom Lat/Lon Bounding Box",
-                },
-                value="drawn" if drawn_box else "view",
-            ).classes("w-full")
-
-            with ui.grid(columns=2).classes("w-full gap-2") as bbox_grid:
-                exp_top = ui.number(label="Top Lat", value=init_box[0], format="%.3f")
-                exp_bot = ui.number(label="Bottom Lat", value=init_box[1], format="%.3f")
-                exp_left = ui.number(label="Left Lon", value=init_box[2], format="%.3f")
-                exp_right = ui.number(label="Right Lon", value=init_box[3], format="%.3f")
-            bbox_grid.bind_visibility_from(region_mode, "value", backward=lambda v: v == "custom")
-
-            with ui.row().classes("w-full gap-2"):
-                start_in = ui.number(label="Start Step", value=0, min=0, max=max(0, n_times - 1), step=1).classes("flex-1")
-                end_in = ui.number(label="End Step", value=max(0, n_times - 1), min=0, max=max(0, n_times - 1), step=1).classes("flex-1")
-
-            with ui.row().classes("w-full gap-2"):
-                subframes_select = ui.select(
-                    label="Smoothness (Sub-frames/step)",
-                    options={
-                        1: "1 (Discrete steps)",
-                        3: "3 (Light smooth)",
-                        6: "6 (Smooth)",
-                        12: "12 (Ultra smooth)",
-                    },
-                    value=6 if ps.smooth_interp else 1,
-                ).classes("flex-1")
-                fps_in = ui.number(label="Output FPS", value=24 if ps.smooth_interp else 6, min=1, max=60, step=1).classes("w-28")
-
-            include_hud_cb = ui.checkbox("Include Title, Timestamp & Colorbar HUD", value=True)
-            exp_progress = ui.linear_progress(value=0).classes("w-full")
-            exp_progress.set_visibility(False)
-            exp_status = ui.label("").style("font-size: 12px; color: #cbd5e1;")
-
-            async def run_export_action():
-                s_idx = max(0, min(n_times - 1, int(start_in.value or 0)))
-                e_idx = max(s_idx, min(n_times - 1, int(end_in.value or 0)))
-                subf = max(1, int(subframes_select.value or 1))
-                fps_val = max(1, min(60, int(fps_in.value or 24)))
-                fmt = fmt_select.value
-
-                bbox = None
-                if region_mode.value == "drawn":
-                    if not drawn_box:
-                        ui.notify("No Shift+Drag box drawn; using current map view.", type="warning")
-                    else:
-                        bbox = drawn_box
-                elif region_mode.value == "custom":
-                    bbox = [
-                        float(exp_top.value), float(exp_bot.value),
-                        float(exp_left.value), float(exp_right.value),
-                    ]
-
-                out_path = await file_select_save(
-                    save_filename=f"metplot_animation.{fmt}",
-                    file_types=(("MP4 Video (*.mp4)",) if fmt == "mp4" else ("Animated GIF (*.gif)",)),
-                )
-                if not out_path:
-                    return
-                if not out_path.lower().endswith(f".{fmt}"):
-                    out_path += f".{fmt}"
-
-                total_frames = (e_idx - s_idx) * subf + 1
-                export_go_btn.disable()
-                exp_progress.set_visibility(True)
-                exp_progress.set_value(0.05)
-                exp_status.set_text(f"Rendering {total_frames} multi-layer frames...")
-
-                sid = export_mgr.start(out_path, fmt=fmt, fps=fps_val)
-                try:
-                    opts = {
-                        "sessionId": sid,
-                        "startIdx": s_idx,
-                        "endIdx": e_idx,
-                        "includeHud": bool(include_hud_cb.value),
-                        "bbox": bbox,
-                        "subframes": subf,
-                    }
-                    timeout_sec = max(90.0, total_frames * 1.4 * _mv_count())
-                    if _mv_count() > 1:
-                        bg_hex = "#f8fafc" if mv_ui_state.theme == "light" else "#060b16"
-                        await _run_js(
-                            f"window._metplotExportMultiViewVideo({_mv_count()}, {_mv_cols()}, {json.dumps(bg_hex)}, {json.dumps(opts)})",
-                            timeout=timeout_sec,
-                        )
-                    else:
-                        await _run_js(
-                            f"window._metplotCall('runExport', {json.dumps(opts)})",
-                            timeout=timeout_sec,
-                        )
-                    exp_progress.set_value(0.85)
-                    exp_status.set_text(f"Encoding {fmt.upper()} file...")
-                    saved = await run_nc.io_bound(export_mgr.finish, sid)
-                    exp_progress.set_value(1.0)
-                    exp_status.set_text(f"Saved: {saved}")
-                    ui.notify(f"Exported successfully to {saved}", type="positive")
-                except Exception as exc:
-                    export_mgr.abort(sid)
-                    exp_status.set_text(f"Export failed: {exc}")
-                    ui.notify(f"Export failed: {exc}", type="negative")
-                finally:
-                    export_go_btn.enable()
-
-            with ui.row().classes("w-full justify-end gap-2 mt-3"):
-                ui.button("Cancel", on_click=exp_dlg.close, color="#3f3f46")
-                export_go_btn = ui.button("Save & Export", on_click=run_export_action, color="#ef4444")
-
-        exp_dlg.open()
+        await plot_dialogs.open_export_dialog(_dlg_ctx())
 
     # ---------------- Dynamic UI Builders (Layer Stack, Style Editor, Labels) ----------------
     def render_layer_stack():
@@ -1408,7 +1169,13 @@ async def plot_page():
                             _run_js(f"window._metplotCall('setActiveLayer', {json.dumps(lid)})")
 
                         with ui.column().style("gap: 1px; flex: 1; min-width: 0;").on("click", _select_layer):
-                            badge = "WIND" if layer["type"] == "wind" else ("CONTOUR" if layer["mode"] == 4 else "SCALAR")
+                            if layer["type"] == "trajectory":
+                                tv = str(layer.get("targetView", "all"))
+                                badge = "TRAJ" + (f" • V{int(tv) + 1}" if tv != "all" else " • ALL")
+                            elif layer["type"] == "wind":
+                                badge = "WIND"
+                            else:
+                                badge = "CONTOUR" if layer["mode"] == 4 else "SCALAR"
                             title = layer.get("customName") or layer.get("varKey", "Layer")
                             unit_s = layer.get("displayUnit", "")
                             sub = f"{badge} • {int(round(layer['opacity'] * 100))}%"
@@ -1434,6 +1201,11 @@ async def plot_page():
                                 ps.layers = [x for x in ps.layers if x["id"] != lid]
                                 if ps.active_id == lid:
                                     ps.active_id = ps.layers[-1]["id"] if ps.layers else None
+                                if not any(x.get("type") == "trajectory" for x in ps.layers):
+                                    ps.traj_follow_cam = False
+                                    follow_cam_sw.set_value(False)
+                                    follow_cam_sw.set_visibility(False)
+                                    _run_js(f"window._metplotCallAll({_mv_count()}, 'setTrajFollowCam', false)")
                                 render_layer_stack()
                                 populate_style_editor()
                                 await sync_layers_to_gl(fit_bounds=False)
@@ -1488,6 +1260,7 @@ async def plot_page():
                     label=f"Dim: {d_name}",
                     options=opts,
                     value=cur,
+                    with_input=True,
                     on_change=_on_dim_change,
                 ).props("dense outlined").classes("w-full")
 
@@ -1499,9 +1272,20 @@ async def plot_page():
                 style_header.set_text("No active layer selected")
                 scalar_editor_col.set_visibility(False)
                 wind_editor_col.set_visibility(False)
+                traj_editor_col.set_visibility(False)
                 return
 
             style_header.set_text(f"Editing: {layer.get('customName', layer['id'])}")
+            if layer["type"] == "trajectory":
+                scalar_editor_col.set_visibility(False)
+                wind_editor_col.set_visibility(False)
+                traj_editor_col.set_visibility(True)
+                tr_name_input.set_value(layer.get("customName", "Trajectory"))
+                tr_view_sel.set_value(str(layer.get("targetView", "all")))
+                tr_opacity_slider.set_value(float(layer.get("opacity", 1.0)))
+                tr_opacity_lbl.set_text(f"{int(round(float(layer.get('opacity', 1.0)) * 100))}%")
+                return
+            traj_editor_col.set_visibility(False)
             if layer["type"] == "scalar":
                 scalar_editor_col.set_visibility(True)
                 wind_editor_col.set_visibility(False)
@@ -1659,6 +1443,11 @@ async def plot_page():
                     options={260: "260 px (Compact)", 340: "340 px (Balanced)", 440: "440 px (Large)", 560: "560 px (XL)"},
                     value=340,
                 ).props("dense outlined").classes("flex-1")
+                qual_sel = ui.select(
+                    label="Panel Quality",
+                    options={1.2: "Standard (1.2×)", 1.8: "Sharp (1.8×)", 2.5: "HD (2.5×)", 3.2: "Ultra (3.2×)"},
+                    value=1.8,
+                ).props("dense outlined").classes("flex-1")
 
             pg_proj_sel = ui.select(
                 label="Panel Projection (keep current or switch to Globe / Polar!)",
@@ -1776,6 +1565,7 @@ async def plot_page():
                 opts = {
                     "cols": grid_cols,
                     "minPanelWidth": int(minw_sel.value or 340),
+                    "qualityScale": float(qual_sel.value or 1.8),
                     "fitAll": bool(fit_all_sw.value),
                     "gridTitle": grid_title,
                     "baseTitle": base_title,
@@ -2033,93 +1823,7 @@ async def plot_page():
                     ui.notify(msg, type="info")
 
             async def open_trajectory_dialog():
-                if not ps.meta or not ps.meta.get("variables"):
-                    ui.notify("Load a dataset with U and V wind components first.", type="warning")
-                    return
-                v_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
-                keys = list(v_opts.keys())
-                # Auto-detect U and V wind keys
-                auto_u = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("u", "u10", "u100", "ugrd", "u_10m")), keys[0])
-                auto_v = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("v", "v10", "v100", "vgrd", "v_10m")), keys[min(1, len(keys) - 1)])
-
-                with ui.dialog() as tdlg, ui.card().style("min-width: 440px; max-width: 520px; padding: 18px;"):
-                    ui.label("Air Parcel Trajectory Follower (RK4)").style("font-size: 16px; font-weight: 700;")
-                    ui.label(
-                        "Trace where an airmass travels (Forward) or came from (Backward) using 4th-order Runge-Kutta wind advection."
-                    ).style("font-size: 11px; color: #94a3b8; margin-bottom: 4px;")
-
-                    dir_sel = ui.select(
-                        label="Direction",
-                        options={
-                            "forward": "Forward (Where airmass goes →)",
-                            "backward": "Backward (Where airmass came from ←)",
-                            "both": "Both Forward & Backward (← →)",
-                        },
-                        value=ps.traj_cfg.get("direction", "forward"),
-                    ).props("dense outlined").classes("w-full")
-
-                    with ui.row().classes("w-full gap-2"):
-                        tu_sel = ui.select(label="U-Wind", options=v_opts, value=ps.traj_cfg.get("u_key") if ps.traj_cfg.get("u_key") in v_opts else auto_u).props("dense outlined").classes("flex-1")
-                        tv_sel = ui.select(label="V-Wind", options=v_opts, value=ps.traj_cfg.get("v_key") if ps.traj_cfg.get("v_key") in v_opts else auto_v).props("dense outlined").classes("flex-1")
-
-                    lvl_box = ui.column().classes("w-full gap-1")
-                    lvl_state = {"dim": None, "idx": 0}
-
-                    def _refresh_lvl():
-                        lvl_box.clear()
-                        vi = _get_var_info(tu_sel.value)
-                        if vi and vi.get("extra_dims"):
-                            ed = vi["extra_dims"][0]
-                            lvl_state["dim"] = ed["dim"]
-                            opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(ed["values"])}
-                            with lvl_box:
-                                ui.select(
-                                    label=f"Level / {ed['dim']}",
-                                    options=opts,
-                                    value=0,
-                                    on_change=lambda e: lvl_state.__setitem__("idx", int(e.value or 0)),
-                                ).props("dense outlined").classes("w-full")
-                        else:
-                            lvl_state["dim"] = None
-
-                    tu_sel.on_value_change(lambda _: _refresh_lvl())
-                    _refresh_lvl()
-
-                    with ui.row().classes("w-full gap-2 items-center mt-1"):
-                        max_days_in = ui.number(
-                            label="Max Days (0 = full file)",
-                            value=float(ps.traj_cfg.get("max_days", 5.0)),
-                            min=0,
-                            max=60,
-                            step=1,
-                        ).props("dense outlined").classes("flex-1")
-                        clust_sw = ui.switch("5-Parcel Cluster (±0.6°)", value=bool(ps.traj_cfg.get("cluster", False))).props("dense")
-
-                    def _start_traj_pick():
-                        ps.traj_cfg = {
-                            "u_key": tu_sel.value,
-                            "v_key": tv_sel.value,
-                            "direction": dir_sel.value or "forward",
-                            "dim_indices": ({lvl_state["dim"]: lvl_state["idx"]} if lvl_state["dim"] else {}),
-                            "cluster": bool(clust_sw.value),
-                            "max_days": float(max_days_in.value or 0.0),
-                        }
-                        tdlg.close()
-                        _run_js(f"window._metplotCallAll({_mv_count()}, 'setAnalysisPickMode', 'trajectory')")
-                        ui.notify("Click anywhere on the map to launch the air parcel trajectory!", type="info")
-
-                    def _clear_trajs():
-                        ps.trajectories = []
-                        _run_js(f"window._metplotCallAll({_mv_count()}, 'setTrajectories', [])")
-                        tdlg.close()
-                        ui.notify("Cleared all trajectories.", type="info")
-
-                    with ui.row().classes("w-full justify-between items-center mt-3"):
-                        ui.button("Clear All", on_click=_clear_trajs, color="#3f3f46").props("dense")
-                        with ui.row().classes("gap-2"):
-                            ui.button("Cancel", on_click=tdlg.close, color="#27272a").props("dense")
-                            ui.button("Click Map to Trace", icon="near_me", on_click=_start_traj_pick, color="#ef4444").props("dense")
-                tdlg.open()
+                await plot_dialogs.open_trajectory_dialog(_dlg_ctx())
 
             with ui.row().classes("w-full gap-1"):
                 ui.button("Meteogram", icon="show_chart", on_click=lambda: _pick_analysis("meteogram"), color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Click map for Point Time Series / Ensemble Plume")
@@ -2159,163 +1863,10 @@ async def plot_page():
                         ).props("dense").classes("flex-1")
 
                     async def open_diff_dialog():
-                        if not ps.meta or not ps.meta.get("variables"):
-                            ui.notify("Load (or + Merge) two models/variables first.", type="warning")
-                            return
-                        v_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
-                        keys = list(v_opts.keys())
-                        with ui.dialog() as ddlg, ui.card().style("min-width: 440px; max-width: 540px; padding: 18px;"):
-                            ui.label("Model / Run Difference (A − B)").style("font-size: 16px; font-weight: 700;")
-                            ui.label(
-                                "Auto-regrids B onto A's lat/lon grid (even across different models/resolutions) and plots A − B."
-                            ).style("font-size: 11px; color: #94a3b8;")
-                            va_sel = ui.select(label="Variable A (Target Grid)", options=v_opts, value=keys[0]).props("dense outlined").classes("w-full")
-                            vb_sel = ui.select(label="Variable B (Subtracted)", options=v_opts, value=keys[min(1, len(keys) - 1)]).props("dense outlined").classes("w-full")
-                            name_in = ui.input(label="Layer Name (optional)", placeholder="e.g. GFS − ECMWF 500hPa").props("dense outlined").classes("w-full")
-
-                            async def _run_diff():
-                                if not va_sel.value or not vb_sel.value:
-                                    return
-                                try:
-                                    vk, new_meta = await run_nc.io_bound(
-                                        dataset_mgr.add_diff_variable,
-                                        va_sel.value,
-                                        vb_sel.value,
-                                        None,
-                                        None,
-                                        (name_in.value or "").strip() or None,
-                                    )
-                                except Exception as exc:
-                                    ui.notify(f"Diff failed: {exc}", type="negative")
-                                    return
-                                ps.meta = new_meta
-                                _refresh_var_dropdowns()
-                                ddlg.close()
-                                await add_scalar_layer_action(var_key=vk, mode=0, opacity=1.0, fit=False)
-                                # Auto-apply diverging RdBu_r colormap centered symmetrically around 0
-                                lyr = _active_layer()
-                                if lyr and lyr.get("type") == "scalar":
-                                    if "RdBu_r" in _all_cmap_names():
-                                        lyr["cmapName"] = "RdBu_r"
-                                    lim = max(abs(float(lyr.get("vmin", -1))), abs(float(lyr.get("vmax", 1))), 1e-4)
-                                    lyr["vmin"] = round(-lim, 4)
-                                    lyr["vmax"] = round(lim, 4)
-                                    if (name_in.value or "").strip():
-                                        lyr["customName"] = name_in.value.strip()
-                                    populate_style_editor()
-                                    await push_layer_style(lyr)
-                                ui.notify("Added auto-regridded Model Diff (A − B) layer!", type="positive")
-
-                            with ui.row().classes("w-full justify-end gap-2 mt-2"):
-                                ui.button("Cancel", on_click=ddlg.close, color="#3f3f46").props("dense")
-                                ui.button("Compute A − B", icon="difference", on_click=_run_diff, color="#ef4444").props("dense")
-                        ddlg.open()
+                        await plot_dialogs.open_diff_dialog(_dlg_ctx())
 
                     async def open_ensemble_dialog():
-                        if not ps.meta or not ps.meta.get("variables"):
-                            ui.notify("Load an ensemble dataset first.", type="warning")
-                            return
-                        v_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
-                        active = _active_layer()
-                        default_vk = (active.get("varKey") if active and active.get("type") == "scalar" else None) or list(v_opts.keys())[0]
-
-                        with ui.dialog() as edlg, ui.card().style("min-width: 470px; max-width: 560px; padding: 18px;"):
-                            ui.label("Ensemble Statistics, Probability & Spaghetti").style("font-size: 16px; font-weight: 700;")
-                            ev_sel = ui.select(label="Ensemble Variable", options=v_opts, value=default_vk).props("dense outlined").classes("w-full")
-
-                            with ui.tabs().classes("w-full").props("dense active-color=red-5 indicator-color=red-5") as etabs:
-                                et_stat = ui.tab("Mean / Spread / Prob %")
-                                et_spag = ui.tab("Spaghetti Contours")
-
-                            with ui.tab_panels(etabs, value=et_stat).classes("w-full"):
-                                with ui.tab_panel(et_stat).style("padding: 8px 0;"):
-                                    stat_sel = ui.select(
-                                        label="Statistic",
-                                        options={
-                                            "mean": "Ensemble Mean",
-                                            "std": "Ensemble Spread (Std Dev σ)",
-                                            "prob": "Exceedance Probability (%)",
-                                            "min": "Ensemble Min",
-                                            "max": "Ensemble Max",
-                                        },
-                                        value="mean",
-                                    ).props("dense outlined").classes("w-full mb-2")
-                                    with ui.row().classes("w-full gap-2 items-center") as prob_row:
-                                        op_sel = ui.select(label="Condition", options={">": ">", ">=": "≥", "<": "<", "<=": "≤"}, value=">").props("dense outlined").style("width: 96px;")
-                                        thr_in = ui.number(label="Threshold (scaled unit)", value=0.0, format="%.3f").props("dense outlined").classes("flex-1")
-                                    prob_row.set_visibility(False)
-                                    stat_sel.on_value_change(lambda e: prob_row.set_visibility(e.value == "prob"))
-                                    ename_in = ui.input(label="Layer Name (optional)").props("dense outlined").classes("w-full mt-1")
-
-                                    async def _run_ens_stat():
-                                        cur = _active_layer()
-                                        sc = float(cur.get("scale", 1.0)) if (cur and cur.get("varKey") == ev_sel.value) else 1.0
-                                        off = float(cur.get("offset", 0.0)) if (cur and cur.get("varKey") == ev_sel.value) else 0.0
-                                        try:
-                                            vk, new_meta = await run_nc.io_bound(
-                                                dataset_mgr.add_ensemble_stat_variable,
-                                                ev_sel.value,
-                                                stat_sel.value,
-                                                None,
-                                                float(thr_in.value or 0.0),
-                                                op_sel.value or ">",
-                                                sc,
-                                                off,
-                                                (ename_in.value or "").strip() or None,
-                                            )
-                                        except Exception as exc:
-                                            ui.notify(f"Ensemble stat failed: {exc}", type="negative")
-                                            return
-                                        ps.meta = new_meta
-                                        _refresh_var_dropdowns()
-                                        edlg.close()
-                                        await add_scalar_layer_action(var_key=vk, mode=0, opacity=1.0, fit=False)
-                                        if stat_sel.value == "prob":
-                                            lyr = _active_layer()
-                                            if lyr:
-                                                lyr["vmin"], lyr["vmax"] = 0.0, 100.0
-                                                lyr["displayUnit"] = "%"
-                                                populate_style_editor()
-                                                await push_layer_style(lyr)
-                                        ui.notify("Added Ensemble statistic layer!", type="positive")
-
-                                    ui.button("Add Ensemble Layer", icon="layers", on_click=_run_ens_stat, color="#ef4444").props("dense").classes("w-full mt-3")
-
-                                with ui.tab_panel(et_spag).style("padding: 8px 0;"):
-                                    ui.label(
-                                        "Draws one iso-contour per ensemble member (color-coded) + a bold Ensemble Mean contour on top across all projections."
-                                    ).style("font-size: 11px; color: #94a3b8; margin-bottom: 6px;")
-                                    iso_in = ui.number(label="Iso-Contour Value (e.g. 5520 gpm or 1000 hPa)", value=5520.0, format="%.2f").props("dense outlined").classes("w-full")
-
-                                    async def _apply_spaghetti():
-                                        cur = _active_layer()
-                                        sc = float(cur.get("scale", 1.0)) if (cur and cur.get("varKey") == ev_sel.value) else 1.0
-                                        off = float(cur.get("offset", 0.0)) if (cur and cur.get("varKey") == ev_sel.value) else 0.0
-                                        didx = dict(cur.get("dimIndices") or {}) if (cur and cur.get("varKey") == ev_sel.value) else {}
-                                        cfg = {
-                                            "enabled": True,
-                                            "varKey": ev_sel.value,
-                                            "isoValue": float(iso_in.value or 0.0),
-                                            "dimIndices": didx,
-                                            "scale": sc,
-                                            "offset": off,
-                                        }
-                                        _run_js(f"window._metplotCallAll({_mv_count()}, 'setSpaghettiConfig', {json.dumps(cfg)})")
-                                        edlg.close()
-                                        ui.notify(f"Spaghetti overlay enabled @ {cfg['isoValue']:g}", type="positive")
-
-                                    def _clear_spaghetti():
-                                        _run_js(f"window._metplotCallAll({_mv_count()}, 'setSpaghettiConfig', {json.dumps({'enabled': False})})")
-                                        edlg.close()
-                                        ui.notify("Spaghetti overlay cleared.", type="info")
-
-                                    with ui.row().classes("w-full gap-2 mt-3"):
-                                        ui.button("Clear Spaghetti", on_click=_clear_spaghetti, color="#3f3f46").props("dense").classes("flex-1")
-                                        ui.button("Draw Spaghetti", icon="ssid_chart", on_click=_apply_spaghetti, color="#ef4444").props("dense").classes("flex-1")
-
-                            with ui.row().classes("w-full justify-end mt-2"):
-                                ui.button("Close", on_click=edlg.close, color="#27272a").props("dense")
-                        edlg.open()
+                        await plot_dialogs.open_ensemble_dialog(_dlg_ctx())
 
                     with ui.row().classes("w-full gap-1 mb-2"):
                         ui.button("Diff (A − B)", icon="difference", on_click=open_diff_dialog, color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Auto-regrid & subtract two models or runs (A − B)")
@@ -2408,7 +1959,7 @@ async def plot_page():
                                 populate_style_editor()
                                 await sync_layers_to_gl(fit_bounds=False)
 
-                        sc_var_select = ui.select(label="Variable", options={}, on_change=_sc_var_change).props("dense outlined").classes("w-full")
+                        sc_var_select = ui.select(label="Variable", options={}, with_input=True, on_change=_sc_var_change).props("dense outlined").classes("w-full")
 
                         sc_dims_col = ui.column().classes("w-full gap-1")
                         sc_dims_col.set_visibility(False)
@@ -2632,8 +2183,8 @@ async def plot_page():
                                 populate_style_editor()
                                 await sync_layers_to_gl(fit_bounds=False)
 
-                        w_u_select = ui.select(label="U-Component", options={}, on_change=_w_uv_change).props("dense outlined").classes("w-full")
-                        w_v_select = ui.select(label="V-Component", options={}, on_change=_w_uv_change).props("dense outlined").classes("w-full")
+                        w_u_select = ui.select(label="U-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
+                        w_v_select = ui.select(label="V-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
 
                         w_dims_col = ui.column().classes("w-full gap-1")
                         w_dims_col.set_visibility(False)
@@ -2705,8 +2256,41 @@ async def plot_page():
                             w_unit_mult_input = ui.number(label="Scale (×)", value=1.0, format="%.5g", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
                             w_unit_label_input = ui.input(label="Unit", value="m/s", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
 
+                    # -- Trajectory Layer Editor --
+                    with ui.column().classes("w-full gap-2") as traj_editor_col:
+                        async def _tr_style_change(_=None):
+                            if ps.syncing_editor:
+                                return
+                            l = _active_layer()
+                            if l and l.get("type") == "trajectory":
+                                l["customName"] = tr_name_input.value or "Trajectory"
+                                l["targetView"] = tr_view_sel.value or "all"
+                                l["opacity"] = float(tr_opacity_slider.value or 1.0)
+                                tr_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
+                                render_layer_stack()
+                                await sync_layers_to_gl(fit_bounds=False)
+
+                        tr_name_input = ui.input(label="Trajectory Name", on_change=_tr_style_change).props("dense outlined").classes("w-full")
+                        tr_view_sel = ui.select(
+                            label="Show on Map View",
+                            options={
+                                "all": "All Views",
+                                "0": "View 1 Only",
+                                "1": "View 2 Only",
+                                "2": "View 3 Only",
+                                "3": "View 4 Only",
+                            },
+                            value="all",
+                            on_change=_tr_style_change,
+                        ).props("dense outlined").classes("w-full")
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
+                            tr_opacity_lbl = ui.label("100%").style("font-size: 12px; color: #94a3b8;")
+                        tr_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=1.0, on_change=_tr_style_change).classes("w-full")
+
                     scalar_editor_col.set_visibility(False)
                     wind_editor_col.set_visibility(False)
+                    traj_editor_col.set_visibility(False)
 
                 # -------- TAB 3: MAP BASEMAP, PROJECTION, TITLE & CUSTOM LABELS --------
                 with ui.tab_panel(tab_labels).style("padding: 8px 2px;"):
@@ -3079,15 +2663,43 @@ async def plot_page():
                         _pending_png_saves.pop(tok, None)
                         ui.notify(f"Snapshot PNG failed: {exc}", type="negative")
 
-                mv_save_btn = ui.button("Snapshot PNG", icon="photo_camera", on_click=_export_mv_png, color="#ef4444").props("dense size=sm").tooltip(
-                    "One-click PNG snapshot of the current view (or stitched Multi-View)"
-                )
+                with ui.row().style("align-items: center; gap: 8px; flex-wrap: nowrap;"):
+                    with ui.row().style("align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35);") as _busy_row:
+                        ui.spinner("dots", size="xs", color="red-4")
+                        _busy_lbl = ui.label("Working...").style("font-size: 11px; color: #fca5a5; font-weight: 600;")
+                    _busy_row.set_visibility(False)
+                    busy_ui["row"] = _busy_row
+                    busy_ui["lbl"] = _busy_lbl
+
+                    mv_save_btn = ui.button("Snapshot PNG", icon="photo_camera", on_click=_export_mv_png, color="#ef4444").props("dense size=sm").tooltip(
+                        "One-click PNG snapshot of the current view (or stitched Multi-View)"
+                    )
 
             # Seamless borderless Views Grid Container (gap: 0, no dividers choking plots!)
-            views_grid = ui.element("div").style(
-                "flex: 1; width: 100%; min-height: 0; display: grid; grid-template-columns: 1fr; "
-                "grid-template-rows: 1fr; gap: 0; background: #060b16; overflow: hidden;"
-            )
+            with ui.element("div").style("flex: 1; width: 100%; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden;"):
+                views_grid = ui.element("div").style(
+                    "flex: 1; width: 100%; min-height: 0; display: grid; grid-template-columns: 1fr; "
+                    "grid-template-rows: 1fr; gap: 0; background: #060b16; overflow: hidden;"
+                )
+
+                with ui.column().style(
+                    "position: absolute; inset: 0; z-index: 20; align-items: center; justify-content: center; "
+                    "pointer-events: none; padding: 24px;"
+                ) as empty_state_overlay:
+                    with ui.card().style(
+                        "pointer-events: auto; background: rgba(24, 24, 27, 0.92); backdrop-filter: blur(8px); "
+                        "border: 1px solid #3f3f46; border-radius: 14px; padding: 26px 30px; max-width: 440px; "
+                        "align-items: center; text-align: center; gap: 10px; box-shadow: 0 18px 40px rgba(0,0,0,0.45);"
+                    ):
+                        ui.icon("public", size="44px", color="red-5")
+                        ui.label("No Weather Dataset Loaded").style("font-size: 18px; font-weight: 700; color: #f8fafc;")
+                        ui.label(
+                            "Open a NetCDF or GRIB2 file to start plotting on 3D Globes, Polar discs, or interactive maps."
+                        ).style("font-size: 12px; color: #94a3b8; line-height: 1.45;")
+                        with ui.row().classes("w-full justify-center gap-2 mt-2 flex-wrap"):
+                            ui.button("Open File", icon="folder_open", on_click=lambda: pick_data_file(False), color="#ef4444").props("dense")
+                            ui.button("Apply .metplot", icon="style", on_click=open_project_action, color="#27272a").props("dense")
+                            ui.button("Download Data", icon="cloud_download", on_click=lambda: ui.navigate.to("/download"), color="#27272a").props("dense")
 
             def _build_pane_header(vi: int):
                 with ui.row().style(
@@ -3214,6 +2826,15 @@ async def plot_page():
 
                 ui.switch("Smooth 60fps", value=True, on_change=_on_smooth_toggle).props("dense")
 
+                def _on_follow_cam_toggle(e):
+                    ps.traj_follow_cam = bool(e.value)
+                    _run_js(f"window._metplotCallAll({_mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
+
+                follow_cam_sw = ui.switch("Follow Parcel", value=False, on_change=_on_follow_cam_toggle).props("dense color=cyan").tooltip(
+                    "Keep the map / 3D globe centered on the moving air parcel during playback & MP4/GIF export"
+                )
+                follow_cam_sw.set_visibility(False)
+
                 async def _on_speed_change(e):
                     ps.steps_per_sec = float(e.value)
                     await push_playback()
@@ -3235,6 +2856,7 @@ async def plot_page():
             plot_app_state.pending_file = None
             await load_dataset_path(target, append=False)
         elif dataset_mgr.file_path:
+            empty_state_overlay.set_visibility(False)
             ps.meta = dataset_mgr.get_metadata()
             file_path_input.set_value(ps.meta["file_path"])
             status_label.set_text(f"Loaded: {ps.meta['file_name']} ({len(ps.meta['variables'])} vars)")

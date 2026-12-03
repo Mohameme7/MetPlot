@@ -192,8 +192,8 @@ def _find_base_datetime(da: xr.DataArray) -> np.datetime64 | None:
     for cname in ("time", "forecast_reference_time", "init_time", "reftime", "analysis_time", "reference_time"):
         if cname in da.coords:
             arr = da.coords[cname].values
-            if np.issubdtype(arr.dtype, np.datetime64):
-                v = arr.flat[0] if arr.ndim > 0 else arr.item()
+            if np.issubdtype(arr.dtype, np.datetime64) and arr.size > 0:
+                v = np.datetime64(arr.flat[0])
                 if not np.isnat(v):
                     return np.datetime64(v, "m")
             elif arr.size > 0:
@@ -726,6 +726,57 @@ class DatasetManager:
             self._frame_cache_bytes -= len(old_payload)
         return key, self.get_metadata()
 
+    @staticmethod
+    def _detect_ensemble_dim(da: xr.DataArray, entry: VariableEntry, ens_dim: str | None = None) -> str:
+        """Find the ensemble/member dimension on a DataArray, or raise ValueError."""
+        if ens_dim and ens_dim in da.dims:
+            return ens_dim
+        for cand in ("number", "member", "ensemble", "realization", "ens", "perturbation"):
+            for d in da.dims:
+                if d.lower() == cand:
+                    return d
+        for ed in entry.extra_dims:
+            if ed["dim"] in da.dims and da.sizes[ed["dim"]] > 1:
+                return ed["dim"]
+        raise ValueError("This variable has no multi-member ensemble dimension.")
+
+    @staticmethod
+    def _slice_extra_dims(
+        da: xr.DataArray,
+        entry: VariableEntry,
+        dim_indices: dict[str, int] | None = None,
+        level_idx: int = 0,
+        skip_dim: str | None = None,
+    ) -> xr.DataArray:
+        """Slice all non-geo, non-time extra dimensions (except skip_dim) to the selected indices."""
+        dmap = dict(dim_indices or {})
+        for ed in entry.extra_dims:
+            dn = ed["dim"]
+            if dn == skip_dim or dn not in da.dims:
+                continue
+            raw_i = dmap.get(dn, level_idx if dn == entry.level_dim else 0)
+            idx = max(0, min(da.sizes[dn] - 1, int(raw_i)))
+            da = da.isel({dn: idx}, drop=True)
+        return da
+
+    @staticmethod
+    def _normalize_geo_array(
+        arr: np.ndarray, lats: np.ndarray, lons: np.ndarray, lat_ascending: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Normalize a (..., lat, lon) array so lons are [-180, 180] ascending and lats are ordered."""
+        if np.nanmax(lons) > 180.001:
+            lons = ((lons + 180.0) % 360.0) - 180.0
+            ord_lon = np.argsort(lons)
+            lons = lons[ord_lon]
+            arr = arr[..., :, ord_lon]
+        elif lons.size > 1 and lons[0] > lons[-1]:
+            lons = lons[::-1]
+            arr = arr[..., :, ::-1]
+        if lats.size > 1 and ((lat_ascending and lats[0] > lats[-1]) or (not lat_ascending and lats[0] < lats[-1])):
+            lats = lats[::-1]
+            arr = arr[..., ::-1, :]
+        return arr, lats, lons
+
     def add_diff_variable(
         self,
         var_key_a: str,
@@ -741,21 +792,8 @@ class DatasetManager:
             if ea is None or eb is None:
                 raise ValueError("Both Variable A and Variable B must be loaded.")
 
-            da_a = self.datasets[ea.ds_index][ea.var_name]
-            da_b = self.datasets[eb.ds_index][eb.var_name]
-
-            # Slice any non-time extra dims so 2D/3D diff works cleanly
-            for d_map, entry, is_a in ((dim_a or {}, ea, True), (dim_b or {}, eb, False)):
-                target = da_a if is_a else da_b
-                for ed in entry.extra_dims:
-                    dn = ed["dim"]
-                    if dn in target.dims:
-                        idx = max(0, min(target.sizes[dn] - 1, int(d_map.get(dn, 0))))
-                        target = target.isel({dn: idx}, drop=True)
-                if is_a:
-                    da_a = target
-                else:
-                    da_b = target
+            da_a = self._slice_extra_dims(self.datasets[ea.ds_index][ea.var_name], ea, dim_a)
+            da_b = self._slice_extra_dims(self.datasets[eb.ds_index][eb.var_name], eb, dim_b)
 
             def _norm_geo(da: xr.DataArray, lat_d: str, lon_d: str) -> xr.DataArray:
                 # Normalize longitude to [-180, 180] and sort both lat & lon ascending
@@ -826,22 +864,7 @@ class DatasetManager:
             da = self.datasets[entry.ds_index][entry.var_name]
 
             # Auto-detect ensemble dimension if not specified
-            if not ens_dim or ens_dim not in da.dims:
-                for cand in ("number", "member", "ensemble", "realization", "ens", "perturbation"):
-                    for d in da.dims:
-                        if d.lower() == cand:
-                            ens_dim = d
-                            break
-                    if ens_dim:
-                        break
-            if not ens_dim or ens_dim not in da.dims:
-                # Fallback: pick first extra_dim with size > 1
-                for ed in entry.extra_dims:
-                    if ed["dim"] in da.dims and da.sizes[ed["dim"]] > 1:
-                        ens_dim = ed["dim"]
-                        break
-            if not ens_dim or ens_dim not in da.dims:
-                raise ValueError("This variable has no multi-member ensemble dimension.")
+            ens_dim = self._detect_ensemble_dim(da, entry, ens_dim)
 
             st = stat_type.lower().strip()
             units = entry.units
@@ -899,53 +922,19 @@ class DatasetManager:
                 raise ValueError(f"Variable not found: {var_key}")
             da = self.datasets[entry.ds_index][entry.var_name]
 
-            if not ens_dim or ens_dim not in da.dims:
-                for cand in ("number", "member", "ensemble", "realization", "ens"):
-                    for d in da.dims:
-                        if d.lower() == cand:
-                            ens_dim = d
-                            break
-                    if ens_dim:
-                        break
-            if not ens_dim or ens_dim not in da.dims:
-                for ed in entry.extra_dims:
-                    if ed["dim"] in da.dims and da.sizes[ed["dim"]] > 1:
-                        ens_dim = ed["dim"]
-                        break
-            if not ens_dim or ens_dim not in da.dims:
-                raise ValueError("No ensemble dimension found on this variable.")
+            ens_dim = self._detect_ensemble_dim(da, entry, ens_dim)
 
             if entry.time_dim and entry.time_dim in da.dims:
                 ti = max(0, min(da.sizes[entry.time_dim] - 1, int(time_idx)))
                 da = da.isel({entry.time_dim: ti})
-            dmap = dict(dim_indices or {})
-            for ed in entry.extra_dims:
-                dn = ed["dim"]
-                if dn == ens_dim or dn not in da.dims:
-                    continue
-                idx = int(dmap.get(dn, level_idx if dn == entry.level_dim else 0))
-                idx = max(0, min(da.sizes[dn] - 1, idx))
-                da = da.isel({dn: idx})
+            da = self._slice_extra_dims(da, entry, dim_indices, level_idx=level_idx, skip_dim=ens_dim)
 
             lats = np.asarray(da[entry.lat_dim].values, dtype=np.float64)
             lons = np.asarray(da[entry.lon_dim].values, dtype=np.float64)
-            if np.nanmax(lons) > 180.001:
-                lons = ((lons + 180.0) % 360.0) - 180.0
-                order_lon = np.argsort(lons)
-                lons = lons[order_lon]
-            else:
-                order_lon = None
-            flip_lat = lats[0] < lats[-1]
-            if flip_lat:
-                lats = lats[::-1]
-
             arr3d = np.asarray(
                 da.transpose(ens_dim, entry.lat_dim, entry.lon_dim).values, dtype=np.float32
             )
-            if order_lon is not None:
-                arr3d = arr3d[:, :, order_lon]
-            if flip_lat:
-                arr3d = arr3d[:, ::-1, :]
+            arr3d, lats, lons = self._normalize_geo_array(arr3d, lats, lons, lat_ascending=False)
 
             arr3d = arr3d * float(scale) + float(offset)
             h, w = arr3d.shape[1], arr3d.shape[2]
@@ -1005,42 +994,17 @@ class DatasetManager:
             if eu is None or ev is None:
                 raise ValueError("Both U-wind and V-wind variables must be selected.")
 
-            dau = self.datasets[eu.ds_index][eu.var_name]
-            dav = self.datasets[ev.ds_index][ev.var_name]
-
-            dmap = dict(dim_indices or {})
-            for entry, is_u in ((eu, True), (ev, False)):
-                da = dau if is_u else dav
-                for ed in entry.extra_dims:
-                    dn = ed["dim"]
-                    if dn in da.dims:
-                        idx = max(0, min(da.sizes[dn] - 1, int(dmap.get(dn, 0))))
-                        da = da.isel({dn: idx}, drop=True)
-                if is_u:
-                    dau = da
-                else:
-                    dav = da
+            dau = self._slice_extra_dims(self.datasets[eu.ds_index][eu.var_name], eu, dim_indices)
+            dav = self._slice_extra_dims(self.datasets[ev.ds_index][ev.var_name], ev, dim_indices)
 
             if not eu.time_dim or eu.time_dim not in dau.dims or dau.sizes[eu.time_dim] < 2:
                 raise ValueError("Wind variables need at least 2 time steps to compute a trajectory.")
 
-            # Normalize coordinates: ascending lat, ascending lon in [-180, 180]
-            def _extract_3d(da: xr.DataArray, e: VarEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            def _extract_3d(da: xr.DataArray, e: VariableEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 lats = np.asarray(da[e.lat_dim].values, dtype=np.float64)
                 lons = np.asarray(da[e.lon_dim].values, dtype=np.float64)
                 arr = np.asarray(da.transpose(e.time_dim, e.lat_dim, e.lon_dim).values, dtype=np.float32)
-                if np.nanmax(lons) > 180.001:
-                    lons = ((lons + 180.0) % 360.0) - 180.0
-                    ord_lon = np.argsort(lons)
-                    lons = lons[ord_lon]
-                    arr = arr[:, :, ord_lon]
-                elif lons[0] > lons[-1]:
-                    lons = lons[::-1]
-                    arr = arr[:, :, ::-1]
-                if lats[0] > lats[-1]:
-                    lats = lats[::-1]
-                    arr = arr[:, ::-1, :]
-                return arr, lats, lons
+                return self._normalize_geo_array(arr, lats, lons, lat_ascending=True)
 
             u3d, lats, lons = _extract_3d(dau, eu)
             v3d, _, _ = _extract_3d(dav, ev)
@@ -1292,6 +1256,7 @@ class DatasetManager:
         dim_indices: dict[str, int] | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Extract a 2D grid (North-to-South, West-to-East) + metadata for any dims (incl. ensembles)."""
+        # Fast O(1) LRU frame cache lookup + per-dataset I/O lock (releases global lock for numpy packing!)
         with self._lock:
             if var_key not in self.variables:
                 raise KeyError(f"Unknown variable: {var_key}")
@@ -1317,23 +1282,26 @@ class DatasetManager:
                     val_s = f"{ed['values'][idx_clamped]} {ed['units']}".strip()
                     dim_labels.append(f"{dname}={val_s}" if len(entry.extra_dims) > 1 else val_s)
 
-            # Collapse any remaining unexpected dims to index 0
             for d in da.dims:
                 if d not in (entry.lat_dim, entry.lon_dim) and d not in isel_dict:
                     isel_dict[d] = 0
 
-            # Fast O(1) LRU frame cache lookup
             cache_key = (var_key, tuple(sorted(isel_dict.items())))
             cached = self._frame_cache.get(cache_key)
             if cached is not None:
                 self._frame_cache.move_to_end(cache_key)
                 return cached
 
+            ds_locks = getattr(self, "_ds_locks", None)
+            if ds_locks is None:
+                ds_locks = self._ds_locks = {}
+            ds_lock = ds_locks.setdefault(entry.ds_index, threading.Lock())
+            geom = self._grid_geom_cache.get(var_key)
+
+        # Read raw 2D slice under per-dataset lock only (allows parallel reads across files & lock-free numpy work)
+        with ds_lock:
             slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim)
             data = np.array(slice_da.values, dtype=np.float32, copy=True)
-
-            # Cache lat/lon bounds & sort/flip instructions per variable (computed once!)
-            geom = self._grid_geom_cache.get(var_key)
             if geom is None:
                 lats = np.asarray(slice_da.coords[entry.lat_dim].values, dtype=np.float64)
                 lons = np.asarray(slice_da.coords[entry.lon_dim].values, dtype=np.float64)
@@ -1358,82 +1326,81 @@ class DatasetManager:
                     lon_order,
                     flip_lon,
                 )
-                self._grid_geom_cache[var_key] = geom
+                with self._lock:
+                    self._grid_geom_cache[var_key] = geom
 
-            lat_min, lat_max, lon_min, lon_max, flip_lat, lon_order, flip_lon = geom
-            if lon_order is not None:
-                data = data[:, lon_order]
-            elif flip_lon:
-                data = data[:, ::-1]
-            if flip_lat:
-                data = data[::-1, :]
+        # Lock-free numpy normalization, min/max & uint16 quantization across threads
+        lat_min, lat_max, lon_min, lon_max, flip_lat, lon_order, flip_lon = geom
+        if lon_order is not None:
+            data = data[:, lon_order]
+        elif flip_lon:
+            data = data[:, ::-1]
+        if flip_lat:
+            data = data[::-1, :]
 
-            # Fast min/max
-            with np.errstate(all="ignore"):
-                frame_min = float(np.nanmin(data))
-                frame_max = float(np.nanmax(data))
-            if not (np.isfinite(frame_min) and np.isfinite(frame_max)):
-                frame_min, frame_max = 0.0, 1.0
+        with np.errstate(all="ignore"):
+            frame_min = float(np.nanmin(data))
+            frame_max = float(np.nanmax(data))
+        if not (np.isfinite(frame_min) and np.isfinite(frame_max)):
+            frame_min, frame_max = 0.0, 1.0
 
-            height, width = data.shape
-            use_uint16 = (height * width) > 1_000_000
+        height, width = data.shape
+        use_uint16 = (height * width) > 1_000_000
 
-            if use_uint16:
-                # 16-bit quantization (0..65534, 65535 = NaN) -> 2x smaller transfer & GPU VRAM, full spatial res
-                span = frame_max - frame_min
-                inv_span = (65534.0 / span) if span > 1e-12 else 0.0
-                finite_mask = np.isfinite(data)
-                q = np.empty(data.shape, dtype="<u2")
-                if inv_span > 0.0:
-                    scaled = np.clip((data - frame_min) * inv_span, 0.0, 65534.0)
-                    q[:] = np.where(finite_mask, scaled.astype(np.uint16), np.uint16(65535))
-                else:
-                    q[:] = np.where(finite_mask, np.uint16(0), np.uint16(65535))
-                payload = q.tobytes()
-                dtype_name = "uint16"
+        if use_uint16:
+            span = frame_max - frame_min
+            inv_span = (65534.0 / span) if span > 1e-12 else 0.0
+            finite_mask = np.isfinite(data)
+            q = np.empty(data.shape, dtype="<u2")
+            if inv_span > 0.0:
+                scaled = np.clip((data - frame_min) * inv_span, 0.0, 65534.0)
+                q[:] = np.where(finite_mask, scaled.astype(np.uint16), np.uint16(65535))
             else:
-                np.nan_to_num(data, copy=False, nan=-9.99e30, posinf=-9.99e30, neginf=-9.99e30)
-                payload = np.ascontiguousarray(data, dtype="<f4").tobytes()
-                dtype_name = "float32"
+                q[:] = np.where(finite_mask, np.uint16(0), np.uint16(65535))
+            payload = q.tobytes()
+            dtype_name = "uint16"
+        else:
+            np.nan_to_num(data, copy=False, nan=-9.99e30, posinf=-9.99e30, neginf=-9.99e30)
+            payload = np.ascontiguousarray(data, dtype="<f4").tobytes()
+            dtype_name = "float32"
 
-            time_label = entry.times[t_idx] if t_idx < len(entry.times) else ""
-            # If valid_time is multi-dimensional (e.g. time_run x step), resolve exact date for selected run
-            if entry.time_dim and "valid_time" in da.coords and da.coords["valid_time"].ndim >= 2:
-                try:
-                    vt_da = da.coords["valid_time"]
-                    vt_isel = {k: v for k, v in isel_dict.items() if k in vt_da.dims}
-                    if vt_isel:
-                        time_label = _format_time_label(vt_da.isel(vt_isel).values)
-                except Exception:
-                    pass
-            level_label = " • ".join(dim_labels)
+        time_label = entry.times[t_idx] if t_idx < len(entry.times) else ""
+        if entry.time_dim and "valid_time" in da.coords and da.coords["valid_time"].ndim >= 2:
+            try:
+                vt_da = da.coords["valid_time"]
+                vt_isel = {k: v for k, v in isel_dict.items() if k in vt_da.dims}
+                if vt_isel:
+                    time_label = _format_time_label(vt_da.isel(vt_isel).values)
+            except Exception:
+                pass
+        level_label = " • ".join(dim_labels)
 
-            meta = {
-                "width": int(width),
-                "height": int(height),
-                "dtype": dtype_name,
-                "latMin": lat_min,
-                "latMax": lat_max,
-                "lonMin": lon_min,
-                "lonMax": lon_max,
-                "frameMin": frame_min,
-                "frameMax": frame_max,
-                "varName": entry.var_name,
-                "label": entry.label,
-                "units": entry.units,
-                "timeIdx": t_idx,
-                "timeLabel": time_label,
-                "levelLabel": level_label,
-            }
-            # Store in memory-bounded LRU cache
-            item_bytes = len(payload)
+        meta = {
+            "width": int(width),
+            "height": int(height),
+            "dtype": dtype_name,
+            "latMin": lat_min,
+            "latMax": lat_max,
+            "lonMin": lon_min,
+            "lonMax": lon_max,
+            "frameMin": frame_min,
+            "frameMax": frame_max,
+            "varName": entry.var_name,
+            "label": entry.label,
+            "units": entry.units,
+            "timeIdx": t_idx,
+            "timeLabel": time_label,
+            "levelLabel": level_label,
+        }
+        item_bytes = len(payload)
+        with self._lock:
             if item_bytes <= self._frame_cache_max_bytes:
                 self._frame_cache[cache_key] = (payload, meta)
                 self._frame_cache_bytes += item_bytes
                 while self._frame_cache_bytes > self._frame_cache_max_bytes and self._frame_cache:
                     _, (ev_payload, _) = self._frame_cache.popitem(last=False)
                     self._frame_cache_bytes -= len(ev_payload)
-            return payload, meta
+        return payload, meta
 
     def get_global_minmax(
         self,
@@ -1627,7 +1594,7 @@ class GridWebSocketServer:
         self.port: int = 0
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="grid-ws")
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="grid-ws")
 
     def start(self) -> int:
         if self._thread is not None and self._thread.is_alive():
@@ -1652,7 +1619,10 @@ class GridWebSocketServer:
 
         async def handler(ws):
             loop = asyncio.get_running_loop()
-            async for message in ws:
+            send_lock = asyncio.Lock()
+
+            async def _handle_msg(message: str | bytes):
+                req = None
                 try:
                     req = json.loads(message)
                     req_id = req.get("reqId")
@@ -1671,15 +1641,25 @@ class GridWebSocketServer:
                     )
                     meta["reqId"] = req_id
                     header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
-                    # Pad header to 4-byte boundary so JS TypedArray views are zero-copy aligned
                     pad = (4 - (len(header_bytes) % 4)) % 4
                     if pad:
                         header_bytes += b" " * pad
                     frame = struct.pack("<I", len(header_bytes)) + header_bytes + payload
-                    await ws.send(frame)
+                    async with send_lock:
+                        await ws.send(frame)
                 except Exception as exc:
                     err = json.dumps({"reqId": req.get("reqId") if isinstance(req, dict) else None, "error": str(exc)})
-                    await ws.send(err)
+                    try:
+                        async with send_lock:
+                            await ws.send(err)
+                    except Exception:
+                        pass
+
+            tasks = set()
+            async for message in ws:
+                t = asyncio.create_task(_handle_msg(message))
+                tasks.add(t)
+                t.add_done_callback(tasks.discard)
 
         # compression=None is crucial on localhost so zlib deflate doesn't burn CPU
         async with serve(
