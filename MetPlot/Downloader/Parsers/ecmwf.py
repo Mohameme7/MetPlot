@@ -1,4 +1,4 @@
-"""ECMWF Open Data parser (IFS 0.1°, IFS 0.25°, AIFS 0.25°) using pure httpx + .index byte ranges."""
+"""ECMWF Open Data parser (IFS, IFS ENS, AIFS, AIFS ENS) using pure httpx + .index byte ranges."""
 
 from __future__ import annotations
 
@@ -25,12 +25,17 @@ class ECMWF(ModelParse):
     BASEURL = "https://data.ecmwf.int/forecasts"
 
     MODELS = {
-        "IFS_0P1": {"model": "ifs", "res": "0p1", "stream": "oper"},
-        "IFS_0P25": {"model": "ifs", "res": "0p25", "stream": "oper"},
-        "AIFS_0P25": {"model": "aifs-single", "res": "0p25", "stream": "oper"},
-        # aliases
-        "IFS": {"model": "ifs", "res": "0p25", "stream": "oper"},
-        "AIFS": {"model": "aifs-single", "res": "0p25", "stream": "oper"},
+        "IFS_0P1": {"model": "ifs", "res": "0p1", "stream": "oper", "types": ("fc",), "ensemble": False},
+        "IFS_0P25": {"model": "ifs", "res": "0p25", "stream": "oper", "types": ("fc",), "ensemble": False},
+        "AIFS_0P25": {"model": "aifs-single", "res": "0p25", "stream": "oper", "types": ("fc",), "ensemble": False},
+        "IFS_ENS_0P1": {"model": "ifs", "res": "0p1", "stream": "enfo", "types": ("ef",), "ensemble": True},
+        "IFS_ENS_0P25": {"model": "ifs", "res": "0p25", "stream": "enfo", "types": ("ef",), "ensemble": True},
+        "AIFS_ENS_0P25": {"model": "aifs-ens", "res": "0p25", "stream": "enfo", "types": ("cf", "pf"), "ensemble": True},
+        "IFS": {"model": "ifs", "res": "0p25", "stream": "oper", "types": ("fc",), "ensemble": False},
+        "AIFS": {"model": "aifs-single", "res": "0p25", "stream": "oper", "types": ("fc",), "ensemble": False},
+        "IFS_ENS": {"model": "ifs", "res": "0p25", "stream": "enfo", "types": ("ef",), "ensemble": True},
+        "AIFS_ENS": {"model": "aifs-ens", "res": "0p25", "stream": "enfo", "types": ("cf", "pf"), "ensemble": True},
+        "ENS": {"model": "ifs", "res": "0p25", "stream": "enfo", "types": ("ef",), "ensemble": True},
     }
 
     def __init__(self, model: str = "IFS_0P25"):
@@ -91,9 +96,13 @@ class ECMWF(ModelParse):
 
         model = self.model_cfg["model"]
         res = self.model_cfg["res"]
-        # Try primary stream ('oper'), with fallback to 'scda' for 06z/18z if ever needed
-        streams_to_try = [self.model_cfg["stream"]]
-        if f_run in ("06", "18") and "scda" not in streams_to_try:
+        primary_stream = self.model_cfg["stream"]
+        allowed_types = self.model_cfg.get("types", ("fc",))
+        type_pattern = "|".join(re.escape(t) for t in allowed_types)
+        step_re = re.compile(rf"-(\d+)h-[^-]+-(?:{type_pattern})(?:-(?:sfc|pl))?\.index$")
+
+        streams_to_try = [primary_stream]
+        if primary_stream == "oper" and f_run in ("06", "18") and "scda" not in streams_to_try:
             streams_to_try.append("scda")
 
         hour_map: dict[str, list[str]] = defaultdict(list)
@@ -107,7 +116,7 @@ class ECMWF(ModelParse):
                 href = a["href"]
                 if not href.endswith(".index"):
                     continue
-                m = re.search(r"-(\d+)h-[^-]+-fc(?:-(?:sfc|pl))?\.index$", href)
+                m = step_re.search(href)
                 if not m:
                     continue
                 step = m.group(1)
@@ -148,6 +157,22 @@ class ECMWFUSE(ECMWF, WeatherModel):
     def forecast_hours(self, run_date: str, run: str) -> list[str]:
         return self.get_forecast_hours(run_date, run)
 
+    def member_options(self) -> dict[str, list[str] | None] | None:
+        if not self.model_cfg.get("ensemble"):
+            return None
+        if "cf" in self.model_cfg.get("types", ()):
+            return {
+                "All Members (cf + 1–50)": None,
+                "Control Only (cf)": ["cf"],
+                "First 10 Members (cf + 1–10)": ["cf"] + [str(i) for i in range(1, 11)],
+                "First 20 Members (cf + 1–20)": ["cf"] + [str(i) for i in range(1, 21)],
+            }
+        return {
+            "All 50 Members (1–50)": None,
+            "First 10 Members (1–10)": [str(i) for i in range(1, 11)],
+            "First 20 Members (1–20)": [str(i) for i in range(1, 21)],
+        }
+
     @staticmethod
     def _normalize_level(lvl: str) -> str:
         s = str(lvl).strip().lower()
@@ -159,6 +184,7 @@ class ECMWFUSE(ECMWF, WeatherModel):
         index_url: str,
         wanted_vars: set[str],
         wanted_levels: set[str],
+        wanted_members: set[str] | None = None,
     ) -> tuple[list[tuple[str, dict[str, str]]], int]:
         text = self._get_text(index_url)
         if not text:
@@ -187,6 +213,15 @@ class ECMWFUSE(ECMWF, WeatherModel):
                 if not wanted_levels or lvl not in wanted_levels:
                     continue
 
+            if wanted_members is not None:
+                entry_type = str(entry.get("type", "")).lower()
+                if entry_type == "cf":
+                    if "cf" not in wanted_members and "0" not in wanted_members:
+                        continue
+                elif "number" in entry:
+                    if str(entry["number"]) not in wanted_members:
+                        continue
+
             offset = entry.get("_offset")
             length = entry.get("_length")
             if offset is None or length is None or int(length) <= 0:
@@ -201,12 +236,14 @@ class ECMWFUSE(ECMWF, WeatherModel):
 
     def build_urls(self, sel: Selection) -> list[tuple[str, dict[str, str]]]:
         """Resolves matching GRIB2 byte ranges from ECMWF .index files."""
+        members_key = tuple(str(m) for m in sel.members) if sel.members else None
         sel_key = (
             str(sel.run_date),
             str(sel.run),
             tuple(str(h) for h in sel.hours),
             tuple(sel.variables),
             tuple(sel.levels),
+            members_key,
         )
         if sel_key == self._last_sel_key and self._last_urls:
             return self._last_urls
@@ -214,14 +251,19 @@ class ECMWFUSE(ECMWF, WeatherModel):
         hour_map = self._fetch_hour_index_map(sel.run_date, sel.run)
         wanted_vars = {str(v).strip() for v in sel.variables}
         wanted_levels = {self._normalize_level(lv) for lv in sel.levels if str(lv).strip()}
+        wanted_members = {str(m).strip().lower() for m in sel.members} if sel.members else None
 
         index_urls: list[str] = []
         for h in sel.hours:
             step = str(int(h))
             for idx_url in hour_map.get(step, []):
-                # Optimization for split 0.1° files: skip -pl.index if no pressure levels selected
                 if idx_url.endswith("-pl.index") and not wanted_levels:
                     continue
+                if wanted_members is not None:
+                    if idx_url.endswith("-cf.index") and "cf" not in wanted_members and "0" not in wanted_members:
+                        continue
+                    if idx_url.endswith("-pf.index") and wanted_members <= {"cf", "0"}:
+                        continue
                 index_urls.append(idx_url)
 
         urls: list[tuple[str, dict[str, str]]] = []
@@ -229,7 +271,7 @@ class ECMWFUSE(ECMWF, WeatherModel):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             futures = [
-                pool.submit(self._parse_single_index, u, wanted_vars, wanted_levels)
+                pool.submit(self._parse_single_index, u, wanted_vars, wanted_levels, wanted_members)
                 for u in index_urls
             ]
             for fut in futures:

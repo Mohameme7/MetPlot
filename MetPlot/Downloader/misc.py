@@ -3,13 +3,28 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 def fetch_sizes(urls):
+    if not urls:
+        return 0
+    sample = [urls[0], urls[len(urls) // 2]] if len(urls) > 8 else urls
     sizes = []
+
     def fetch_size(url):
-        req = requests.get(url, stream=True)
-        sizes.append(int(req.headers.get('Content-Length') or 0))
-    with ThreadPoolExecutor() as executor:
-        executor.map(fetch_size, urls)
-    return sum(sizes)
+        target = url[0] if isinstance(url, tuple) else url
+        req = requests.get(target, stream=True, timeout=15)
+        try:
+            sizes.append(int(req.headers.get("Content-Length") or 0))
+        finally:
+            close_fn = getattr(req, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(fetch_size, sample))
+
+    total = sum(sizes)
+    if len(sample) < len(urls):
+        return int(total * (len(urls) / len(sample)))
+    return total
 
 def file_read(file):
     with open(file) as file:

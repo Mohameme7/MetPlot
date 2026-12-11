@@ -1,5 +1,8 @@
-import sys
+import os
+import shutil
 import subprocess
+import sys
+import uuid
 from pathlib import Path
 
 
@@ -20,17 +23,125 @@ class GribCreation:
 
 
 def crop_coords(input_file, output_file, lat_min, lat_max, lon_min, lon_max):
+    """Spatially crop a GRIB2 file with wgrib2, avoiding Cygwin OpenMP exit deadlocks on Windows."""
     base_dir = Path(__file__).parent.parent / "wgrib"
     if sys.platform == "win32":
         wgrib2_path = base_dir / "wgrib2.exe"
     else:
         wgrib2_path = base_dir / "wgrib2"
 
-    cmd = [
-        str(wgrib2_path),
-        input_file,
-        "-small_grib", f"{lat_min}:{lat_max}", f"{lon_min}:{lon_max}",
-        output_file,
-    ]
+    env = dict(os.environ)
+    env["OMP_NUM_THREADS"] = "1"
+    env["GOMP_SPINCOUNT"] = "0"
+    run_kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.PIPE,
+        "env": env,
+        "check": True,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    subprocess.run(cmd, check=True)
+    out_path = Path(output_file)
+    if out_path.parent != Path(".") or ":" in str(output_file):
+        in_arg = str(Path(input_file).resolve())
+        tmp_name = f".crop_{uuid.uuid4().hex}.grib2"
+        tmp_path = base_dir / tmp_name
+        out_dir = out_path.parent.resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(wgrib2_path),
+            in_arg,
+            "-small_grib", f"{lat_min}:{lat_max}", f"{lon_min}:{lon_max}",
+            tmp_name,
+        ]
+        try:
+            subprocess.run(cmd, cwd=str(base_dir.resolve()), **run_kwargs)
+            if tmp_path.exists():
+                shutil.move(str(tmp_path), str(out_path.resolve()))
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    else:
+        cmd = [
+            str(wgrib2_path),
+            str(input_file),
+            "-small_grib", f"{lat_min}:{lat_max}", f"{lon_min}:{lon_max}",
+            str(output_file),
+        ]
+        subprocess.run(cmd, **run_kwargs)
+
+
+def _crop_xarray_dataset(ds, top: float, bottom: float, left: float, right: float):
+    import numpy as np
+
+    lat_lo, lat_hi = min(float(bottom), float(top)), max(float(bottom), float(top))
+    lon_lo, lon_hi = float(left), float(right)
+
+    lat_name = next((c for c in ("latitude", "lat") if c in ds.coords), None)
+    lon_name = next((c for c in ("longitude", "lon") if c in ds.coords), None)
+
+    if lat_name is not None:
+        lats = np.asarray(ds.coords[lat_name].values, dtype=float)
+        if lats.ndim == 1 and lats.size >= 2:
+            if lats[0] > lats[-1]:
+                ds = ds.sel({lat_name: slice(lat_hi, lat_lo)})
+            else:
+                ds = ds.sel({lat_name: slice(lat_lo, lat_hi)})
+
+    if lon_name is not None:
+        lons = np.asarray(ds.coords[lon_name].values, dtype=float)
+        if lons.ndim == 1 and lons.size >= 2:
+            if np.nanmin(lons) >= 0.0 and (lon_lo < 0.0 or lon_hi < 0.0):
+                lon_lo = lon_lo % 360.0
+                lon_hi = lon_hi % 360.0
+            if lon_lo <= lon_hi:
+                ds = ds.sel({lon_name: slice(lon_lo, lon_hi)})
+            else:
+                mask = (ds.coords[lon_name] >= lon_lo) | (ds.coords[lon_name] <= lon_hi)
+                ds = ds.sel({lon_name: mask})
+    return ds
+
+
+def subset_file(
+    input_file: str,
+    output_file: str,
+    top: float,
+    bottom: float,
+    left: float,
+    right: float,
+) -> str:
+    """Spatially subset a GRIB/GRIB2 or NetCDF file to [top, bottom, left, right] and return output path."""
+    in_path = Path(input_file)
+    out_path = Path(output_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = in_path.suffix.lower()
+
+    if ext in (".grib", ".grib2", ".grb", ".grb2"):
+        crop_coords(str(in_path), str(out_path), left, right, bottom, top)
+        return str(out_path.resolve())
+
+    import xarray as xr
+
+    with xr.open_dataset(str(in_path)) as root_ds:
+        if len(root_ds.data_vars) > 0:
+            cropped = _crop_xarray_dataset(root_ds, top, bottom, left, right)
+            cropped.to_netcdf(str(out_path))
+            return str(out_path.resolve())
+
+    import netCDF4
+
+    with netCDF4.Dataset(str(in_path), "r") as nc:
+        groups = list(nc.groups.keys())
+    if not groups:
+        raise ValueError(f"No variables or groups found in NetCDF file: {in_path}")
+
+    for idx, gname in enumerate(groups):
+        with xr.open_dataset(str(in_path), group=gname) as gds:
+            cropped = _crop_xarray_dataset(gds, top, bottom, left, right)
+            cropped.to_netcdf(str(out_path), group=gname, mode="w" if idx == 0 else "a")
+    return str(out_path.resolve())

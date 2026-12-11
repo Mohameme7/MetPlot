@@ -34,6 +34,31 @@ import pages.home  # noqa: E402, F401
 import pages.misc  # noqa: E402, F401
 import pages.plot  # noqa: E402, F401
 import pages.process  # noqa: E402, F401
+import pages.verify  # noqa: E402, F401
+from state import plot_app_state, preset_store  # noqa: E402
+
+
+def _persist_plot_session_on_exit() -> None:
+    """Flush the active /plot workspace snapshot to disk when MetPlot exits."""
+    snap = None
+    if callable(plot_app_state.active_snapshot_fn):
+        try:
+            snap = plot_app_state.active_snapshot_fn()
+        except Exception:
+            snap = None
+    if snap is None:
+        snap = plot_app_state.saved_session
+    if isinstance(snap, dict) and (snap.get("loaded_files") or snap.get("layers")):
+        try:
+            preset_store.save_last_session(snap)
+            files = snap.get("loaded_files") or []
+            if files and isinstance(files[0], str):
+                preset_store.save_recent_session(files[0], snap)
+        except Exception as exc:
+            logging.warning("Failed to persist plot session on exit: %s", exc)
+
+
+app.on_shutdown(_persist_plot_session_on_exit)
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(native=True, window_size=(1600, 900), favicon="⛈️", title="MetPlot", reload=False)

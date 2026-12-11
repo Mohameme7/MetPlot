@@ -85,6 +85,186 @@ BUILTIN_COLORMAPS: dict[str, list[list[float]]] = {
 }
 
 
+def reverse_cmap_stops(stops: list[list[float]]) -> list[list[float]]:
+    """Return a reversed copy of normalized [t, r, g, b] colormap stops sorted ascending by t."""
+    if not stops:
+        return []
+    flipped = [
+        [round(max(0.0, min(1.0, 1.0 - float(s[0]))), 6), float(s[1]), float(s[2]), float(s[3])]
+        for s in reversed(stops)
+    ]
+    flipped.sort(key=lambda item: item[0])
+    return flipped
+
+
+def cmap_stops_to_css_gradient(
+    stops: list[list[float]],
+    reverse: bool = False,
+    angle_deg: int = 90,
+) -> str:
+    """Convert normalized [t, r, g, b] colormap stops into a CSS linear-gradient string."""
+    if not stops:
+        return f"linear-gradient({int(angle_deg)}deg, #334155, #94a3b8)"
+    ordered = reverse_cmap_stops(stops) if reverse else stops
+    parts: list[str] = []
+    for entry in ordered:
+        pct = max(0.0, min(100.0, float(entry[0]) * 100.0))
+        r = max(0, min(255, int(round(float(entry[1])))))
+        g = max(0, min(255, int(round(float(entry[2])))))
+        b = max(0, min(255, int(round(float(entry[3])))))
+        parts.append(f"rgb({r}, {g}, {b}) {pct:.2f}%")
+    return f"linear-gradient({int(angle_deg)}deg, {', '.join(parts)})"
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    """Convert a #RRGGBB hex string into an (r, g, b) integer tuple in 0..255."""
+    raw = str(hex_color or "#ffffff").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6:
+        return (255, 255, 255)
+    try:
+        return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+    except ValueError:
+        return (255, 255, 255)
+
+
+def _rgb_to_hex(r: float, g: float, b: float) -> str:
+    """Convert RGB channels in 0..255 into a lowercase #rrggbb hex string."""
+    ri = max(0, min(255, int(round(float(r)))))
+    gi = max(0, min(255, int(round(float(g)))))
+    bi = max(0, min(255, int(round(float(b)))))
+    return f"#{ri:02x}{gi:02x}{bi:02x}"
+
+
+def build_stops_from_editor(
+    points: list[dict[str, Any]],
+    mode: str = "smooth",
+) -> tuple[list[list[float]], float, float]:
+    """Convert editor stops [{value, color}] into normalized [t, r, g, b] stops for smooth or discrete mode."""
+    cleaned: list[tuple[float, int, int, int]] = []
+    for pt in points:
+        try:
+            val = float(pt.get("value", 0.0))
+        except (TypeError, ValueError):
+            continue
+        r, g, b = _hex_to_rgb(str(pt.get("color", "#ffffff")))
+        cleaned.append((val, r, g, b))
+
+    if len(cleaned) < 2:
+        raise ValueError("At least two color stops are required.")
+
+    cleaned.sort(key=lambda item: item[0])
+    vmin = cleaned[0][0]
+    vmax = cleaned[-1][0]
+    span = (vmax - vmin) if vmax > vmin else 1.0
+
+    stops: list[list[float]] = []
+    if str(mode).lower() == "discrete":
+        for idx in range(len(cleaned) - 1):
+            z0, r0, g0, b0 = cleaned[idx]
+            z1 = cleaned[idx + 1][0]
+            t0 = round(max(0.0, min(1.0, (z0 - vmin) / span)), 6)
+            t1 = round(max(0.0, min(1.0, (z1 - vmin) / span)), 6)
+            stops.append([t0, float(r0), float(g0), float(b0)])
+            stops.append([t1, float(r0), float(g0), float(b0)])
+    else:
+        for z, r, g, b in cleaned:
+            t = round(max(0.0, min(1.0, (z - vmin) / span)), 6)
+            stops.append([t, float(r), float(g), float(b)])
+
+    return stops, vmin, vmax
+
+
+def generate_cpt_text(points: list[dict[str, Any]], mode: str = "smooth") -> str:
+    """Serialize editor color stops into GMT/GRASS .cpt format in smooth or discrete mode."""
+    cleaned: list[tuple[float, int, int, int]] = []
+    for pt in points:
+        try:
+            val = float(pt.get("value", 0.0))
+        except (TypeError, ValueError):
+            continue
+        r, g, b = _hex_to_rgb(str(pt.get("color", "#ffffff")))
+        cleaned.append((val, r, g, b))
+
+    if len(cleaned) < 2:
+        raise ValueError("At least two color stops are required to export CPT.")
+
+    cleaned.sort(key=lambda item: item[0])
+    mode_norm = "discrete" if str(mode).lower() == "discrete" else "smooth"
+    lines = [
+        "# MetPlot CPT",
+        "# COLOR_MODEL = RGB",
+        f"# MODE = {mode_norm}",
+    ]
+    for idx in range(len(cleaned) - 1):
+        z0, r0, g0, b0 = cleaned[idx]
+        z1, r1, g1, b1 = cleaned[idx + 1]
+        if mode_norm == "discrete":
+            lines.append(f"{z0:g} {r0} {g0} {b0} {z1:g} {r0} {g0} {b0}")
+        else:
+            lines.append(f"{z0:g} {r0} {g0} {b0} {z1:g} {r1} {g1} {b1}")
+    return "\n".join(lines) + "\n"
+
+
+def stops_to_editor_points(
+    stops: list[list[float]],
+    vmin: float = 0.0,
+    vmax: float = 100.0,
+) -> tuple[list[dict[str, Any]], str]:
+    """Convert normalized colormap stops into editable [{value, color}] points and auto-detect smooth vs discrete."""
+    if not stops:
+        return (
+            [
+                {"value": float(vmin), "color": "#0000ff"},
+                {"value": float(vmin + (vmax - vmin) * 0.5), "color": "#00ff00"},
+                {"value": float(vmax), "color": "#ff0000"},
+            ],
+            "smooth",
+        )
+
+    span = (float(vmax) - float(vmin)) if float(vmax) > float(vmin) else 100.0
+    base_min = float(vmin)
+
+    is_discrete = False
+    if len(stops) >= 4 and len(stops) % 2 == 0:
+        flat_bands = 0
+        for i in range(0, len(stops), 2):
+            s0, s1 = stops[i], stops[i + 1]
+            same_rgb = (
+                abs(float(s0[1]) - float(s1[1])) < 0.5
+                and abs(float(s0[2]) - float(s1[2])) < 0.5
+                and abs(float(s0[3]) - float(s1[3])) < 0.5
+            )
+            if same_rgb and float(s1[0]) >= float(s0[0]):
+                flat_bands += 1
+        if flat_bands == len(stops) // 2:
+            is_discrete = True
+
+    points: list[dict[str, Any]] = []
+    if is_discrete:
+        for i in range(0, len(stops), 2):
+            s0 = stops[i]
+            val = round(base_min + float(s0[0]) * span, 4)
+            points.append({"value": val, "color": _rgb_to_hex(s0[1], s0[2], s0[3])})
+        last = stops[-1]
+        last_val = round(base_min + float(last[0]) * span, 4)
+        points.append({"value": last_val, "color": _rgb_to_hex(last[1], last[2], last[3])})
+        return points, "discrete"
+
+    seen_t: set[float] = set()
+    for s in stops:
+        t_val = round(float(s[0]), 6)
+        if t_val in seen_t:
+            continue
+        seen_t.add(t_val)
+        val = round(base_min + t_val * span, 4)
+        points.append({"value": val, "color": _rgb_to_hex(s[1], s[2], s[3])})
+    if len(points) < 2:
+        points.append({"value": round(base_min + span, 4), "color": points[0]["color"] if points else "#ffffff"})
+    return points, "smooth"
+
+
 def _parse_rgb_token(tokens: list[str]) -> tuple[float, float, float] | None:
     """Parse either 'r/g/b' or three separate 'r', 'g', 'b' tokens."""
     if len(tokens) == 1 and "/" in tokens[0]:
@@ -640,26 +820,33 @@ class DatasetManager:
         expression: str,
         units: str = "",
         preset_store: Any = None,
+        progress_cb: Any = None,
     ) -> tuple[str, dict[str, Any]]:
         """Evaluate a mathematical/xarray formula and register the result as a live variable."""
-        from presets_and_formulas import evaluate_formula
+        from presets_and_formulas import evaluate_formula, extract_formula_names
 
         safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", name.strip()).strip("_") or "formula_var"
+        needed_names = extract_formula_names(expression)
+
         with self._lock:
             if not self.variables:
                 raise ValueError("Load a NetCDF or GRIB file before evaluating formulas.")
 
             env_vars: dict[str, xr.DataArray] = {}
+            var_counts: dict[str, int] = {}
             for key, entry in self.variables.items():
                 da = self.datasets[entry.ds_index][entry.var_name]
+                count = var_counts.get(entry.var_name, 0) + 1
+                var_counts[entry.var_name] = count
                 if entry.var_name not in env_vars:
                     env_vars[entry.var_name] = da
+                numbered = f"{entry.var_name}{count}"
+                if numbered not in env_vars:
+                    env_vars[numbered] = da
 
-            # Also expose Unified Parameter IDs (e.g. u500 -> sel(u, isobaricInhPa=500))
-            # and apply any user-configured per-model scale/offset automatically.
             if preset_store is not None:
-                for uid, cfg in preset_store.unified_ids.items():
-                    if uid in env_vars:
+                for uid in needed_names:
+                    if uid in env_vars or uid not in preset_store.unified_ids:
                         continue
                     vk, didx = self.resolve_var_for_preset(uid, preset_store)
                     if vk is not None:
@@ -676,12 +863,13 @@ class DatasetManager:
                             da = da + off
                         env_vars[uid] = da
 
-            result_da = evaluate_formula(expression, env_vars)
-            result_da = result_da.rename(safe_name)
-            result_da.attrs["long_name"] = f"{name} ({expression})"
-            if units:
-                result_da.attrs["units"] = units
+        result_da = evaluate_formula(expression, env_vars, progress_cb=progress_cb)
+        result_da = result_da.rename(safe_name)
+        result_da.attrs["long_name"] = f"{name} ({expression})"
+        if units:
+            result_da.attrs["units"] = units
 
+        with self._lock:
             virt_ds = result_da.to_dataset(name=safe_name)
             ds_idx = len(self.datasets)
             self.datasets.append(virt_ds)
@@ -695,7 +883,6 @@ class DatasetManager:
             )
             if not key:
                 raise ValueError("Formula result does not have 2D latitude/longitude dimensions.")
-            # Clear cached geometry/minmax/frames if overwriting an existing formula name
             self._grid_geom_cache.pop(key, None)
             self._global_minmax_cache = {k: v for k, v in self._global_minmax_cache.items() if k[0] != key}
             for ck in [k for k in self._frame_cache if k[0] == key]:
@@ -970,6 +1157,244 @@ class DatasetManager:
                 "mean": mean_lines,
             }
 
+    @staticmethod
+    def _detect_pressure_dim(
+        da: xr.DataArray,
+        entry: VariableEntry,
+        preferred: str | None = None,
+    ) -> str | None:
+        """Identify a multi-level vertical pressure dimension on a DataArray."""
+        if preferred and preferred in da.dims and da.sizes[preferred] >= 2:
+            return preferred
+        if entry.level_dim and entry.level_dim in da.dims and da.sizes[entry.level_dim] >= 2:
+            return entry.level_dim
+        candidates = (
+            "isobaricinhpa",
+            "isobaricinpa",
+            "plev",
+            "pressure",
+            "level",
+            "pl",
+            "pres",
+            "lev",
+        )
+        for cand in candidates:
+            for d in da.dims:
+                if str(d).lower() == cand and da.sizes[d] >= 2:
+                    return str(d)
+        for ed in entry.extra_dims:
+            dn = ed["dim"]
+            units_l = str(ed.get("units", "")).lower()
+            if dn in da.dims and da.sizes[dn] >= 2 and any(u in units_l for u in ("hpa", "pa", "mb")):
+                return dn
+        return None
+
+    @staticmethod
+    def _pressure_values_hpa(da: xr.DataArray, p_dim: str) -> np.ndarray:
+        """Extract numeric pressure coordinate values normalized to hPa."""
+        if p_dim not in da.coords:
+            raise ValueError(f"Pressure dimension '{p_dim}' has no coordinate values.")
+        coord = da.coords[p_dim]
+        vals = np.asarray(coord.values, dtype=np.float64)
+        if vals.ndim != 1 or vals.size < 2 or not np.all(np.isfinite(vals)):
+            raise ValueError(f"Pressure coordinate '{p_dim}' must be 1D with finite numeric values.")
+        units_l = str(coord.attrs.get("units", "")).strip().lower()
+        is_pa = (
+            ("pa" in units_l and "hpa" not in units_l and "mb" not in units_l)
+            or float(np.nanmax(vals)) > 2000.0
+        )
+        if is_pa:
+            vals = vals / 100.0
+        return vals
+
+    @staticmethod
+    def _omega_to_hpa_per_sec(da: xr.DataArray, entry: VariableEntry) -> float:
+        """Return multiplicative factor converting omega units to hPa/s."""
+        units_l = (str(entry.units or "") or str(da.attrs.get("units", ""))).strip().lower()
+        units_compact = units_l.replace(" ", "").replace("**", "^")
+        if any(tok in units_compact for tok in ("hpa/h", "mb/h", "hpah^-1", "mbh^-1", "hpah-1", "mbh-1")):
+            return 1.0 / 3600.0
+        if any(tok in units_compact for tok in ("hpa/s", "mb/s", "hpas^-1", "mbs^-1", "hpas-1", "mbs-1")):
+            return 1.0
+        if any(tok in units_compact for tok in ("pa/h", "pah^-1", "pah-1")):
+            return 1.0 / 360000.0
+        return 0.01
+
+    @staticmethod
+    def _pressure_to_alt_km(p_hpa: float) -> float:
+        """Convert pressure in hPa to standard-atmosphere altitude in km."""
+        p_clamped = max(1.0, min(1100.0, float(p_hpa)))
+        return 44.3308 * (1.0 - (p_clamped / 1013.25) ** 0.190263)
+
+    @staticmethod
+    def _parse_time_step_seconds(times_lbl: list[str]) -> list[float]:
+        """Parse per-step time deltas in seconds from formatted time labels (UTC-safe)."""
+        from datetime import datetime, timezone
+
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        ts_secs: list[float] = []
+        rel_re = re.compile(r"^[+-]?\s*(\d+(?:\.\d+)?)\s*(s|m|h|d)\b", re.IGNORECASE)
+        unit_mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+        for tl in times_lbl:
+            parsed: float | None = None
+            s = str(tl).strip()
+            for fmt in (
+                "%Y-%m-%d %H:%M UTC",
+                "%Y-%m-%d %H:%M:%S UTC",
+                "%Y-%m-%d %H:%M",
+                "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M",
+            ):
+                try:
+                    dt = datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+                    parsed = (dt - epoch).total_seconds()
+                    break
+                except ValueError:
+                    pass
+            if parsed is None:
+                m = rel_re.match(s)
+                if m:
+                    sign_val = -1.0 if s.startswith("-") else 1.0
+                    parsed = sign_val * float(m.group(1)) * unit_mult[m.group(2).lower()]
+            ts_secs.append(parsed if parsed is not None else float("nan"))
+
+        dt_steps: list[float] = []
+        for i in range(max(0, len(times_lbl) - 1)):
+            if np.isfinite(ts_secs[i]) and np.isfinite(ts_secs[i + 1]) and ts_secs[i + 1] > ts_secs[i]:
+                dt_steps.append(ts_secs[i + 1] - ts_secs[i])
+            else:
+                dt_steps.append(21600.0)
+        return dt_steps
+
+    def load_trajectory_demo(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Load a synthetic 4D baroclinic cyclone + jet stream dataset for 3D Omega trajectory demos."""
+        n_t = 25
+        times = np.array(
+            [np.datetime64("2026-01-15T00:00", "m") + np.timedelta64(3 * i, "h") for i in range(n_t)]
+        )
+        plevs = np.array([1000.0, 925.0, 850.0, 700.0, 500.0, 300.0, 200.0, 150.0], dtype=np.float64)
+        lats = np.linspace(15.0, 75.0, 73, dtype=np.float64)
+        lons = np.linspace(-100.0, 20.0, 145, dtype=np.float64)
+
+        p_norm = (1000.0 - plevs) / 850.0
+        jet_p = np.exp(-0.5 * ((plevs - 260.0) / 170.0) ** 2)
+        low_p = np.exp(-0.5 * ((plevs - 880.0) / 180.0) ** 2)
+        omega_p = np.sin(np.pi * np.clip((plevs - 150.0) / 850.0, 0.0, 1.0))
+
+        lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+        lat_rad = np.deg2rad(lat2d)
+
+        u4d = np.empty((n_t, len(plevs), len(lats), len(lons)), dtype=np.float32)
+        v4d = np.empty_like(u4d)
+        w4d = np.empty_like(u4d)
+        t4d = np.empty_like(u4d)
+        gh4d = np.empty_like(u4d)
+
+        base_z = np.array([self._pressure_to_alt_km(p) * 1000.0 for p in plevs], dtype=np.float64)
+        base_t = 288.15 - 0.0065 * np.minimum(base_z, 11000.0)
+
+        for ti in range(n_t):
+            hr = float(ti * 3.0)
+            lon_c = -62.0 + 0.52 * hr
+            lat_c = 38.0 + 0.14 * hr
+
+            jet_lat = 44.0 + 5.5 * np.sin(np.deg2rad((lon2d - lon_c) * 4.5))
+            jet_merid = np.exp(-0.5 * ((lat2d - jet_lat) / 10.5) ** 2)
+
+            dlat = lat2d - lat_c
+            dlon = (lon2d - lon_c) * np.cos(lat_rad)
+            r2 = dlat * dlat + dlon * dlon
+            cyc_env = np.exp(-r2 / (2.0 * 11.5 * 11.5))
+
+            wave_phase = np.deg2rad((lon2d - lon_c) * 5.0)
+            wave_lat_env = np.exp(-0.5 * ((lat2d - (lat_c + 4.0)) / 14.0) ** 2)
+
+            wcb_dlon = lon2d - (lon_c + 9.0)
+            wcb_dlat = lat2d - (lat_c + 1.0)
+            wcb_env = np.exp(-0.5 * ((wcb_dlon / 10.0) ** 2 + (wcb_dlat / 9.0) ** 2))
+
+            dry_dlon = lon2d - (lon_c - 11.0)
+            dry_dlat = lat2d - (lat_c + 2.0)
+            dry_env = np.exp(-0.5 * ((dry_dlon / 10.0) ** 2 + (dry_dlat / 9.5) ** 2))
+
+            for pi in range(len(plevs)):
+                u_bg = (6.0 + 46.0 * jet_p[pi]) * jet_merid + 4.0 * p_norm[pi]
+                u_cyc = (-16.0 * low_p[pi] - 6.0 * (1.0 - jet_p[pi])) * (dlat / 10.0) * cyc_env
+                u_grid = u_bg + u_cyc
+
+                v_wave = (14.0 + 18.0 * jet_p[pi]) * np.sin(wave_phase) * wave_lat_env
+                v_cyc = (16.0 * low_p[pi] + 5.0) * (dlon / 10.0) * cyc_env
+                v_wcb = 12.0 * (0.4 + 0.6 * omega_p[pi]) * wcb_env
+                v_grid = v_wave + v_cyc + v_wcb
+
+                w_grid = (-1.15 * wcb_env + 0.85 * dry_env) * omega_p[pi]
+
+                t_grid = (
+                    base_t[pi]
+                    - 0.52 * (lat2d - 42.0)
+                    + 6.5 * np.sin(wave_phase) * wave_lat_env * (1.0 - 0.5 * p_norm[pi])
+                )
+                gh_grid = (
+                    base_z[pi]
+                    - 16.0 * (lat2d - 42.0) * (0.3 + 0.7 * p_norm[pi])
+                    - 190.0 * cyc_env * (0.55 + 0.45 * p_norm[pi])
+                )
+
+                u4d[ti, pi] = u_grid.astype(np.float32)
+                v4d[ti, pi] = v_grid.astype(np.float32)
+                w4d[ti, pi] = w_grid.astype(np.float32)
+                t4d[ti, pi] = t_grid.astype(np.float32)
+                gh4d[ti, pi] = gh_grid.astype(np.float32)
+
+        coords = {
+            "time": times,
+            "isobaricInhPa": ("isobaricInhPa", plevs, {"units": "hPa", "long_name": "pressure"}),
+            "latitude": ("latitude", lats, {"units": "degrees_north"}),
+            "longitude": ("longitude", lons, {"units": "degrees_east"}),
+        }
+        dims = ("time", "isobaricInhPa", "latitude", "longitude")
+        ds = xr.Dataset(
+            data_vars={
+                "u": (dims, u4d, {"long_name": "U Component of Wind", "units": "m s**-1"}),
+                "v": (dims, v4d, {"long_name": "V Component of Wind", "units": "m s**-1"}),
+                "w": (dims, w4d, {"long_name": "Vertical Velocity (Omega)", "units": "Pa s**-1"}),
+                "t": (dims, t4d, {"long_name": "Temperature", "units": "K"}),
+                "gh": (dims, gh4d, {"long_name": "Geopotential Height", "units": "gpm"}),
+            },
+            coords=coords,
+            attrs={"title": "MetPlot 3D Omega Baroclinic Demo", "source": "MetPlot Synthetic NWP"},
+        )
+
+        reg_keys: dict[str, str] = {}
+        with self._lock:
+            self.close()
+            self.datasets = [ds]
+            self.file_path = "3D_Omega_Baroclinic_Demo.nc"
+            for vname in ds.data_vars:
+                k = self._register_dataarray(0, "demo", vname, ds[vname], multi_group=False)
+                if k:
+                    reg_keys[str(vname)] = k
+            meta = self.get_metadata()
+
+        demo_cfg = {
+            "u_key": reg_keys["u"],
+            "v_key": reg_keys["v"],
+            "w_key": reg_keys["w"],
+            "bg_var_key": reg_keys["w"],
+            "gh_var_key": reg_keys["gh"],
+            "bg_level_idx": 4,
+            "start_lat": 34.5,
+            "start_lon": -54.0,
+            "start_pressure_hpa": 850.0,
+            "start_time_idx": 0,
+            "direction": "forward",
+            "cluster": True,
+            "vertical_cluster": True,
+            "max_days": 3.0,
+        }
+        return meta, demo_cfg
+
     def compute_air_trajectory(
         self,
         u_key: str,
@@ -982,241 +1407,436 @@ class DatasetManager:
         substeps_per_frame: int = 6,
         cluster: bool = False,
         max_days: float | None = None,
+        w_key: str | None = None,
+        start_pressure_hpa: float | None = None,
+        level_dim: str | None = None,
+        vertical_cluster: bool = False,
     ) -> dict[str, Any]:
-        """Compute forward/backward 2D Lagrangian air parcel trajectories using 4th-order Runge-Kutta (RK4)."""
-        from datetime import datetime
-
-        R_EARTH = 6371000.0  # meters
+        """Compute forward/backward 2D or 3D (Omega) Lagrangian air parcel trajectories using RK4."""
+        R_EARTH = 6371000.0
+        use_3d = bool(w_key and str(w_key).strip())
 
         with self._lock:
             eu = self.variables.get(u_key)
             ev = self.variables.get(v_key)
             if eu is None or ev is None:
                 raise ValueError("Both U-wind and V-wind variables must be selected.")
+            ew = self.variables.get(w_key) if use_3d else None
+            if use_3d and ew is None:
+                raise ValueError(f"Selected Omega variable '{w_key}' was not found in dataset.")
 
-            dau = self._slice_extra_dims(self.datasets[eu.ds_index][eu.var_name], eu, dim_indices)
-            dav = self._slice_extra_dims(self.datasets[ev.ds_index][ev.var_name], ev, dim_indices)
+            raw_u = self.datasets[eu.ds_index][eu.var_name]
+            raw_v = self.datasets[ev.ds_index][ev.var_name]
+            raw_w = self.datasets[ew.ds_index][ew.var_name] if ew is not None else None
+
+            if use_3d and ew is not None and raw_w is not None:
+                p_dim_u = self._detect_pressure_dim(raw_u, eu, preferred=level_dim)
+                p_dim_v = self._detect_pressure_dim(raw_v, ev, preferred=level_dim)
+                p_dim_w = self._detect_pressure_dim(raw_w, ew, preferred=level_dim)
+                if not (p_dim_u and p_dim_v and p_dim_w):
+                    raise ValueError(
+                        "3D Omega trajectory requires U, V, and Omega to have at least 2 pressure levels."
+                    )
+                dau = self._slice_extra_dims(raw_u, eu, dim_indices, skip_dim=p_dim_u)
+                dav = self._slice_extra_dims(raw_v, ev, dim_indices, skip_dim=p_dim_v)
+                daw = self._slice_extra_dims(raw_w, ew, dim_indices, skip_dim=p_dim_w)
+            else:
+                p_dim_u = p_dim_v = p_dim_w = None
+                dau = self._slice_extra_dims(raw_u, eu, dim_indices)
+                dav = self._slice_extra_dims(raw_v, ev, dim_indices)
+                daw = None
 
             if not eu.time_dim or eu.time_dim not in dau.dims or dau.sizes[eu.time_dim] < 2:
                 raise ValueError("Wind variables need at least 2 time steps to compute a trajectory.")
 
-            def _extract_3d(da: xr.DataArray, e: VariableEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-                lats = np.asarray(da[e.lat_dim].values, dtype=np.float64)
-                lons = np.asarray(da[e.lon_dim].values, dtype=np.float64)
-                arr = np.asarray(da.transpose(e.time_dim, e.lat_dim, e.lon_dim).values, dtype=np.float32)
-                return self._normalize_geo_array(arr, lats, lons, lat_ascending=True)
+            if use_3d and ew is not None and daw is not None and p_dim_u and p_dim_v and p_dim_w:
+                def _extract_4d(
+                    da: xr.DataArray, e: VariableEntry, p_dim: str
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                    lats_a = np.asarray(da[e.lat_dim].values, dtype=np.float64)
+                    lons_a = np.asarray(da[e.lon_dim].values, dtype=np.float64)
+                    p_hpa = self._pressure_values_hpa(da, p_dim)
+                    arr = np.asarray(
+                        da.transpose(e.time_dim, p_dim, e.lat_dim, e.lon_dim).values,
+                        dtype=np.float32,
+                    )
+                    ord_p = np.argsort(p_hpa)
+                    p_hpa = p_hpa[ord_p]
+                    arr = arr[:, ord_p, :, :]
+                    arr, lats_a, lons_a = self._normalize_geo_array(arr, lats_a, lons_a, lat_ascending=True)
+                    return arr, p_hpa, lats_a, lons_a
 
-            u3d, lats, lons = _extract_3d(dau, eu)
-            v3d, _, _ = _extract_3d(dav, ev)
-            n_t = min(u3d.shape[0], v3d.shape[0])
-            u3d = u3d[:n_t]
-            v3d = v3d[:n_t]
-            times_lbl = eu.times[:n_t]
-
-            # Parse per-step dt in seconds from time labels (fallback 6h = 21600s)
-            ts_secs: list[float] = []
-            for tl in times_lbl:
-                parsed = None
-                s = str(tl).strip()
-                for fmt in ("%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
-                    try:
-                        parsed = datetime.strptime(s, fmt).timestamp()
-                        break
-                    except ValueError:
-                        pass
-                ts_secs.append(parsed if parsed is not None else float("nan"))
-
-            dt_steps = []
-            for i in range(n_t - 1):
-                if np.isfinite(ts_secs[i]) and np.isfinite(ts_secs[i + 1]) and ts_secs[i + 1] > ts_secs[i]:
-                    dt_steps.append(ts_secs[i + 1] - ts_secs[i])
+                u_arr, p_u, lats, lons = _extract_4d(dau, eu, p_dim_u)
+                v_arr, p_v, _, _ = _extract_4d(dav, ev, p_dim_v)
+                w_arr, p_w, _, _ = _extract_4d(daw, ew, p_dim_w)
+                omega_to_hpa_s = self._omega_to_hpa_per_sec(daw, ew)
+                n_t = min(u_arr.shape[0], v_arr.shape[0], w_arr.shape[0])
+                u_arr = u_arr[:n_t]
+                v_arr = v_arr[:n_t]
+                w_arr = w_arr[:n_t]
+                p_min = float(max(p_u[0], p_v[0], p_w[0]))
+                p_max = float(min(p_u[-1], p_v[-1], p_w[-1]))
+                if p_max <= p_min:
+                    p_min = float(min(p_u[0], p_v[0], p_w[0]))
+                    p_max = float(max(p_u[-1], p_v[-1], p_w[-1]))
+                if start_pressure_hpa is not None and np.isfinite(start_pressure_hpa):
+                    p0_init = float(start_pressure_hpa)
+                elif dim_indices and p_dim_u in dim_indices:
+                    raw_p = self._pressure_values_hpa(raw_u, p_dim_u)
+                    idx_p = max(0, min(len(raw_p) - 1, int(dim_indices[p_dim_u])))
+                    p0_init = float(raw_p[idx_p])
                 else:
-                    dt_steps.append(21600.0)  # 6 hours default
+                    p0_init = float(np.clip(700.0, p_min, p_max))
+                p0_init = float(np.clip(p0_init, p_min, p_max))
+            else:
+                def _extract_3d(da: xr.DataArray, e: VariableEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                    lats_a = np.asarray(da[e.lat_dim].values, dtype=np.float64)
+                    lons_a = np.asarray(da[e.lon_dim].values, dtype=np.float64)
+                    arr = np.asarray(da.transpose(e.time_dim, e.lat_dim, e.lon_dim).values, dtype=np.float32)
+                    return self._normalize_geo_array(arr, lats_a, lons_a, lat_ascending=True)
 
-            lat_min, lat_max = float(lats[0]), float(lats[-1])
-            lon_min, lon_max = float(lons[0]), float(lons[-1])
-            is_global_lon = (lon_max - lon_min) >= 350.0
-            n_lat, n_lon = len(lats), len(lons)
+                u_arr, lats, lons = _extract_3d(dau, eu)
+                v_arr, _, _ = _extract_3d(dav, ev)
+                w_arr = None
+                p_u = p_v = p_w = None
+                omega_to_hpa_s = 0.01
+                p_min = p_max = p0_init = None
+                n_t = min(u_arr.shape[0], v_arr.shape[0])
+                u_arr = u_arr[:n_t]
+                v_arr = v_arr[:n_t]
 
-            def _bilinear(grid2d: np.ndarray, la: float, lo: float) -> float | None:
-                if la < lat_min or la > lat_max:
-                    return None
-                if is_global_lon:
-                    lo = ((lo + 180.0) % 360.0) - 180.0
-                elif lo < lon_min or lo > lon_max:
-                    return None
-                iy = int(np.searchsorted(lats, la)) - 1
-                iy = max(0, min(n_lat - 2, iy))
-                ix = int(np.searchsorted(lons, lo)) - 1
-                ix = max(0, min(n_lon - 2, ix))
-                fy = (la - lats[iy]) / max(1e-9, lats[iy + 1] - lats[iy])
-                fx = (lo - lons[ix]) / max(1e-9, lons[ix + 1] - lons[ix])
-                fy = max(0.0, min(1.0, fy))
-                fx = max(0.0, min(1.0, fx))
-                v00 = float(grid2d[iy, ix])
-                v01 = float(grid2d[iy, ix + 1])
-                v10 = float(grid2d[iy + 1, ix])
-                v11 = float(grid2d[iy + 1, ix + 1])
-                if not (np.isfinite(v00) and np.isfinite(v01) and np.isfinite(v10) and np.isfinite(v11)):
-                    return None
-                return (v00 * (1 - fx) + v01 * fx) * (1 - fy) + (v10 * (1 - fx) + v11 * fx) * fy
+            times_lbl = list(eu.times[:n_t])
 
-            def _sample_uv(tf: float, la: float, lo: float) -> tuple[float, float] | None:
-                tf = max(0.0, min(float(n_t - 1), tf))
-                i0 = int(np.floor(tf))
-                i1 = min(n_t - 1, i0 + 1)
-                frac = tf - i0
-                u0 = _bilinear(u3d[i0], la, lo)
-                v0 = _bilinear(v3d[i0], la, lo)
-                if u0 is None or v0 is None:
-                    return None
-                if i1 == i0 or frac < 1e-6:
-                    return u0, v0
-                u1 = _bilinear(u3d[i1], la, lo)
-                v1 = _bilinear(v3d[i1], la, lo)
-                if u1 is None or v1 is None:
-                    return u0, v0
-                return u0 * (1.0 - frac) + u1 * frac, v0 * (1.0 - frac) + v1 * frac
+        dt_steps = self._parse_time_step_seconds(times_lbl)
 
-            def _deriv(tf: float, la: float, lo: float, sign: float) -> tuple[float, float] | None:
-                uv = _sample_uv(tf, la, lo)
+        lat_min, lat_max = float(lats[0]), float(lats[-1])
+        lon_min, lon_max = float(lons[0]), float(lons[-1])
+        is_global_lon = (lon_max - lon_min) >= 350.0
+        n_lat, n_lon = len(lats), len(lons)
+        seam_dlon = max(1e-9, (lon_min + 360.0) - lon_max) if is_global_lon else 1.0
+
+        log_p_u = np.log(np.maximum(p_u, 1e-3)) if p_u is not None else None
+        log_p_v = np.log(np.maximum(p_v, 1e-3)) if p_v is not None else None
+        log_p_w = np.log(np.maximum(p_w, 1e-3)) if p_w is not None else None
+
+        def _lon_bracket(lo: float) -> tuple[int, int, float] | None:
+            if is_global_lon:
+                lo = ((lo + 180.0) % 360.0) - 180.0
+                if lo >= lon_max or lo < lon_min:
+                    fx = ((lo - lon_max) % 360.0) / seam_dlon
+                    return n_lon - 1, 0, max(0.0, min(1.0, fx))
+            elif lo < lon_min or lo > lon_max:
+                return None
+            ix0 = int(np.searchsorted(lons, lo)) - 1
+            ix0 = max(0, min(n_lon - 2, ix0))
+            ix1 = ix0 + 1
+            fx = (lo - lons[ix0]) / max(1e-9, lons[ix1] - lons[ix0])
+            return ix0, ix1, max(0.0, min(1.0, fx))
+
+        def _bilinear(grid2d: np.ndarray, la: float, lo: float) -> float | None:
+            if la < lat_min or la > lat_max:
+                return None
+            lb = _lon_bracket(lo)
+            if lb is None:
+                return None
+            ix0, ix1, fx = lb
+            iy = int(np.searchsorted(lats, la)) - 1
+            iy = max(0, min(n_lat - 2, iy))
+            fy = (la - lats[iy]) / max(1e-9, lats[iy + 1] - lats[iy])
+            fy = max(0.0, min(1.0, fy))
+            v00 = float(grid2d[iy, ix0])
+            v01 = float(grid2d[iy, ix1])
+            v10 = float(grid2d[iy + 1, ix0])
+            v11 = float(grid2d[iy + 1, ix1])
+            if not (np.isfinite(v00) and np.isfinite(v01) and np.isfinite(v10) and np.isfinite(v11)):
+                return None
+            return (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy) + (v10 * (1.0 - fx) + v11 * fx) * fy
+
+        def _trilinear(
+            grid3d: np.ndarray,
+            log_p_axis: np.ndarray,
+            p_hpa: float,
+            la: float,
+            lo: float,
+        ) -> float | None:
+            lp = float(np.log(max(1e-3, p_hpa)))
+            lp = max(float(log_p_axis[0]), min(float(log_p_axis[-1]), lp))
+            n_p = len(log_p_axis)
+            iz0 = int(np.searchsorted(log_p_axis, lp)) - 1
+            iz0 = max(0, min(n_p - 2, iz0))
+            iz1 = iz0 + 1
+            fp = (lp - float(log_p_axis[iz0])) / max(1e-9, float(log_p_axis[iz1] - log_p_axis[iz0]))
+            fp = max(0.0, min(1.0, fp))
+            val0 = _bilinear(grid3d[iz0], la, lo)
+            val1 = _bilinear(grid3d[iz1], la, lo)
+            if val0 is None and val1 is None:
+                return None
+            if val0 is None:
+                return val1
+            if val1 is None:
+                return val0
+            return val0 * (1.0 - fp) + val1 * fp
+
+        def _sample_2d(tf: float, la: float, lo: float) -> tuple[float, float] | None:
+            tf = max(0.0, min(float(n_t - 1), tf))
+            i0 = int(np.floor(tf))
+            i1 = min(n_t - 1, i0 + 1)
+            frac = tf - i0
+            u0 = _bilinear(u_arr[i0], la, lo)
+            v0 = _bilinear(v_arr[i0], la, lo)
+            if u0 is None or v0 is None:
+                return None
+            if i1 == i0 or frac < 1e-6:
+                return u0, v0
+            u1 = _bilinear(u_arr[i1], la, lo)
+            v1 = _bilinear(v_arr[i1], la, lo)
+            if u1 is None or v1 is None:
+                return u0, v0
+            return u0 * (1.0 - frac) + u1 * frac, v0 * (1.0 - frac) + v1 * frac
+
+        def _sample_3d(tf: float, la: float, lo: float, p_hpa: float) -> tuple[float, float, float] | None:
+            assert w_arr is not None and log_p_u is not None and log_p_v is not None and log_p_w is not None
+            tf = max(0.0, min(float(n_t - 1), tf))
+            i0 = int(np.floor(tf))
+            i1 = min(n_t - 1, i0 + 1)
+            frac = tf - i0
+            u0 = _trilinear(u_arr[i0], log_p_u, p_hpa, la, lo)
+            v0 = _trilinear(v_arr[i0], log_p_v, p_hpa, la, lo)
+            w0 = _trilinear(w_arr[i0], log_p_w, p_hpa, la, lo)
+            if u0 is None or v0 is None:
+                return None
+            w0_val = 0.0 if w0 is None else w0
+            if i1 == i0 or frac < 1e-6:
+                return u0, v0, w0_val
+            u1 = _trilinear(u_arr[i1], log_p_u, p_hpa, la, lo)
+            v1 = _trilinear(v_arr[i1], log_p_v, p_hpa, la, lo)
+            w1 = _trilinear(w_arr[i1], log_p_w, p_hpa, la, lo)
+            if u1 is None or v1 is None:
+                return u0, v0, w0_val
+            w1_val = w0_val if w1 is None else w1
+            return (
+                u0 * (1.0 - frac) + u1 * frac,
+                v0 * (1.0 - frac) + v1 * frac,
+                w0_val * (1.0 - frac) + w1_val * frac,
+            )
+
+        def _deriv(
+            tf: float, la: float, lo: float, p_hpa: float | None, sign: float
+        ) -> tuple[float, float, float] | None:
+            if use_3d and p_hpa is not None:
+                uvw = _sample_3d(tf, la, lo, p_hpa)
+                if uvw is None:
+                    return None
+                u_val, v_val, w_val = uvw[0] * sign, uvw[1] * sign, uvw[2] * sign
+                dp_dt = w_val * omega_to_hpa_s
+            else:
+                uv = _sample_2d(tf, la, lo)
                 if uv is None:
                     return None
-                u, v = uv[0] * sign, uv[1] * sign
-                dlat = np.rad2deg(v / R_EARTH)
-                cos_lat = max(0.04, float(np.cos(np.deg2rad(la))))
-                dlon = np.rad2deg(u / (R_EARTH * cos_lat))
-                return dlat, dlon
+                u_val, v_val = uv[0] * sign, uv[1] * sign
+                dp_dt = 0.0
+            dlat = float(np.rad2deg(v_val / R_EARTH))
+            cos_lat = max(0.04, float(np.cos(np.deg2rad(la))))
+            dlon = float(np.rad2deg(u_val / (R_EARTH * cos_lat)))
+            return dlat, dlon, dp_dt
 
-            def _integrate_one(la0: float, lo0: float, t0: int, dir_mode: str, is_primary: bool) -> dict[str, Any]:
-                sign = 1.0 if dir_mode == "forward" else -1.0
-                steps = max(2, int(substeps_per_frame))
-                la, lo = float(la0), float(lo0)
-                if is_global_lon:
-                    lo = ((lo + 180.0) % 360.0) - 180.0
-                tf = float(max(0, min(n_t - 1, int(t0))))
-                uv_init = _sample_uv(tf, la, lo)
-                spd0 = float(np.hypot(uv_init[0], uv_init[1])) if uv_init else 0.0
+        def _clamp_p(val: float | None) -> float | None:
+            if val is None or p_min is None or p_max is None:
+                return val
+            return max(p_min, min(p_max, val))
 
-                pts = [{
-                    "lat": round(la, 4),
-                    "lon": round(lo, 4),
-                    "t": round(tf, 4),
-                    "hours": 0.0,
-                    "day": 0,
-                    "timeLabel": times_lbl[int(round(tf))],
-                    "speed": round(spd0, 2),
-                    "isDayMark": True,
-                }]
-
-                elapsed_sec = 0.0
-                max_sec = float(max_days) * 86400.0 if (max_days is not None and float(max_days) > 0) else None
-                last_day_bucket = 0
-                cur_idx = int(round(tf))
-
-                while True:
-                    if dir_mode == "forward":
-                        if cur_idx >= n_t - 1:
-                            break
-                        frame_dt = dt_steps[cur_idx]
-                        next_idx = cur_idx + 1
-                    else:
-                        if cur_idx <= 0:
-                            break
-                        frame_dt = dt_steps[cur_idx - 1]
-                        next_idx = cur_idx - 1
-
-                    dt_sub = frame_dt / steps
-                    dt_t = (1.0 / steps) * sign
-                    stopped = False
-
-                    for s in range(steps):
-                        k1 = _deriv(tf, la, lo, sign)
-                        if k1 is None:
-                            stopped = True
-                            break
-                        k2 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k1[0], lo + 0.5 * dt_sub * k1[1], sign)
-                        if k2 is None:
-                            stopped = True
-                            break
-                        k3 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k2[0], lo + 0.5 * dt_sub * k2[1], sign)
-                        if k3 is None:
-                            stopped = True
-                            break
-                        k4 = _deriv(tf + dt_t, la + dt_sub * k3[0], lo + dt_sub * k3[1], sign)
-                        if k4 is None:
-                            stopped = True
-                            break
-
-                        la += (dt_sub / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
-                        lo += (dt_sub / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
-                        la = max(-89.5, min(89.5, la))
-                        if is_global_lon:
-                            lo = ((lo + 180.0) % 360.0) - 180.0
-                        tf += dt_t
-                        elapsed_sec += dt_sub * sign
-                        hit_limit = (max_sec is not None and abs(elapsed_sec) >= max_sec - 1e-3)
-
-                        hrs = elapsed_sec / 3600.0
-                        day_bucket = int(hrs // 24.0) if dir_mode == "forward" else int(-((-hrs) // 24.0))
-                        is_day = (day_bucket != last_day_bucket)
-                        if is_day:
-                            last_day_bucket = day_bucket
-
-                        # Record at every frame boundary, day mark, limit, or every 2nd substep for smooth curves
-                        if s == steps - 1 or is_day or hit_limit or (s % 2 == 1):
-                            uv_now = _sample_uv(tf, la, lo)
-                            spd = float(np.hypot(uv_now[0], uv_now[1])) if uv_now else 0.0
-                            tl_i = max(0, min(n_t - 1, int(round(tf))))
-                            pts.append({
-                                "lat": round(la, 4),
-                                "lon": round(lo, 4),
-                                "t": round(tf, 4),
-                                "hours": round(hrs, 1),
-                                "day": day_bucket,
-                                "timeLabel": times_lbl[tl_i],
-                                "speed": round(spd, 2),
-                                "isDayMark": is_day,
-                            })
-                        if hit_limit:
-                            stopped = True
-                            break
-
-                    if stopped:
-                        break
-                    cur_idx = next_idx
-
-                return {
-                    "direction": dir_mode,
-                    "isPrimary": is_primary,
-                    "startLat": round(float(la0), 4),
-                    "startLon": round(float(lo0), 4),
-                    "points": pts,
-                }
-
-            seeds = [(start_lat, start_lon, True)]
-            if cluster:
-                d_deg = 0.6
-                seeds.extend([
-                    (start_lat + d_deg, start_lon, False),
-                    (start_lat - d_deg, start_lon, False),
-                    (start_lat, start_lon + d_deg, False),
-                    (start_lat, start_lon - d_deg, False),
-                ])
-
-            dirs = ["forward", "backward"] if direction == "both" else [direction]
-            tracks = []
-            for d_mode in dirs:
-                for la0, lo0, is_p in seeds:
-                    tracks.append(_integrate_one(la0, lo0, start_time_idx, d_mode, is_p))
-
-            return {
-                "startLat": round(float(start_lat), 4),
-                "startLon": round(float(start_lon), 4),
-                "startTimeIdx": int(start_time_idx),
-                "direction": direction,
-                "tracks": tracks,
+        def _make_point(
+            la: float,
+            lo: float,
+            tf: float,
+            hrs: float,
+            day_bucket: int,
+            is_day: bool,
+            spd: float,
+            p_val: float | None,
+            omega_raw: float | None,
+        ) -> dict[str, Any]:
+            tl_i = max(0, min(n_t - 1, int(round(tf))))
+            pt: dict[str, Any] = {
+                "lat": round(la, 4),
+                "lon": round(lo, 4),
+                "t": round(tf, 4),
+                "hours": round(hrs, 1),
+                "day": day_bucket,
+                "timeLabel": times_lbl[tl_i],
+                "speed": round(spd, 2),
+                "isDayMark": is_day,
             }
+            if use_3d and p_val is not None:
+                omega_pas = (omega_raw or 0.0) * (omega_to_hpa_s * 100.0)
+                pt["pressure"] = round(p_val, 1)
+                pt["omega"] = round(omega_pas, 3)
+                pt["altKm"] = round(self._pressure_to_alt_km(p_val), 2)
+            return pt
+
+        def _integrate_one(
+            la0: float,
+            lo0: float,
+            p_start_val: float | None,
+            t0: int,
+            dir_mode: str,
+            is_primary: bool,
+        ) -> dict[str, Any]:
+            sign = 1.0 if dir_mode == "forward" else -1.0
+            steps = max(2, int(substeps_per_frame))
+            la, lo = float(la0), float(lo0)
+            p_cur = _clamp_p(p_start_val)
+            if is_global_lon:
+                lo = ((lo + 180.0) % 360.0) - 180.0
+            tf = float(max(0, min(n_t - 1, int(t0))))
+
+            if use_3d and p_cur is not None:
+                s0 = _sample_3d(tf, la, lo, p_cur)
+                spd0 = float(np.hypot(s0[0], s0[1])) if s0 else 0.0
+                w0_init = s0[2] if s0 else 0.0
+            else:
+                s0_2d = _sample_2d(tf, la, lo)
+                spd0 = float(np.hypot(s0_2d[0], s0_2d[1])) if s0_2d else 0.0
+                w0_init = None
+
+            pts = [_make_point(la, lo, tf, 0.0, 0, True, spd0, p_cur, w0_init)]
+
+            elapsed_sec = 0.0
+            max_sec = float(max_days) * 86400.0 if (max_days is not None and float(max_days) > 0) else None
+            last_day_bucket = 0
+            cur_idx = int(round(tf))
+
+            while True:
+                if dir_mode == "forward":
+                    if cur_idx >= n_t - 1:
+                        break
+                    frame_dt = dt_steps[cur_idx]
+                    next_idx = cur_idx + 1
+                else:
+                    if cur_idx <= 0:
+                        break
+                    frame_dt = dt_steps[cur_idx - 1]
+                    next_idx = cur_idx - 1
+
+                dt_sub = frame_dt / steps
+                dt_t = (1.0 / steps) * sign
+                stopped = False
+
+                for s in range(steps):
+                    k1 = _deriv(tf, la, lo, p_cur, sign)
+                    if k1 is None:
+                        stopped = True
+                        break
+                    p2 = _clamp_p(p_cur + 0.5 * dt_sub * k1[2]) if p_cur is not None else None
+                    k2 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k1[0], lo + 0.5 * dt_sub * k1[1], p2, sign)
+                    if k2 is None:
+                        stopped = True
+                        break
+                    p3 = _clamp_p(p_cur + 0.5 * dt_sub * k2[2]) if p_cur is not None else None
+                    k3 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k2[0], lo + 0.5 * dt_sub * k2[1], p3, sign)
+                    if k3 is None:
+                        stopped = True
+                        break
+                    p4 = _clamp_p(p_cur + dt_sub * k3[2]) if p_cur is not None else None
+                    k4 = _deriv(tf + dt_t, la + dt_sub * k3[0], lo + dt_sub * k3[1], p4, sign)
+                    if k4 is None:
+                        stopped = True
+                        break
+
+                    la += (dt_sub / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+                    lo += (dt_sub / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+                    if p_cur is not None:
+                        p_cur = _clamp_p(p_cur + (dt_sub / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]))
+                    la = max(-89.5, min(89.5, la))
+                    if is_global_lon:
+                        lo = ((lo + 180.0) % 360.0) - 180.0
+                    tf += dt_t
+                    elapsed_sec += dt_sub * sign
+                    hit_limit = max_sec is not None and abs(elapsed_sec) >= max_sec - 1e-3
+
+                    hrs = elapsed_sec / 3600.0
+                    day_bucket = (
+                        int((hrs + 1e-6) // 24.0)
+                        if dir_mode == "forward"
+                        else int(-(((-hrs) + 1e-6) // 24.0))
+                    )
+                    is_day = day_bucket != last_day_bucket
+                    if is_day:
+                        last_day_bucket = day_bucket
+
+                    if s == steps - 1 or is_day or hit_limit or (s % 2 == 1):
+                        if use_3d and p_cur is not None:
+                            sn = _sample_3d(tf, la, lo, p_cur)
+                            spd = float(np.hypot(sn[0], sn[1])) if sn else 0.0
+                            w_now = sn[2] if sn else 0.0
+                        else:
+                            sn2 = _sample_2d(tf, la, lo)
+                            spd = float(np.hypot(sn2[0], sn2[1])) if sn2 else 0.0
+                            w_now = None
+                        pts.append(_make_point(la, lo, tf, hrs, day_bucket, is_day, spd, p_cur, w_now))
+                    if hit_limit:
+                        stopped = True
+                        break
+
+                if stopped:
+                    break
+                cur_idx = next_idx
+
+            out_tr: dict[str, Any] = {
+                "direction": dir_mode,
+                "isPrimary": is_primary,
+                "startLat": round(float(la0), 4),
+                "startLon": round(float(lo0), 4),
+                "points": pts,
+            }
+            if use_3d and p_start_val is not None:
+                out_tr["startPressure"] = round(float(_clamp_p(p_start_val) or p_start_val), 1)
+            return out_tr
+
+        seeds: list[tuple[float, float, float | None, bool]] = [(start_lat, start_lon, p0_init, True)]
+        if cluster:
+            d_deg = 0.6
+            seeds.extend([
+                (start_lat + d_deg, start_lon, p0_init, False),
+                (start_lat - d_deg, start_lon, p0_init, False),
+                (start_lat, start_lon + d_deg, p0_init, False),
+                (start_lat, start_lon - d_deg, p0_init, False),
+            ])
+        if use_3d and vertical_cluster and p0_init is not None and p_min is not None and p_max is not None:
+            for dp in (-75.0, 75.0):
+                p_off = float(np.clip(p0_init + dp, p_min, p_max))
+                if abs(p_off - p0_init) >= 15.0:
+                    seeds.append((start_lat, start_lon, p_off, False))
+
+        dirs = ["forward", "backward"] if direction == "both" else [direction]
+        tracks = []
+        for d_mode in dirs:
+            for la0, lo0, p0_s, is_p in seeds:
+                tracks.append(_integrate_one(la0, lo0, p0_s, start_time_idx, d_mode, is_p))
+
+        result: dict[str, Any] = {
+            "startLat": round(float(start_lat), 4),
+            "startLon": round(float(start_lon), 4),
+            "startTimeIdx": int(start_time_idx),
+            "direction": direction,
+            "is3D": use_3d,
+            "tracks": tracks,
+        }
+        if use_3d and p0_init is not None and p_min is not None and p_max is not None:
+            pri_pts = [pt for tr in tracks if tr.get("isPrimary") for pt in tr.get("points", []) if "pressure" in pt]
+            p_vals = [float(pt["pressure"]) for pt in pri_pts]
+            w_vals = [float(pt.get("omega", 0.0)) for pt in pri_pts]
+            result["startPressure"] = round(float(p0_init), 1)
+            result["pMin"] = round(float(p_min), 1)
+            result["pMax"] = round(float(p_max), 1)
+            if p_vals:
+                result["minPressure"] = round(min(p_vals), 1)
+                result["maxPressure"] = round(max(p_vals), 1)
+                result["deltaPressure"] = round(p_vals[-1] - p_vals[0], 1)
+            if w_vals:
+                result["maxAscentOmega"] = round(min(w_vals), 3)
+                result["maxDescentOmega"] = round(max(w_vals), 3)
+        return result
 
     @staticmethod
     def _infer_group_name(ds: xr.Dataset, fallback: int) -> str:
@@ -1229,14 +1849,28 @@ class DatasetManager:
 
     def get_metadata(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "file_path": self.file_path,
-                "file_name": Path(self.file_path).name if self.file_path else "",
-                "variables": [
+            totals: dict[str, int] = {}
+            for e in self.variables.values():
+                totals[e.var_name] = totals.get(e.var_name, 0) + 1
+
+            seen: dict[str, int] = {}
+            var_list: list[dict[str, Any]] = []
+            for e in self.variables.values():
+                idx = seen.get(e.var_name, 0) + 1
+                seen[e.var_name] = idx
+                is_dup = totals[e.var_name] > 1
+                formula_name = f"{e.var_name}{idx}" if is_dup else e.var_name
+                label = e.label
+                if is_dup and label.startswith(f"{e.var_name} — "):
+                    label = f"{formula_name} — {label[len(e.var_name) + 3:]}"
+                elif is_dup:
+                    label = f"{formula_name}: {label}"
+                var_list.append(
                     {
                         "key": e.key,
                         "var_name": e.var_name,
-                        "label": e.label,
+                        "formula_name": formula_name,
+                        "label": label,
                         "units": e.units,
                         "times": e.times,
                         "levels": e.levels,
@@ -1244,8 +1878,11 @@ class DatasetManager:
                         "level_units": e.level_units,
                         "extra_dims": e.extra_dims,
                     }
-                    for e in self.variables.values()
-                ],
+                )
+            return {
+                "file_path": self.file_path,
+                "file_name": Path(self.file_path).name if self.file_path else "",
+                "variables": var_list,
             }
 
     def get_frame(
@@ -1351,12 +1988,14 @@ class DatasetManager:
             span = frame_max - frame_min
             inv_span = (65534.0 / span) if span > 1e-12 else 0.0
             finite_mask = np.isfinite(data)
-            q = np.empty(data.shape, dtype="<u2")
+            q = np.full(data.shape, 65535, dtype="<u2")
             if inv_span > 0.0:
-                scaled = np.clip((data - frame_min) * inv_span, 0.0, 65534.0)
-                q[:] = np.where(finite_mask, scaled.astype(np.uint16), np.uint16(65535))
+                data -= frame_min
+                data *= inv_span
+                np.clip(data, 0.0, 65534.0, out=data)
+                q[finite_mask] = data[finite_mask].astype(np.uint16)
             else:
-                q[:] = np.where(finite_mask, np.uint16(0), np.uint16(65535))
+                q[finite_mask] = 0
             payload = q.tobytes()
             dtype_name = "uint16"
         else:
@@ -1525,11 +2164,62 @@ class ExportSessionManager:
             shutil.rmtree(sess.temp_dir, ignore_errors=True)
 
     @staticmethod
+    def _find_ffmpeg() -> str | None:
+        """Locate ffmpeg: PATH first, then the imageio-ffmpeg bundled binary (pip install imageio-ffmpeg)."""
+        found = shutil.which("ffmpeg")
+        if found:
+            return found
+        try:
+            import imageio_ffmpeg
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if exe and os.path.exists(exe):
+                return exe
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def _encode_gif(frame_paths: list[str], out_path: str, fps: int) -> None:
+        fps = max(1, int(fps))
+        ffmpeg_bin = ExportSessionManager._find_ffmpeg()
+        if ffmpeg_bin:
+            # Single global optimal palette + error-diffusion dithering => no per-frame flicker / banding.
+            pattern = os.path.join(os.path.dirname(frame_paths[0]), "frame_%05d.png")
+            vf = (
+                "split[s0][s1];"
+                "[s0]palettegen=max_colors=256:stats_mode=full[p];"
+                "[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+            )
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-framerate", str(fps),
+                "-i", pattern,
+                "-vf", vf,
+                "-loop", "0",
+                out_path,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(out_path):
+                return
+            logger.warning("ffmpeg GIF encode failed (%s), falling back to Pillow", res.stderr[-400:])
+
+        # Pillow fallback: ONE shared palette built from sampled frames (prevents palette flicker).
+        n = len(frame_paths)
+        sample_ids = sorted({int(round(i)) for i in np.linspace(0, n - 1, min(n, 10))})
+        samples = [Image.open(frame_paths[i]).convert("RGB") for i in sample_ids]
+        sw = min(samples[0].width, 640)
+        sh = max(1, int(samples[0].height * sw / samples[0].width))
+        small = [s.resize((sw, sh), Image.Resampling.LANCZOS) for s in samples]
+        montage = Image.new("RGB", (sw, sh * len(small)))
+        for k, s in enumerate(small):
+            montage.paste(s, (0, k * sh))
+        palette_img = montage.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+
         images = []
         for fp in frame_paths:
-            img = Image.open(fp).convert("RGB")
-            images.append(img.quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+            rgb = Image.open(fp).convert("RGB")
+            images.append(rgb.quantize(palette=palette_img, dither=Image.Dither.FLOYDSTEINBERG))
         duration_ms = max(20, int(round(1000.0 / fps)))
         images[0].save(
             out_path,
@@ -1537,44 +2227,62 @@ class ExportSessionManager:
             append_images=images[1:],
             duration=duration_ms,
             loop=0,
-            optimize=True,
+            optimize=False,
+            disposal=1,
         )
 
     @staticmethod
     def _encode_mp4(frame_paths: list[str], out_path: str, fps: int) -> None:
-        ffmpeg_bin = shutil.which("ffmpeg")
+        ffmpeg_bin = ExportSessionManager._find_ffmpeg()
         if ffmpeg_bin:
-            # Ensure even dimensions for yuv420p compatibility via pad filter
+            # Lossless PNG frames -> high-quality H.264 (bt709 colour, even dimensions, web-friendly faststart).
             pattern = os.path.join(os.path.dirname(frame_paths[0]), "frame_%05d.png")
+            vf = (
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+                "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int+lanczos,"
+                "format=yuv420p"
+            )
             cmd = [
-                ffmpeg_bin,
-                "-y",
+                ffmpeg_bin, "-y",
                 "-framerate", str(fps),
                 "-i", pattern,
-                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-vf", vf,
                 "-c:v", "libx264",
+                "-preset", "medium",
+                "-crf", "15",
                 "-pix_fmt", "yuv420p",
-                "-crf", "18",
+                "-colorspace", "bt709",
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
                 "-movflags", "+faststart",
                 out_path,
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0 and os.path.exists(out_path):
                 return
-            logger.warning("ffmpeg failed (%s), falling back to OpenCV", res.stderr)
+            logger.warning("ffmpeg failed (%s), falling back to OpenCV", res.stderr[-400:])
 
-        # Fallback to OpenCV VideoWriter
+        # Fallback to OpenCV VideoWriter (prefers H.264 codecs when the build provides them)
         import cv2
 
         first = cv2.imread(frame_paths[0])
         h, w = first.shape[:2]
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(out_path, fourcc, float(fps), (w, h))
+        w -= w % 2
+        h -= h % 2
+        writer = None
+        for tag in ("avc1", "H264", "mp4v"):
+            wr = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*tag), float(fps), (w, h))
+            if wr.isOpened():
+                writer = wr
+                break
+            wr.release()
+        if writer is None:
+            raise RuntimeError("No usable MP4 encoder found. Install ffmpeg or `pip install imageio-ffmpeg`.")
         try:
             for fp in frame_paths:
                 img = cv2.imread(fp)
                 if img.shape[:2] != (h, w):
-                    img = cv2.resize(img, (w, h))
+                    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
                 writer.write(img)
         finally:
             writer.release()

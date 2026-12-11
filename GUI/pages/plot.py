@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import urllib.parse
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from fastapi import Request, Response
 from fastapi.responses import HTMLResponse
@@ -15,32 +18,91 @@ from nicegui import app, run as run_nc, ui
 
 from components.navbar import global_navbar
 from pages import plot_dialogs
+from pages.studio_panel import build_studio_panel
 from pages.analysis_dialogs import (
     open_cross_section_dialog,
     open_meteogram_dialog,
     open_skewt_dialog,
+    open_trajectory_profile_dialog,
 )
-from plotting_backend import BUILTIN_COLORMAPS, parse_cpt_text
+from plotting_backend import (
+    BUILTIN_COLORMAPS,
+    cmap_stops_to_css_gradient,
+    parse_cpt_text,
+    reverse_cmap_stops,
+    stops_to_editor_points,
+)
 from state import (
     custom_colormaps,
     dataset_mgr,
     export_mgr,
+    figure_layout_store,
     file_select_open,
     file_select_save,
     grid_ws_server,
+    label_formula_engine,
     plot_app_state,
     plot_template_path,
     preset_store,
 )
+from theme import normalize_theme, theme_css
 
 
 @app.get("/plot_canvas")
 def serve_plot_canvas():
     ws_port = grid_ws_server.start()
     html = open(plot_template_path, encoding="utf-8").read()
-    inject = f"<script>window.__METPLOT_WS_PORT__ = {int(ws_port)};</script>"
+    current_theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
+    css_text = theme_css(current_theme)
+    inject = (
+        f"<style id=\"metplot-theme-style\">{css_text}</style>"
+        f"<script>window.__METPLOT_WS_PORT__ = {int(ws_port)};"
+        "window.addEventListener('message', function(event) {"
+        "if (!event.data || event.data.type !== 'metplot-theme') return;"
+        "let style = document.getElementById('metplot-theme-style');"
+        "if (!style) { style = document.createElement('style'); style.id = 'metplot-theme-style'; document.head.appendChild(style); }"
+        "style.textContent = event.data.css || '';"
+        "document.documentElement.dataset.metplotTheme = event.data.theme || '';"
+        "});</script>"
+    )
     html = html.replace("<head>", f"<head>\n{inject}", 1)
     return HTMLResponse(content=html)
+
+
+@app.get("/static/figure_builder.js")
+def serve_figure_builder_js():
+    fpath = Path(plot_template_path).parent / "figure_builder.js"
+    return Response(content=fpath.read_bytes(), media_type="application/javascript")
+
+
+@app.get("/static/figure_builder.css")
+def serve_figure_builder_css():
+    fpath = Path(plot_template_path).parent / "figure_builder.css"
+    return Response(content=fpath.read_bytes(), media_type="text/css")
+
+
+@app.post("/api/plot/eval_labels")
+async def api_plot_eval_labels(request: Request):
+    try:
+        payload = await request.json()
+        templates = payload.get("templates") or {}
+        if not isinstance(templates, dict):
+            return Response(content="Invalid templates payload", status_code=400)
+        results = await run_nc.io_bound(
+            label_formula_engine.evaluate_templates,
+            templates,
+            dataset_mgr,
+            preset_store,
+            payload.get("active_var_key"),
+            int(payload.get("time_idx") or 0),
+            int(payload.get("level_idx") or 0),
+            payload.get("dim_indices"),
+            payload.get("bbox"),
+            payload.get("meta_context"),
+        )
+        return {"ok": True, "results": results}
+    except Exception as exc:
+        return Response(content=str(exc), status_code=400)
 
 
 @app.get("/api/plot/borders")
@@ -129,6 +191,29 @@ async def api_plot_export_png(request: Request, tok: str):
         return Response(content=str(exc), status_code=400)
 
 
+def _save_dropped_bytes(name: str, data: bytes) -> Path:
+    """Persist a drag-and-dropped file into ~/.metplot_cache/dropped_files."""
+    safe_name = Path(name or "dropped.bin").name
+    dest_dir = Path.home() / ".metplot_cache" / "dropped_files"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / safe_name
+    dest.write_bytes(data)
+    return dest
+
+
+@app.post("/api/plot/drop_upload")
+async def api_plot_drop_upload(request: Request, name: str = "dropped.bin"):
+    """Receive a drag-and-dropped file up to 250 MB and store it in the local cache."""
+    body = await request.body()
+    if len(body) > 250 * 1024 * 1024:
+        return Response(content="Dropped file exceeds 250 MB limit.", status_code=413)
+    try:
+        dest = await run_nc.io_bound(_save_dropped_bytes, name, body)
+        return {"ok": True, "path": str(dest), "ext": dest.suffix.lower()}
+    except Exception as exc:
+        return Response(content=str(exc), status_code=400)
+
+
 
 
 # ---------------- NEW PLOTTING PAGE ----------------
@@ -183,7 +268,7 @@ LABEL_COLORS = {
 
 @ui.page("/plot")
 async def plot_page():
-    global_navbar()
+    global_navbar("/plot")
     page_client = ui.context.client
 
     def _run_js(code: str, timeout: float | None = None):
@@ -265,12 +350,19 @@ async def plot_page():
             const c = Math.max(1, Number(cols || 1));
             const r = Math.ceil(n / c);
             const subframes = Math.max(1, Math.round(opts.subframes || 1));
+            const expW = Number(opts.exportWidth || 0), expH = Number(opts.exportHeight || 0);
+            const paneW = expW > 0 ? Math.max(320, Math.round(expW / c)) : 0;
+            const paneH = expH > 0 ? Math.max(240, Math.round(expH / r)) : 0;
             for (let i = 0; i < n; i++) {
               await window._metplotCallView(i, 'setPlayback', { playing: false, smooth: subframes > 1 });
+              if (paneW > 0 && paneH > 0) {
+                await window._metplotCallView(i, 'setExportViewport', paneW, paneH);
+              }
             }
             let frameNum = 0;
             const out = document.createElement('canvas');
             const ctx = out.getContext('2d');
+            try {
             for (let t = opts.startIdx; t <= opts.endIdx; t++) {
               const kMax = (t < opts.endIdx) ? subframes : 1;
               for (let k = 0; k < kMax; k++) {
@@ -282,7 +374,7 @@ async def plot_page():
                 await Promise.all(loads);
                 const blobs = [];
                 for (let i = 0; i < n; i++) {
-                  blobs.push(await window._metplotCallView(i, 'compositeFrameToBlob', Boolean(opts.includeHud)));
+                  blobs.push(await window._metplotCallView(i, 'compositeFrameToBlob', Boolean(opts.includeHud), Boolean(opts.cropDataOnly)));
                 }
                 const bmps = await Promise.all(blobs.map(b => createImageBitmap(b)));
                 const pw = bmps[0].width, ph = bmps[0].height;
@@ -304,6 +396,13 @@ async def plot_page():
                 );
                 if (!resp.ok) throw new Error('Failed to upload multi-view export frame');
                 frameNum++;
+              }
+            }
+            } finally {
+              if (paneW > 0 && paneH > 0) {
+                for (let i = 0; i < n; i++) {
+                  await window._metplotCallView(i, 'restoreExportViewport').catch(() => {});
+                }
               }
             }
             return frameNum;
@@ -347,6 +446,14 @@ async def plot_page():
                 emitEvent('metplot_point_picked', Object.assign({}, e.data, { viewIdx }));
               } else if (e.data.type === 'metplot_xsec_picked') {
                 emitEvent('metplot_xsec_picked', e.data);
+              } else if (e.data.type === 'metplot_figure_state') {
+                if (viewIdx === 0) emitEvent('metplot_figure_state', e.data);
+              } else if (e.data.type === 'metplot_pick_cancelled') {
+                emitEvent('metplot_pick_cancelled', e.data);
+              } else if (e.data.type === 'metplot_playback_ended') {
+                if (viewIdx === 0) emitEvent('metplot_playback_ended', e.data);
+              } else if (e.data.type === 'metplot_file_dropped') {
+                emitEvent('metplot_file_dropped', e.data);
               }
             });
           }
@@ -357,14 +464,20 @@ async def plot_page():
     ps = SimpleNamespace(
         meta=None,
         loaded_files=[],    # list[str] of opened/merged file paths for .metplot project save
-        layers=[],          # list[dict] ordered bottom -> top
+        layers=[],
         active_id=None,
+        solo_id=None,
+        pick_mode=None,
         next_layer_num=1,
         time_float=0.0,
         num_times=1,
         playing=False,
         steps_per_sec=2.0,
         smooth_interp=True,
+        loop_mode="loop",
+        trim_enabled=False,
+        trim_start=0,
+        trim_end=0,
         syncing_slider=False,
         syncing_editor=False,
         basemap="OpenStreetMap",
@@ -385,7 +498,20 @@ async def plot_page():
         blend_mode="normal",
         trajectories=[],
         traj_follow_cam=False,
-        traj_cfg={"u_key": "", "v_key": "", "direction": "forward", "dim_indices": {}, "cluster": False, "max_days": 5.0},
+        traj_cfg={
+            "u_key": "",
+            "v_key": "",
+            "w_key": "",
+            "use_3d": True,
+            "direction": "forward",
+            "dim_indices": {},
+            "start_pressure_hpa": None,
+            "level_dim": None,
+            "cluster": False,
+            "vertical_cluster": False,
+            "max_days": 5.0,
+            "color_mode": "pressure",
+        },
         swipe_enabled=False,
         swipe_left=None,
         swipe_right=None,
@@ -414,10 +540,13 @@ async def plot_page():
     def _all_cmap_names():
         return list(BUILTIN_COLORMAPS.keys()) + list(custom_colormaps.keys())
 
-    def _get_cmap_stops(name: str):
+    def _get_cmap_stops(name: str, reverse: bool = False):
+        """Return normalized colormap stops, optionally reversed."""
         if name in custom_colormaps:
-            return custom_colormaps[name]["stops"]
-        return BUILTIN_COLORMAPS.get(name, BUILTIN_COLORMAPS["Turbo"])
+            base = custom_colormaps[name]["stops"]
+        else:
+            base = BUILTIN_COLORMAPS.get(name, BUILTIN_COLORMAPS["Turbo"])
+        return reverse_cmap_stops(base) if reverse else base
 
     def _get_var_info(var_key: str):
         if not ps.meta:
@@ -443,7 +572,7 @@ async def plot_page():
     def _serialize_layer(l: dict) -> dict:
         out = dict(l)
         if l["type"] == "scalar":
-            out["cmapStops"] = _get_cmap_stops(l["cmapName"])
+            out["cmapStops"] = _get_cmap_stops(l["cmapName"], bool(l.get("cmapReverse", False)))
             out["lineColor"] = [0.08, 0.08, 0.08] if l["lineColorName"] == "Dark" else [0.96, 0.96, 0.96]
         return out
 
@@ -456,9 +585,18 @@ async def plot_page():
     def _specs_for_view(view_idx: int) -> tuple[list[dict], str | None]:
         vcfg = ps.mv_views[view_idx] if view_idx < len(ps.mv_views) else {"layer": "__all__"}
         chosen = vcfg.get("layer", "__all__")
-        # Trajectory layers targeting this view (or "all") overlay cleanly on top
+        solo_exists = bool(ps.solo_id and any(l["id"] == ps.solo_id for l in ps.layers))
+        if ps.solo_id and not solo_exists:
+            ps.solo_id = None
+
+        def _apply_solo(layer_dict: dict) -> dict:
+            ser = _serialize_layer(layer_dict)
+            if solo_exists:
+                ser["visible"] = (layer_dict["id"] == ps.solo_id)
+            return ser
+
         traj_for_view = [
-            _serialize_layer(l)
+            _apply_solo(l)
             for l in ps.layers
             if l.get("type") == "trajectory" and str(l.get("targetView", "all")) in ("all", str(view_idx))
         ]
@@ -469,7 +607,7 @@ async def plot_page():
                 if matched[0].get("type") != "trajectory":
                     base.extend(traj_for_view)
                 return base, matched[0]["id"]
-        non_traj = [_serialize_layer(l) for l in ps.layers if l.get("type") != "trajectory"]
+        non_traj = [_apply_solo(l) for l in ps.layers if l.get("type") != "trajectory"]
         return non_traj + traj_for_view, ps.active_id
 
     async def sync_view_to_gl(view_idx: int, fit_bounds: bool = False):
@@ -492,8 +630,13 @@ async def plot_page():
 
     async def sync_layers_to_gl(fit_bounds: bool = False):
         ps.num_times = _max_times()
-        time_slider._props["max"] = max(0, ps.num_times - 1)
-        time_slider.update()
+        max_idx = max(0, ps.num_times - 1)
+        time_slider.props(f"max={max_idx}")
+        if ps.trim_end <= 0 or ps.trim_end > max_idx:
+            ps.trim_end = max_idx
+        if ps.trim_start > ps.trim_end:
+            ps.trim_start = 0
+        _refresh_trim_controls()
         _refresh_mv_layer_dropdowns()
         n = _mv_count()
         first_meta = None
@@ -512,12 +655,17 @@ async def plot_page():
         )
 
     async def push_playback():
-        # View 0 is the master playback clock; Views 1..N follow View 0 in lockstep via metplot_time_sync
+        max_idx = max(0, int(ps.num_times) - 1)
+        t_start = max(0, min(max_idx, int(ps.trim_start))) if ps.trim_enabled else 0
+        t_end = max(t_start, min(max_idx, int(ps.trim_end))) if ps.trim_enabled else None
         cfg0 = {
             "playing": bool(ps.playing),
             "stepsPerSec": float(ps.steps_per_sec),
             "smooth": bool(ps.smooth_interp),
             "numTimes": int(ps.num_times),
+            "loopMode": str(ps.loop_mode or "loop"),
+            "trimStart": t_start,
+            "trimEnd": t_end,
         }
         _run_js(f"window._metplotCallView(0, 'setPlayback', {json.dumps(cfg0)})")
         cfg_slave = dict(cfg0, playing=False)
@@ -566,7 +714,8 @@ async def plot_page():
             )
             if meta:
                 idx_i = max(0, min(ps.num_times - 1, int(ps.time_float)))
-                time_readout.set_text(f"{meta.get('timeLabel', '')}   ({idx_i + 1} / {ps.num_times})")
+                step_badge.set_text(f"Step {idx_i + 1} / {ps.num_times}")
+                time_readout.set_text(meta.get("timeLabel", "") or "--")
         except Exception as exc:
             logging.error("Frame render error: %s", exc)
         finally:
@@ -586,7 +735,8 @@ async def plot_page():
         finally:
             ps.syncing_slider = False
         idx_disp = min(n_times, int(t) + 1)
-        time_readout.set_text(f"{tlabel}   ({idx_disp} / {n_times})")
+        step_badge.set_text(f"Step {idx_disp} / {n_times}")
+        time_readout.set_text(tlabel or "--")
 
     def _on_label_added(e):
         args = e.args or {}
@@ -701,6 +851,8 @@ async def plot_page():
         pvdlg.open()
 
     async def _on_point_picked(e):
+        ps.pick_mode = None
+        _refresh_pick_buttons()
         data = e.args or {}
         mode = data.get("mode")
         lat = float(data.get("lat", 0.0))
@@ -714,7 +866,8 @@ async def plot_page():
         elif mode == "trajectory":
             cfg = ps.traj_cfg
             vi_clicked = int(data.get("viewIdx", 0))
-            set_busy("Tracing RK4 air parcel trajectory...")
+            use_3d = bool(cfg.get("use_3d") and cfg.get("w_key"))
+            set_busy("Tracing 3D Omega RK4 air parcel trajectory..." if use_3d else "Tracing RK4 air parcel trajectory...")
             try:
                 res = await run_nc.io_bound(
                     dataset_mgr.compute_air_trajectory,
@@ -728,17 +881,27 @@ async def plot_page():
                     6,
                     bool(cfg.get("cluster", False)),
                     float(cfg.get("max_days") or 0) or None,
+                    cfg.get("w_key") if use_3d else None,
+                    cfg.get("start_pressure_hpa") if use_3d else None,
+                    cfg.get("level_dim") if use_3d else None,
+                    bool(cfg.get("vertical_cluster", False)) if use_3d else False,
                 )
                 lid = f"traj_{ps.next_layer_num}"
                 ps.next_layer_num += 1
                 d_short = {"forward": "Fwd", "backward": "Bwd", "both": "Fwd+Bwd"}.get(cfg.get("direction", "forward"), "Traj")
                 tv = str(vi_clicked) if _mv_count() > 1 else "all"
+                p_tag = ""
+                if res.get("is3D") and res.get("startPressure") is not None:
+                    p0_lbl = int(round(float(res["startPressure"])))
+                    p_tag = f" 3D {p0_lbl}hPa"
+                color_mode = cfg.get("color_mode") or ("pressure" if res.get("is3D") else "time")
                 ps.layers.append({
                     "id": lid,
                     "type": "trajectory",
                     "visible": True,
                     "opacity": 1.0,
-                    "customName": f"Traj ({d_short}) {lat:.1f}°, {lon:.1f}°",
+                    "colorMode": color_mode,
+                    "customName": f"Traj ({d_short}{p_tag}) {lat:.1f}°, {lon:.1f}°",
                     "targetView": tv,
                     "trajData": res,
                 })
@@ -751,8 +914,11 @@ async def plot_page():
                 follow_cam_sw.set_value(ps.traj_follow_cam)
                 n_pts = sum(len(t.get("points", [])) for t in res.get("tracks", []))
                 view_note = f" on View {vi_clicked + 1}" if tv != "all" else ""
+                vert_note = ""
+                if res.get("is3D") and res.get("deltaPressure") is not None:
+                    vert_note = f" | ΔP {res['deltaPressure']:+.0f} hPa"
                 ui.notify(
-                    f"Added trajectory layer{view_note} ({lat:.2f}°, {lon:.2f}°) — {n_pts} pts.",
+                    f"Added trajectory layer{view_note} ({lat:.2f}°, {lon:.2f}°) — {n_pts} pts{vert_note}.",
                     type="positive",
                 )
             except Exception as exc:
@@ -761,6 +927,8 @@ async def plot_page():
                 set_busy(None)
 
     async def _on_xsec_picked(e):
+        ps.pick_mode = None
+        _refresh_pick_buttons()
         data = e.args or {}
         active = _active_layer()
         dims = dict(active.get("dimIndices") or {}) if active else {}
@@ -777,12 +945,121 @@ async def plot_page():
             _run_js,
         )
 
+    studio_ref: dict[str, Any] = {"ctrl": None}
+
+    def _on_figure_state(e):
+        ctrl = studio_ref.get("ctrl")
+        if ctrl is not None:
+            ctrl.handle_iframe_state(e.args or {})
+            _save_session_snapshot()
+
+    def _refresh_pick_buttons() -> None:
+        """Update visual active styling on the map-pick analysis tool buttons."""
+        mapping = {
+            "meteogram": analysis_btns.get("meteogram"),
+            "skewt": analysis_btns.get("skewt"),
+            "xsec": analysis_btns.get("xsec"),
+        }
+        for key, btn in mapping.items():
+            if btn is None:
+                continue
+            if ps.pick_mode == key:
+                btn.props("color=cyan-7")
+            else:
+                btn.props("color=grey-9")
+
+    def _on_pick_cancelled(_=None) -> None:
+        ps.pick_mode = None
+        _refresh_pick_buttons()
+        if ps.place_label_mode:
+            ps.place_label_mode = False
+            place_lbl_btn.props("color=grey-9")
+            place_lbl_btn.set_text("Click Map to Place Label")
+        _run_js(f"window._metplotCallAll({_mv_count()}, 'setAnalysisPickMode', null)")
+        _run_js(f"window._metplotCallAll({_mv_count()}, 'setLabelPlacementMode', false, '', '#ffffff')")
+
+    def _on_playback_ended(e) -> None:
+        ps.playing = False
+        play_btn.props("icon=play_arrow")
+        data = e.args or {}
+        if "t" in data:
+            ps.time_float = float(data["t"])
+            ps.syncing_slider = True
+            try:
+                time_slider.set_value(round(ps.time_float, 2))
+            finally:
+                ps.syncing_slider = False
+
+    async def _apply_cpt_file_path(fpath: str) -> None:
+        layer = _active_layer()
+        if not layer or layer["type"] != "scalar":
+            ui.notify("Select a scalar/contour layer first to apply a .CPT colormap.", type="warning")
+            return
+        try:
+            text = Path(fpath).read_text(encoding="utf-8", errors="ignore")
+            parsed = parse_cpt_text(text, name=f"CPT: {Path(fpath).stem}")
+            _, det_mode = stops_to_editor_points(parsed["stops"], parsed["vmin"], parsed["vmax"])
+            parsed["mode"] = det_mode
+            custom_colormaps[parsed["name"]] = parsed
+            preset_store.upsert_custom_colormap(
+                parsed["name"], parsed["stops"], parsed["vmin"], parsed["vmax"], mode=det_mode
+            )
+            sc_cmap_select.set_options(_all_cmap_names())
+            layer["cmapName"] = parsed["name"]
+            layer["vmin"] = round(parsed["vmin"], 4)
+            layer["vmax"] = round(parsed["vmax"], 4)
+            populate_style_editor()
+            render_layer_stack()
+            await push_layer_style(layer)
+            ui.notify(f"Loaded {parsed['name']} (bounds: {layer['vmin']} .. {layer['vmax']})", type="positive")
+        except Exception as exc:
+            ui.notify(f"Invalid CPT file: {exc}", type="negative")
+
+    async def _on_file_dropped(e) -> None:
+        data = e.args or {}
+        if data.get("error"):
+            ui.notify(str(data["error"]), type="warning")
+            return
+        fpath = data.get("path") or ""
+        if not fpath and data.get("uri"):
+            raw_uri = str(data["uri"]).splitlines()[0].strip()
+            if raw_uri.lower().startswith("file:///"):
+                fpath = urllib.parse.unquote(raw_uri[8:]).replace("/", "\\")
+            else:
+                fpath = raw_uri.strip('"')
+        if not fpath or not Path(fpath).exists():
+            ui.notify("Could not resolve dropped file path.", type="warning")
+            return
+        ext = Path(fpath).suffix.lower()
+        if ext == ".cpt":
+            await _apply_cpt_file_path(fpath)
+        elif ext == ".metplot":
+            try:
+                proj = json.loads(Path(fpath).read_text(encoding="utf-8"))
+                skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
+                preset_store.add_recent_project(fpath)
+                _save_session_snapshot()
+                msg = f"Applied template {Path(fpath).name}"
+                if skipped:
+                    msg += f" (unmatched: {', '.join(skipped)})"
+                ui.notify(msg, type="positive" if not skipped else "warning")
+            except Exception as exc:
+                ui.notify(f"Invalid .metplot template: {exc}", type="negative")
+        elif ext in (".nc", ".nc4", ".grib", ".grib2", ".grb", ".grb2"):
+            await load_dataset_path(fpath, append=False)
+        else:
+            ui.notify(f"Unsupported dropped file type: {ext or 'unknown'}", type="warning")
+
     ui.on("metplot_time_sync", _on_time_sync)
     ui.on("metplot_label_added", _on_label_added)
     ui.on("metplot_panel_export_png", _on_panel_export_png)
     ui.on("metplot_panel_export_video", _on_panel_export_video)
     ui.on("metplot_point_picked", _on_point_picked)
     ui.on("metplot_xsec_picked", _on_xsec_picked)
+    ui.on("metplot_figure_state", _on_figure_state)
+    ui.on("metplot_pick_cancelled", _on_pick_cancelled)
+    ui.on("metplot_playback_ended", _on_playback_ended)
+    ui.on("metplot_file_dropped", _on_file_dropped)
 
     # ---------------- Layer Factory & Management ----------------
     def _default_dim_indices(vinfo: dict | None) -> dict[str, int]:
@@ -820,6 +1097,7 @@ async def plot_page():
             "maskBelow": False,
             "maskThreshold": 0.0,
             "cmapName": "Turbo",
+            "cmapReverse": False,
         }
 
     def _make_wind_layer(u_key: str, v_key: str) -> dict:
@@ -934,6 +1212,7 @@ async def plot_page():
             plot_preset_sel=plot_preset_sel,
             play_btn=play_btn,
             follow_cam_sw=follow_cam_sw,
+            load_trajectory_demo_action=load_trajectory_demo_action,
         )
 
     async def open_add_wind_dialog():
@@ -1002,7 +1281,7 @@ async def plot_page():
                 for k in (
                     "visible", "customName", "displayUnit", "scale", "offset", "mode", "opacity",
                     "vmin", "vmax", "contourLevels", "lineWidth", "lineColorName",
-                    "clipOutOfRange", "maskBelow", "maskThreshold", "cmapName", "formulaExpr",
+                    "clipOutOfRange", "maskBelow", "maskThreshold", "cmapName", "cmapReverse", "formulaExpr",
                 ):
                     if k in spec:
                         sl[k] = spec[k]
@@ -1063,6 +1342,8 @@ async def plot_page():
 
         empty_state_overlay.set_visibility(False)
         ps.meta = meta
+        if Path(path_str).exists():
+            preset_store.add_recent_file(path_str)
         if append:
             if path_str not in ps.loaded_files:
                 ps.loaded_files.append(path_str)
@@ -1085,6 +1366,106 @@ async def plot_page():
             ui.notify(f"Merged {Path(path_str).name} — add a new layer to overlay its variables!", type="positive")
             populate_style_editor()
 
+    async def load_trajectory_demo_action():
+        ps.playing = False
+        play_btn.props("icon=play_arrow")
+        await push_playback()
+        status_label.set_text("Generating 4D Omega Baroclinic Demo...")
+        set_busy("Generating 4D Baroclinic Cyclone + Omega Demo...")
+        try:
+            meta, demo_cfg = await run_nc.io_bound(dataset_mgr.load_trajectory_demo)
+            empty_state_overlay.set_visibility(False)
+            ps.meta = meta
+            ps.loaded_files = [meta["file_path"]]
+            file_path_input.set_value(meta["file_path"])
+            status_label.set_text(f"Loaded: {meta['file_name']} ({len(meta['variables'])} vars)")
+
+            var_opts = {v["key"]: v["label"] for v in meta["variables"]}
+            sc_var_select.set_options(var_opts)
+            w_u_select.set_options(var_opts)
+            w_v_select.set_options(var_opts)
+
+            ps.layers = []
+            ps.time_float = 0.0
+
+            w_layer = _make_scalar_layer(demo_cfg["bg_var_key"], mode=0, opacity=0.82)
+            w_layer["customName"] = "500 hPa Omega ω (Pa/s)"
+            w_layer["cmapName"] = "Coolwarm"
+            w_layer["dimIndices"] = {"isobaricInhPa": demo_cfg["bg_level_idx"]}
+            w_layer["vmin"] = -1.2
+            w_layer["vmax"] = 1.2
+            ps.layers.append(w_layer)
+
+            gh_layer = _make_scalar_layer(demo_cfg["gh_var_key"], mode=4, opacity=0.9)
+            gh_layer["customName"] = "500 hPa Geopotential Contours"
+            gh_layer["dimIndices"] = {"isobaricInhPa": demo_cfg["bg_level_idx"]}
+            gh_layer["showContours"] = True
+            gh_layer["showLabels"] = True
+            gh_layer["contourLevels"] = 12
+            await _autoscale_layer_frame(gh_layer, 0)
+            ps.layers.append(gh_layer)
+
+            ps.traj_cfg = {
+                "u_key": demo_cfg["u_key"],
+                "v_key": demo_cfg["v_key"],
+                "w_key": demo_cfg["w_key"],
+                "use_3d": True,
+                "direction": demo_cfg["direction"],
+                "dim_indices": {"isobaricInhPa": 2},
+                "start_pressure_hpa": demo_cfg["start_pressure_hpa"],
+                "level_dim": "isobaricInhPa",
+                "cluster": bool(demo_cfg["cluster"]),
+                "vertical_cluster": bool(demo_cfg["vertical_cluster"]),
+                "max_days": float(demo_cfg["max_days"]),
+                "color_mode": "pressure",
+            }
+
+            traj_res = await run_nc.io_bound(
+                dataset_mgr.compute_air_trajectory,
+                demo_cfg["u_key"],
+                demo_cfg["v_key"],
+                demo_cfg["start_lat"],
+                demo_cfg["start_lon"],
+                demo_cfg["start_time_idx"],
+                demo_cfg["direction"],
+                {"isobaricInhPa": 2},
+                6,
+                bool(demo_cfg["cluster"]),
+                float(demo_cfg["max_days"]),
+                demo_cfg["w_key"],
+                demo_cfg["start_pressure_hpa"],
+                "isobaricInhPa",
+                bool(demo_cfg["vertical_cluster"]),
+            )
+            lid = f"traj_{ps.next_layer_num}"
+            ps.next_layer_num += 1
+            ps.layers.append({
+                "id": lid,
+                "type": "trajectory",
+                "visible": True,
+                "opacity": 1.0,
+                "colorMode": "pressure",
+                "customName": "WCB 3D Omega Demo (850 hPa)",
+                "targetView": "all",
+                "trajData": traj_res,
+            })
+            ps.active_id = lid
+            ps.num_times = _max_times()
+            render_layer_stack()
+            populate_style_editor()
+            await sync_layers_to_gl(fit_bounds=True)
+            follow_cam_sw.set_visibility(True)
+            follow_cam_sw.set_value(ps.traj_follow_cam)
+            dp = traj_res.get("deltaPressure", 0.0)
+            ui.notify(
+                f"3D Omega Demo ready! Warm Conveyor Belt parcel ΔP {dp:+.0f} hPa — press Play or open Vertical Profile.",
+                type="positive",
+            )
+        except Exception as exc:
+            ui.notify(f"Failed to load 3D Omega Demo: {exc}", type="negative")
+        finally:
+            set_busy(None)
+
     async def pick_data_file(append: bool = False):
         res = await file_select_open(
             file_types=("Weather Files (*.nc;*.nc4;*.grib;*.grib2;*.grb;*.grb2)", "All files (*.*)")
@@ -1102,19 +1483,7 @@ async def plot_page():
         if not res:
             return
         fpath = res[0] if isinstance(res, (tuple, list)) else res
-        try:
-            text = Path(fpath).read_text(encoding="utf-8", errors="ignore")
-            parsed = parse_cpt_text(text, name=f"CPT: {Path(fpath).stem}")
-            custom_colormaps[parsed["name"]] = parsed
-            sc_cmap_select.set_options(_all_cmap_names())
-            layer["cmapName"] = parsed["name"]
-            layer["vmin"] = round(parsed["vmin"], 4)
-            layer["vmax"] = round(parsed["vmax"], 4)
-            populate_style_editor()
-            await push_layer_style(layer)
-            ui.notify(f"Loaded {parsed['name']} (bounds: {layer['vmin']} .. {layer['vmax']})", type="positive")
-        except Exception as exc:
-            ui.notify(f"Invalid CPT file: {exc}", type="negative")
+        await _apply_cpt_file_path(fpath)
 
     # ---------------- 60 FPS GPU Animation Controls ----------------
     async def toggle_play():
@@ -1131,8 +1500,13 @@ async def plot_page():
             ps.playing = False
             play_btn.props("icon=play_arrow")
             await push_playback()
+        max_idx = ps.num_times - 1
+        lo_idx = max(0, min(max_idx, int(ps.trim_start))) if ps.trim_enabled else 0
+        hi_idx = max(lo_idx, min(max_idx, int(ps.trim_end))) if ps.trim_enabled else max_idx
+        span = max(1, hi_idx - lo_idx + 1)
         base = int(round(ps.time_float))
-        ps.time_float = float((base + delta) % ps.num_times)
+        next_idx = lo_idx + ((base - lo_idx + delta) % span)
+        ps.time_float = float(next_idx)
         ps.syncing_slider = True
         try:
             time_slider.set_value(ps.time_float)
@@ -1146,48 +1520,101 @@ async def plot_page():
 
     # ---------------- Dynamic UI Builders (Layer Stack, Style Editor, Labels) ----------------
     def render_layer_stack():
+        """Render stacked layer cards with colormap accent strips, Solo, Duplicate, and Style jump."""
         layer_stack_col.clear()
         with layer_stack_col:
             if not ps.layers:
                 ui.label("No layers yet. Open a NetCDF/GRIB file to start.").style("font-size: 12px; color: #71717a;")
                 return
-            # Display top layer first (visual stacking order)
             for rev_i, layer in enumerate(reversed(ps.layers)):
                 real_idx = len(ps.layers) - 1 - rev_i
                 is_active = (layer["id"] == ps.active_id)
-                border = "1px solid #ef4444" if is_active else "1px solid #27272a"
+                is_solo = (ps.solo_id == layer["id"])
+                dimmed = bool(ps.solo_id and not is_solo) or (not layer.get("visible", True))
+                border = "1px solid #ef4444" if is_active else ("1px solid #f59e0b" if is_solo else "1px solid #27272a")
                 bg = "#27272a" if is_active else "#1f1f23"
+                opacity_css = "0.55" if dimmed else "1.0"
+
+                if layer["type"] == "trajectory":
+                    accent_bg = "linear-gradient(90deg, #a855f7, #ec4899)"
+                elif layer["type"] == "wind":
+                    accent_bg = "linear-gradient(90deg, #0ea5e9, #38bdf8)"
+                elif layer.get("mode") == 4:
+                    accent_bg = "repeating-linear-gradient(90deg, #94a3b8 0 6px, transparent 6px 10px)"
+                else:
+                    accent_bg = cmap_stops_to_css_gradient(
+                        _get_cmap_stops(layer.get("cmapName", "Turbo")),
+                        reverse=bool(layer.get("cmapReverse", False)),
+                    )
 
                 with ui.card().style(
-                    f"width: 100%; padding: 8px 10px; background: {bg}; border: {border}; cursor: pointer;"
+                    f"width: 100%; padding: 0; background: {bg}; border: {border}; "
+                    f"cursor: pointer; overflow: hidden; opacity: {opacity_css};"
                 ):
-                    with ui.row().classes("w-full items-center justify-between no-wrap"):
-                        async def _select_layer(lid=layer["id"]):
-                            ps.active_id = lid
-                            render_layer_stack()
-                            populate_style_editor()
-                            _run_js(f"window._metplotCall('setActiveLayer', {json.dumps(lid)})")
+                    ui.element("div").style(f"width: 100%; height: 4px; background: {accent_bg};")
+                    with ui.column().style("width: 100%; padding: 7px 9px; gap: 4px;"):
+                        with ui.row().classes("w-full items-center justify-between no-wrap"):
+                            async def _select_layer(lid=layer["id"]):
+                                ps.active_id = lid
+                                render_layer_stack()
+                                populate_style_editor()
+                                _run_js(f"window._metplotCall('setActiveLayer', {json.dumps(lid)})")
 
-                        with ui.column().style("gap: 1px; flex: 1; min-width: 0;").on("click", _select_layer):
-                            if layer["type"] == "trajectory":
-                                tv = str(layer.get("targetView", "all"))
-                                badge = "TRAJ" + (f" • V{int(tv) + 1}" if tv != "all" else " • ALL")
-                            elif layer["type"] == "wind":
-                                badge = "WIND"
-                            else:
-                                badge = "CONTOUR" if layer["mode"] == 4 else "SCALAR"
-                            title = layer.get("customName") or layer.get("varKey", "Layer")
-                            unit_s = layer.get("displayUnit", "")
-                            sub = f"{badge} • {int(round(layer['opacity'] * 100))}%"
-                            if unit_s:
-                                sub += f" • {unit_s}"
-                            ui.label(title).style("font-size: 13px; font-weight: 600; color: #f4f4f5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;")
-                            ui.label(sub).style("font-size: 10px; color: #94a3b8;")
+                            with ui.column().style("gap: 1px; flex: 1; min-width: 0;").on("click", _select_layer):
+                                if layer["type"] == "trajectory":
+                                    tv = str(layer.get("targetView", "all"))
+                                    badge = "TRAJ" + (f" • V{int(tv) + 1}" if tv != "all" else " • ALL")
+                                    sub = f"{badge} • {int(round(layer['opacity'] * 100))}%"
+                                elif layer["type"] == "wind":
+                                    vs = str(layer.get("vectorStyle", "arrows")).title()
+                                    sub = f"WIND • {vs} • {int(round(layer['opacity'] * 100))}%"
+                                    if layer.get("displayUnit"):
+                                        sub += f" • {layer['displayUnit']}"
+                                else:
+                                    badge = "CONTOUR" if layer["mode"] == 4 else "SCALAR"
+                                    vmin_s = f"{float(layer.get('vmin', 0.0)):.4g}"
+                                    vmax_s = f"{float(layer.get('vmax', 1.0)):.4g}"
+                                    unit_s = f" {layer.get('displayUnit')}" if layer.get("displayUnit") else ""
+                                    sub = f"{badge} • {int(round(layer['opacity'] * 100))}% • {vmin_s}..{vmax_s}{unit_s}"
+                                title = layer.get("customName") or layer.get("varKey", "Layer")
+                                if is_solo:
+                                    title = f"[SOLO] {title}"
+                                ui.label(title).style(
+                                    "font-size: 13px; font-weight: 600; color: #f4f4f5; "
+                                    "white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
+                                )
+                                ui.label(sub).style(
+                                    "font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
+                                )
 
-                        with ui.row().style("gap: 2px; flex-wrap: nowrap;"):
                             async def _toggle_vis(l=layer):
                                 l["visible"] = not l["visible"]
                                 render_layer_stack()
+                                await sync_layers_to_gl(fit_bounds=False)
+
+                            async def _toggle_solo(lid=layer["id"]):
+                                ps.solo_id = None if ps.solo_id == lid else lid
+                                render_layer_stack()
+                                await sync_layers_to_gl(fit_bounds=False)
+
+                            async def _jump_style(lid=layer["id"]):
+                                ps.active_id = lid
+                                render_layer_stack()
+                                populate_style_editor()
+                                _run_js(f"window._metplotCall('setActiveLayer', {json.dumps(lid)})")
+                                sidebar_tabs.set_value("Style")
+
+                            async def _duplicate_layer(l=layer):
+                                cloned = copy.deepcopy(l)
+                                prefix = "wind" if cloned.get("type") == "wind" else ("traj" if cloned.get("type") == "trajectory" else "layer")
+                                cloned["id"] = f"{prefix}_{ps.next_layer_num}"
+                                ps.next_layer_num += 1
+                                base_name = cloned.get("customName") or cloned.get("varKey") or "Layer"
+                                cloned["customName"] = f"{base_name} (Copy)"
+                                ps.layers.append(cloned)
+                                ps.active_id = cloned["id"]
+                                render_layer_stack()
+                                populate_style_editor()
                                 await sync_layers_to_gl(fit_bounds=False)
 
                             async def _move(idx=real_idx, delta=1):
@@ -1199,6 +1626,8 @@ async def plot_page():
 
                             async def _remove(lid=layer["id"]):
                                 ps.layers = [x for x in ps.layers if x["id"] != lid]
+                                if ps.solo_id == lid:
+                                    ps.solo_id = None
                                 if ps.active_id == lid:
                                     ps.active_id = ps.layers[-1]["id"] if ps.layers else None
                                 if not any(x.get("type") == "trajectory" for x in ps.layers):
@@ -1210,13 +1639,34 @@ async def plot_page():
                                 populate_style_editor()
                                 await sync_layers_to_gl(fit_bounds=False)
 
-                            ui.button(
-                                icon="visibility" if layer["visible"] else "visibility_off",
-                                on_click=_toggle_vis,
-                            ).props("flat round dense size=sm color=grey-4")
-                            ui.button(icon="arrow_upward", on_click=lambda idx=real_idx: _move(idx, 1)).props("flat round dense size=sm color=grey-4")
-                            ui.button(icon="arrow_downward", on_click=lambda idx=real_idx: _move(idx, -1)).props("flat round dense size=sm color=grey-4")
-                            ui.button(icon="delete", on_click=_remove).props("flat round dense size=sm color=red-4")
+                            with ui.row().style("gap: 0px; flex-wrap: nowrap;"):
+                                ui.button(
+                                    icon="center_focus_strong",
+                                    on_click=_toggle_solo,
+                                ).props(
+                                    f"flat round dense size=xs color={'amber-4' if is_solo else 'grey-5'}"
+                                ).tooltip("Solo / Isolate Layer")
+                                ui.button(
+                                    icon="tune",
+                                    on_click=_jump_style,
+                                ).props("flat round dense size=xs color=grey-4").tooltip("Edit in Style Tab")
+                                ui.button(
+                                    icon="content_copy",
+                                    on_click=_duplicate_layer,
+                                ).props("flat round dense size=xs color=grey-4").tooltip("Duplicate Layer")
+                                ui.button(
+                                    icon="visibility" if layer["visible"] else "visibility_off",
+                                    on_click=_toggle_vis,
+                                ).props("flat round dense size=xs color=grey-4").tooltip("Toggle Visibility")
+                                ui.button(icon="arrow_upward", on_click=lambda idx=real_idx: _move(idx, 1)).props(
+                                    "flat round dense size=xs color=grey-4"
+                                ).tooltip("Move Up")
+                                ui.button(icon="arrow_downward", on_click=lambda idx=real_idx: _move(idx, -1)).props(
+                                    "flat round dense size=xs color=grey-4"
+                                ).tooltip("Move Down")
+                                ui.button(icon="delete", on_click=_remove).props(
+                                    "flat round dense size=xs color=red-4"
+                                ).tooltip("Remove Layer")
 
     def _render_dim_selectors(container, layer: dict, vinfo: dict | None, is_scalar: bool):
         container.clear()
@@ -1282,6 +1732,7 @@ async def plot_page():
                 traj_editor_col.set_visibility(True)
                 tr_name_input.set_value(layer.get("customName", "Trajectory"))
                 tr_view_sel.set_value(str(layer.get("targetView", "all")))
+                tr_color_sel.set_value(str(layer.get("colorMode", "pressure" if (layer.get("trajData") or {}).get("is3D") else "time")))
                 tr_opacity_slider.set_value(float(layer.get("opacity", 1.0)))
                 tr_opacity_lbl.set_text(f"{int(round(float(layer.get('opacity', 1.0)) * 100))}%")
                 return
@@ -1312,6 +1763,8 @@ async def plot_page():
 
                 sc_cmap_select.set_options(_all_cmap_names())
                 sc_cmap_select.set_value(layer["cmapName"])
+                sc_cmap_rev_switch.set_value(bool(layer.get("cmapReverse", False)))
+                _refresh_cmap_preview(layer["cmapName"], bool(layer.get("cmapReverse", False)))
                 sc_vmin_input.set_value(layer["vmin"])
                 sc_vmax_input.set_value(layer["vmax"])
                 sc_clip_switch.set_value(layer["clipOutOfRange"])
@@ -1581,21 +2034,8 @@ async def plot_page():
                 ui.button("Render Panel Grid", icon="grid_view", on_click=_launch_grid, color="#ef4444").props("dense")
         pgdlg.open()
 
-    async def save_project_action():
-        out_path = await file_select_save(
-            save_filename="template.metplot",
-            file_types=("MetPlot Template (*.metplot)", "All files (*.*)"),
-        )
-        if not out_path:
-            return
-        if not out_path.lower().endswith(".metplot"):
-            out_path += ".metplot"
-        try:
-            view_box = await _run_js("window._metplotCall('getCurrentViewBounds')", timeout=5.0)
-        except Exception:
-            view_box = None
-
-        # File-independent layer specs (annotated with varName so they apply to ANY loaded dataset!)
+    def _build_plot_snapshot(view_box=None) -> dict[str, Any]:
+        """Serialize the complete /plot state (layers, HUD, multi-view, Figure Studio)."""
         saved_layers = []
         for l in ps.layers:
             lc = dict(l)
@@ -1612,16 +2052,27 @@ async def plot_page():
                     lc["vVarName"] = viv.get("var_name", "")
             saved_layers.append(lc)
 
-        proj = {
-            "version": 2,
+        ctrl = studio_ref.get("ctrl")
+        fig_snap = ctrl.get_snapshot() if ctrl is not None else None
+        return {
+            "version": 4,
+            "loaded_files": list(ps.loaded_files),
             "layers": saved_layers,
             "active_id": ps.active_id,
+            "solo_id": ps.solo_id,
+            "time_float": float(ps.time_float),
+            "loop_mode": str(ps.loop_mode or "loop"),
+            "trim_enabled": bool(ps.trim_enabled),
+            "trim_start": int(ps.trim_start),
+            "trim_end": int(ps.trim_end),
+            "steps_per_sec": float(ps.steps_per_sec),
+            "smooth_interp": bool(ps.smooth_interp),
             "basemap": ps.basemap,
-            "tile_overlays": ps.tile_overlays,
-            "vb_cfg": ps.vb_cfg,
+            "tile_overlays": list(ps.tile_overlays),
+            "vb_cfg": dict(ps.vb_cfg),
             "blend_mode": ps.blend_mode,
             "mv_layout": ps.mv_layout,
-            "mv_views": ps.mv_views,
+            "mv_views": [dict(v) for v in ps.mv_views],
             "theme": mv_ui_state.theme,
             "clean_mode": mv_ui_state.clean_mode,
             "sync_camera": getattr(mv_ui_state, "sync_camera", False),
@@ -1635,30 +2086,46 @@ async def plot_page():
                 "show_zoom": ps.show_zoom,
                 "show_hover": ps.show_hover,
             },
-            "map_labels": ps.map_labels,
+            "map_labels": list(ps.map_labels),
             "view_box": view_box,
+            "figure_studio": fig_snap,
         }
-        Path(out_path).write_text(json.dumps(proj, indent=2), encoding="utf-8")
-        ui.notify(f"Saved file-independent template: {Path(out_path).name}", type="positive")
 
-    async def open_project_action():
-        res = await file_select_open(file_types=("MetPlot Template (*.metplot)", "All files (*.*)"))
-        if not res:
-            return
-        fpath = res[0] if isinstance(res, (tuple, list)) else res
+    _last_persisted_hash = SimpleNamespace(sig="")
+
+    def _save_session_snapshot(persist_disk: bool = True) -> None:
+        """Persist current /plot state in memory and to disk for exit and recent-file restore."""
         try:
-            proj = json.loads(Path(fpath).read_text(encoding="utf-8"))
-        except Exception as exc:
-            ui.notify(f"Invalid .metplot template: {exc}", type="negative")
-            return
+            snap = _build_plot_snapshot()
+            plot_app_state.saved_session = snap
+            if not persist_disk:
+                return
+            if not snap.get("loaded_files") and not snap.get("layers"):
+                return
+            sig = json.dumps(snap, sort_keys=True, default=str)
+            if sig == _last_persisted_hash.sig:
+                return
+            _last_persisted_hash.sig = sig
+            preset_store.save_last_session(snap)
+            files = snap.get("loaded_files") or []
+            if files and isinstance(files[0], str) and Path(files[0]).exists():
+                preset_store.save_recent_session(files[0], snap)
+        except Exception:
+            pass
 
-        # File-independent: match saved layers to whatever dataset is currently loaded
+    async def _apply_plot_snapshot(proj: dict[str, Any], is_session_restore: bool = False) -> list[str]:
+        """Apply a .metplot template or saved navigation session snapshot to /plot."""
         restored_layers = []
-        skipped = []
+        skipped: list[str] = []
         if ps.meta:
             for l in (proj.get("layers") or []):
                 lc = dict(l)
-                if lc.get("formulaExpr"):
+                if is_session_restore and (
+                    (lc.get("type") == "scalar" and _get_var_info(lc.get("varKey") or ""))
+                    or (lc.get("type") == "wind" and _get_var_info(lc.get("uVarKey") or "") and _get_var_info(lc.get("vVarKey") or ""))
+                ):
+                    restored_layers.append(lc)
+                elif lc.get("formulaExpr"):
                     try:
                         vk, new_meta = await run_nc.io_bound(
                             dataset_mgr.add_formula_variable,
@@ -1700,9 +2167,30 @@ async def plot_page():
         if restored_layers:
             ps.layers = restored_layers
             ps.active_id = proj.get("active_id") or restored_layers[-1]["id"]
+            ps.solo_id = proj.get("solo_id")
             ps.next_layer_num = max(ps.next_layer_num, len(restored_layers) + 2)
+        if is_session_restore and "time_float" in proj:
+            ps.time_float = float(proj.get("time_float") or 0.0)
+        if "loop_mode" in proj:
+            lm = str(proj.get("loop_mode") or "loop")
+            if lm in loop_meta:
+                ps.loop_mode = lm
+                ic, tip, col = loop_meta[lm]
+                loop_btn.props(f"round dense icon={ic} color={col}")
+                loop_btn.tooltip(tip)
+        if "trim_enabled" in proj:
+            ps.trim_enabled = bool(proj.get("trim_enabled", False))
+            ps.trim_start = int(proj.get("trim_start", 0) or 0)
+            ps.trim_end = int(proj.get("trim_end", 0) or 0)
+            trim_en_sw.set_value(ps.trim_enabled)
+        if "smooth_interp" in proj:
+            ps.smooth_interp = bool(proj.get("smooth_interp", True))
+            smooth_sw.set_value(ps.smooth_interp)
+        if "steps_per_sec" in proj:
+            ps.steps_per_sec = float(proj.get("steps_per_sec", 2.0) or 2.0)
+            if ps.steps_per_sec in (0.5, 1.0, 2.0, 4.0, 8.0, 12.0):
+                speed_sel.set_value(ps.steps_per_sec)
 
-        # Restore global map & HUD settings
         if proj.get("basemap"):
             ps.basemap = proj["basemap"]
         if proj.get("tile_overlays") is not None:
@@ -1735,7 +2223,6 @@ async def plot_page():
         show_title_sw.set_value(ps.show_title)
         show_cb_sw.set_value(ps.show_colorbar)
 
-        # Restore Multi-View layout, per-view configs, theme, clean mode, and sync camera
         if isinstance(proj.get("mv_views"), list):
             for i in range(min(4, len(proj["mv_views"]))):
                 v_in = proj["mv_views"][i] or {}
@@ -1768,7 +2255,10 @@ async def plot_page():
 
         render_layer_stack()
         populate_style_editor()
-        await sync_layers_to_gl(fit_bounds=False)
+        if ps.layers:
+            await sync_layers_to_gl(fit_bounds=False)
+            if is_session_restore:
+                _run_js(f"window._metplotCallAll({_mv_count()}, 'loadTime', {float(ps.time_float)}, false)")
         for vi in range(_mv_count()):
             pr = ps.mv_views[vi].get("proj", "mercator")
             if pr != "mercator":
@@ -1777,8 +2267,52 @@ async def plot_page():
         _run_js(f"window._metplotCallAll({_mv_count()}, 'setCanvasTheme', {json.dumps(mv_ui_state.theme)})")
         await push_hud_config()
         await push_map_labels()
+
+        fs_snap = proj.get("figure_studio")
+        ctrl = studio_ref.get("ctrl")
+        if ctrl is not None and isinstance(fs_snap, dict):
+            is_fs_on = ctrl.apply_snapshot(fs_snap)
+            studio_btn.props(f"dense size=sm color={'cyan-7' if is_fs_on else 'grey-9'}")
+            if is_fs_on:
+                empty_state_overlay.set_visibility(False)
+
         if proj.get("view_box"):
             _run_js(f"window._metplotCall('setViewBounds', {json.dumps(proj['view_box'])})")
+        return skipped
+
+    async def save_project_action():
+        out_path = await file_select_save(
+            save_filename="template.metplot",
+            file_types=("MetPlot Template (*.metplot)", "All files (*.*)"),
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".metplot"):
+            out_path += ".metplot"
+        try:
+            view_box = await _run_js("window._metplotCall('getCurrentViewBounds')", timeout=5.0)
+        except Exception:
+            view_box = None
+
+        proj = _build_plot_snapshot(view_box=view_box)
+        Path(out_path).write_text(json.dumps(proj, indent=2), encoding="utf-8")
+        preset_store.add_recent_project(out_path)
+        ui.notify(f"Saved file-independent template: {Path(out_path).name}", type="positive")
+
+    async def open_project_action():
+        res = await file_select_open(file_types=("MetPlot Template (*.metplot)", "All files (*.*)"))
+        if not res:
+            return
+        fpath = res[0] if isinstance(res, (tuple, list)) else res
+        try:
+            proj = json.loads(Path(fpath).read_text(encoding="utf-8"))
+        except Exception as exc:
+            ui.notify(f"Invalid .metplot template: {exc}", type="negative")
+            return
+
+        skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
+        preset_store.add_recent_project(fpath)
+        _save_session_snapshot()
         msg = f"Applied template {Path(fpath).name}"
         if skipped:
             msg += f" (unmatched on current file: {', '.join(skipped)})"
@@ -1786,19 +2320,106 @@ async def plot_page():
 
     # ---------------- Page Layout ----------------
     with ui.row().style(
-        "margin-top: 74px; width: 100vw; height: calc(100vh - 74px); "
+        "margin-top: 56px; width: 100vw; height: calc(100vh - 56px); "
         "flex-wrap: nowrap; gap: 0; overflow: hidden;"
     ):
-        # Left Sidebar (collapsible 360px -> full-screen canvas!)
         sidebar_col = ui.column().style(
             "width: 360px; min-width: 360px; height: 100%; overflow: hidden; "
             "background-color: #18181b; border-right: 1px solid #27272a; padding: 12px; gap: 8px;"
         )
         with sidebar_col:
-            # Top File Bar
             with ui.row().classes("w-full gap-1"):
                 ui.button("Open", on_click=lambda: pick_data_file(False), color="#ef4444").props("dense").classes("flex-1")
                 ui.button("+ Merge", on_click=lambda: pick_data_file(True), color="#27272a").props("dense").classes("flex-1")
+                recent_btn = ui.button(icon="history", color="#27272a").props("dense").tooltip("Recent Datasets & Templates")
+                with recent_btn, ui.menu().props("dark") as recent_menu:
+                    recent_menu_col = ui.column().style("min-width: 280px; max-width: 400px; padding: 6px; gap: 4px;")
+
+                    def _populate_recent_menu() -> None:
+                        recent_menu_col.clear()
+                        rfiles = [p for p in preset_store.get_recent_files() if Path(p).exists()]
+                        rprojs = [p for p in preset_store.get_recent_projects() if Path(p).exists()]
+                        with recent_menu_col:
+                            if not rfiles and not rprojs:
+                                ui.label("No recent files or templates yet.").style(
+                                    "font-size: 12px; color: #94a3b8; padding: 6px 8px;"
+                                )
+                                return
+                            if rfiles:
+                                ui.label("RECENT DATASETS").style(
+                                    "font-size: 10px; font-weight: 700; color: #94a3b8; padding: 2px 6px;"
+                                )
+                                for fpath in rfiles[:8]:
+                                    p = Path(fpath)
+                                    r_sum = preset_store.get_recent_session_summary(fpath)
+
+                                    async def _open_r(fp: str = fpath, app_flag: bool = False) -> None:
+                                        recent_menu.close()
+                                        if not app_flag:
+                                            rsnap = preset_store.get_recent_session(fp)
+                                            if rsnap:
+                                                await _load_files_and_apply_session(rsnap, fallback_file=fp)
+                                                return
+                                        await load_dataset_path(fp, append=app_flag)
+
+                                    with ui.row().classes("w-full items-center justify-between no-wrap").style(
+                                        "padding: 3px 6px; border-radius: 6px;"
+                                    ):
+                                        lbl_txt = p.name
+                                        if r_sum and r_sum.get("n_layers"):
+                                            lbl_txt += f" ({r_sum['n_layers']}L)"
+                                        ui.button(
+                                            lbl_txt,
+                                            on_click=lambda fp=fpath: _open_r(fp, False),
+                                        ).props("flat dense no-caps align=left color=grey-2").style(
+                                            "flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis;"
+                                        ).tooltip(str(p))
+                                        ui.button(
+                                            icon="add",
+                                            on_click=lambda fp=fpath: _open_r(fp, True),
+                                        ).props("flat round dense size=xs color=light-blue-4").tooltip("Merge into current view")
+                            if rprojs:
+                                ui.separator()
+                                ui.label("RECENT .METPLOT TEMPLATES").style(
+                                    "font-size: 10px; font-weight: 700; color: #94a3b8; padding: 2px 6px;"
+                                )
+                                for ppath in rprojs[:5]:
+                                    p = Path(ppath)
+
+                                    async def _apply_rproj(pp: str = ppath) -> None:
+                                        recent_menu.close()
+                                        try:
+                                            proj = json.loads(Path(pp).read_text(encoding="utf-8"))
+                                            skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
+                                            _save_session_snapshot()
+                                            msg = f"Applied template {Path(pp).name}"
+                                            if skipped:
+                                                msg += f" (unmatched: {', '.join(skipped)})"
+                                            ui.notify(msg, type="positive" if not skipped else "warning")
+                                        except Exception as exc:
+                                            ui.notify(f"Failed to apply template: {exc}", type="negative")
+
+                                    ui.button(
+                                        p.name,
+                                        icon="style",
+                                        on_click=_apply_rproj,
+                                    ).props("flat dense no-caps align=left color=light-blue-3").classes("w-full").style(
+                                        "font-size: 12px;"
+                                    ).tooltip(str(p))
+                            ui.separator()
+                            ui.button(
+                                "Clear Recent",
+                                icon="delete_sweep",
+                                on_click=lambda: (
+                                    preset_store.clear_recent_files(),
+                                    preset_store.clear_recent_projects(),
+                                    recent_menu.close(),
+                                    ui.notify("Cleared recent history.", type="info"),
+                                ),
+                            ).props("flat dense no-caps size=sm color=red-4").classes("w-full")
+
+                    recent_menu.on("before-show", _populate_recent_menu)
+
                 ui.button(icon="folder_open", on_click=open_project_action, color="#27272a").props("dense").tooltip("Open .metplot Project")
                 ui.button(icon="save", on_click=save_project_action, color="#27272a").props("dense").tooltip("Save .metplot Project")
                 ui.button(icon="grid_view", on_click=open_panel_grid_dialog, color="#3f3f46").props("dense").tooltip("Panel / Ensemble Grid")
@@ -1808,28 +2429,35 @@ async def plot_page():
                 file_path_input = ui.input(placeholder="Paste .nc / .grib path...").props("dense outlined").classes("flex-1")
                 ui.button("Load", on_click=lambda: load_dataset_path(file_path_input.value, False), color="#27272a").props("dense")
 
-            # Analysis Tool Strip (Click-on-Map Meteogram, Skew-T + Hodograph/STP/SHIP, Cross-Section)
+            analysis_btns: dict[str, ui.button] = {}
+
             def _pick_analysis(mode: str):
                 if not ps.meta or not ps.meta.get("variables"):
                     ui.notify("Load a NetCDF or GRIB file first.", type="warning")
                     return
+                if ps.pick_mode == mode:
+                    _on_pick_cancelled()
+                    return
+                ps.pick_mode = mode
+                _refresh_pick_buttons()
                 _run_js(f"window._metplotCallAll({_mv_count()}, 'setAnalysisPickMode', {json.dumps(mode)})")
-                msg = {
-                    "meteogram": "Click any point on the map for Meteogram / Ensemble Plume.",
-                    "skewt": "Click any point on the map for Skew-T + Hodograph + STP/SHIP.",
-                    "xsec": "Click Point A, then Point B on the map for Vertical Cross-Section.",
-                }.get(mode, "")
-                if msg:
-                    ui.notify(msg, type="info")
 
             async def open_trajectory_dialog():
                 await plot_dialogs.open_trajectory_dialog(_dlg_ctx())
 
             with ui.row().classes("w-full gap-1"):
-                ui.button("Meteogram", icon="show_chart", on_click=lambda: _pick_analysis("meteogram"), color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Click map for Point Time Series / Ensemble Plume")
-                ui.button("Skew-T", icon="thermostat", on_click=lambda: _pick_analysis("skewt"), color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Click map for Skew-T Log-P, Hodograph & STP/SHIP/SCP/EHI")
-                ui.button("Cross-Sec", icon="timeline", on_click=lambda: _pick_analysis("xsec"), color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Click A → B on map for Vertical Cross-Section")
-                ui.button("Traj", icon="near_me", on_click=open_trajectory_dialog, color="#27272a").props("dense size=sm").classes("flex-1").tooltip("Forward / Backward Air Parcel Trajectory Follower (RK4)")
+                analysis_btns["meteogram"] = ui.button(
+                    "Meteogram", icon="show_chart", on_click=lambda: _pick_analysis("meteogram"), color="#27272a"
+                ).props("dense size=sm").classes("flex-1").tooltip("Click map for Point Time Series / Ensemble Plume")
+                analysis_btns["skewt"] = ui.button(
+                    "Skew-T", icon="thermostat", on_click=lambda: _pick_analysis("skewt"), color="#27272a"
+                ).props("dense size=sm").classes("flex-1").tooltip("Click map for Skew-T Log-P, Hodograph & STP/SHIP/SCP/EHI")
+                analysis_btns["xsec"] = ui.button(
+                    "Cross-Sec", icon="timeline", on_click=lambda: _pick_analysis("xsec"), color="#27272a"
+                ).props("dense size=sm").classes("flex-1").tooltip("Click A → B on map for Vertical Cross-Section")
+                ui.button(
+                    "Traj", icon="near_me", on_click=open_trajectory_dialog, color="#27272a"
+                ).props("dense size=sm").classes("flex-1").tooltip("Forward / Backward Air Parcel Trajectory Follower (RK4)")
 
             status_label = ui.label("No file loaded").style("font-size: 11px; color: #94a3b8;")
 
@@ -1923,338 +2551,492 @@ async def plot_page():
                             swipe_r_sel = ui.select(label="Right Layer", options={}, on_change=_sync_swipe).props("dense outlined").classes("flex-1")
                         swipe_row.bind_visibility_from(swipe_sw, "value")
 
-                # -------- TAB 2: ACTIVE LAYER STYLE & UNITS --------
                 with ui.tab_panel(tab_style).style("padding: 8px 2px;"):
                     style_header = ui.label("No active layer selected").style(
                         "font-size: 13px; font-weight: 700; color: #f87171; margin-bottom: 6px;"
                     )
 
-                    # -- Scalar / Contour Editor --
+                    def _refresh_cmap_preview(cmap_name: str, rev: bool) -> None:
+                        grad = cmap_stops_to_css_gradient(_get_cmap_stops(cmap_name), reverse=rev)
+                        sc_cmap_preview_bar.style(
+                            f"width: 100%; height: 26px; border-radius: 6px; border: 1px solid #3f3f46; "
+                            f"background: {grad}; cursor: pointer; display: flex; align-items: center; "
+                            f"justify-content: space-between; padding: 0 8px;"
+                        )
+                        suffix = " (Rev)" if rev else ""
+                        sc_cmap_preview_lbl.set_text(f"{cmap_name}{suffix}")
+
+                    def _open_visual_cmap_picker() -> None:
+                        l_cur = _active_layer()
+                        if not l_cur or l_cur["type"] != "scalar":
+                            return
+                        cur_name = l_cur.get("cmapName", "Turbo")
+                        cur_rev = bool(l_cur.get("cmapReverse", False))
+                        with ui.dialog() as cdlg, ui.card().style(
+                            "padding: 16px; width: 460px; max-width: 94vw; max-height: 82vh; gap: 8px;"
+                        ):
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("Choose Colormap").style("font-size: 16px; font-weight: 700;")
+                                ui.button(icon="close", on_click=cdlg.close).props("flat round dense size=sm color=grey-4")
+                            cm_search = ui.input(placeholder="Filter colormaps...").props("dense outlined clearable").classes("w-full")
+                            cm_list = ui.column().classes("w-full gap-2").style("max-height: 54vh; overflow-y: auto;")
+
+                            def _render_cm_items(_=None) -> None:
+                                q = (cm_search.value or "").strip().lower()
+                                cm_list.clear()
+                                with cm_list:
+                                    for cname in _all_cmap_names():
+                                        if q and q not in cname.lower():
+                                            continue
+                                        is_sel = (cname == cur_name)
+                                        grad = cmap_stops_to_css_gradient(_get_cmap_stops(cname), reverse=cur_rev)
+
+                                        async def _pick_cm(nm: str = cname) -> None:
+                                            l_now = _active_layer()
+                                            if l_now and l_now["type"] == "scalar":
+                                                l_now["cmapName"] = nm
+                                                ps.syncing_editor = True
+                                                try:
+                                                    sc_cmap_select.set_value(nm)
+                                                finally:
+                                                    ps.syncing_editor = False
+                                                cpt_bounds_btn.set_enabled(nm in custom_colormaps)
+                                                _refresh_cmap_preview(nm, bool(l_now.get("cmapReverse", False)))
+                                                render_layer_stack()
+                                                await push_layer_style(l_now)
+                                            cdlg.close()
+
+                                        with ui.column().style(
+                                            "width: 100%; padding: 6px 8px; border-radius: 7px; cursor: pointer; gap: 4px; "
+                                            + (
+                                                "background: rgba(239, 68, 68, 0.14); border: 1px solid #ef4444;"
+                                                if is_sel
+                                                else "background: #1f1f23; border: 1px solid #27272a;"
+                                            )
+                                        ).on("click", _pick_cm):
+                                            with ui.row().classes("w-full items-center justify-between"):
+                                                ui.label(cname).style("font-size: 12px; font-weight: 600; color: #f8fafc;")
+                                                tag = "CPT" if cname in custom_colormaps else "Built-in"
+                                                ui.label(tag).style("font-size: 10px; color: #94a3b8;")
+                                            ui.element("div").style(
+                                                f"width: 100%; height: 16px; border-radius: 4px; background: {grad}; "
+                                                "border: 1px solid rgba(255,255,255,0.16);"
+                                            )
+
+                            cm_search.on_value_change(_render_cm_items)
+                            _render_cm_items()
+                        cdlg.open()
+
                     with ui.column().classes("w-full gap-2") as scalar_editor_col:
-                        async def _sc_name_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["customName"] = e.value or ""
-                                render_layer_stack()
-                                await push_layer_style(l)
+                        with ui.expansion("Data & Render Mode", icon="layers", value=True).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                async def _sc_name_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["customName"] = e.value or ""
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        sc_name_input = ui.input(label="Layer Display Name", on_change=_sc_name_change).props("dense outlined").classes("w-full")
+                                sc_name_input = ui.input(label="Layer Display Name", on_change=_sc_name_change).props("dense outlined").classes("w-full")
 
-                        async def _sc_var_change(e):
-                            if ps.syncing_editor or not e.value: return
-                            l = _active_layer()
-                            if l and l["type"] == "scalar":
-                                vinfo = _get_var_info(e.value)
-                                l["varKey"] = e.value
-                                l["levelIdx"] = 0
-                                l["dimIndices"] = _default_dim_indices(vinfo)
-                                l["numTimes"] = len(vinfo["times"]) if vinfo else 1
-                                l["customName"] = vinfo["var_name"] if vinfo else e.value
-                                l["displayUnit"] = vinfo["units"] if vinfo else ""
-                                l["scale"] = 1.0
-                                l["offset"] = 0.0
-                                await _autoscale_layer_frame(l)
-                                render_layer_stack()
-                                populate_style_editor()
-                                await sync_layers_to_gl(fit_bounds=False)
+                                async def _sc_var_change(e):
+                                    if ps.syncing_editor or not e.value:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "scalar":
+                                        vinfo = _get_var_info(e.value)
+                                        l["varKey"] = e.value
+                                        l["levelIdx"] = 0
+                                        l["dimIndices"] = _default_dim_indices(vinfo)
+                                        l["numTimes"] = len(vinfo["times"]) if vinfo else 1
+                                        l["customName"] = vinfo["var_name"] if vinfo else e.value
+                                        l["displayUnit"] = vinfo["units"] if vinfo else ""
+                                        l["scale"] = 1.0
+                                        l["offset"] = 0.0
+                                        await _autoscale_layer_frame(l)
+                                        render_layer_stack()
+                                        populate_style_editor()
+                                        await sync_layers_to_gl(fit_bounds=False)
 
-                        sc_var_select = ui.select(label="Variable", options={}, with_input=True, on_change=_sc_var_change).props("dense outlined").classes("w-full")
+                                sc_var_select = ui.select(label="Variable", options={}, with_input=True, on_change=_sc_var_change).props("dense outlined").classes("w-full")
 
-                        sc_dims_col = ui.column().classes("w-full gap-1")
-                        sc_dims_col.set_visibility(False)
+                                sc_dims_col = ui.column().classes("w-full gap-1")
+                                sc_dims_col.set_visibility(False)
 
-                        async def _sc_mode_change(e):
-                            if ps.syncing_editor or not e.value: return
-                            l = _active_layer()
-                            if l:
-                                l["mode"] = RENDER_MODES[e.value]
-                                render_layer_stack()
-                                await push_layer_style(l)
+                                async def _sc_mode_change(e):
+                                    if ps.syncing_editor or not e.value:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["mode"] = RENDER_MODES[e.value]
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        sc_mode_select = ui.select(
-                            label="Render Mode", options=list(RENDER_MODES.keys()),
-                            value="Smooth", on_change=_sc_mode_change,
-                        ).props("dense outlined").classes("w-full")
+                                sc_mode_select = ui.select(
+                                    label="Render Mode", options=list(RENDER_MODES.keys()),
+                                    value="Smooth", on_change=_sc_mode_change,
+                                ).props("dense outlined").classes("w-full")
 
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
-                            sc_opacity_lbl = ui.label("78%").style("font-size: 12px; color: #94a3b8;")
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
+                                    sc_opacity_lbl = ui.label("78%").style("font-size: 12px; color: #94a3b8;")
 
-                        async def _sc_opacity_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["opacity"] = float(e.value)
-                                sc_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
-                                render_layer_stack()
-                                await push_layer_style(l)
+                                async def _sc_opacity_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["opacity"] = float(e.value)
+                                        sc_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        sc_opacity_slider = ui.slider(min=0.05, max=1.0, step=0.01, value=0.78, on_change=_sc_opacity_change).classes("w-full")
+                                sc_opacity_slider = ui.slider(min=0.05, max=1.0, step=0.01, value=0.78, on_change=_sc_opacity_change).classes("w-full")
 
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Contour Levels").style("font-size: 12px; color: #cbd5e1;")
-                            sc_contour_lbl = ui.label("14").style("font-size: 12px; color: #94a3b8;")
+                        with ui.expansion("Colormap & Value Range", icon="palette", value=True).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                with ui.row().style(
+                                    "width: 100%; height: 26px; border-radius: 6px; border: 1px solid #3f3f46; "
+                                    "cursor: pointer; align-items: center; justify-content: space-between; padding: 0 8px;"
+                                ).on("click", _open_visual_cmap_picker).tooltip("Click to browse visual colormap swatches") as sc_cmap_preview_bar:
+                                    sc_cmap_preview_lbl = ui.label("Turbo").style(
+                                        "font-size: 11px; font-weight: 700; color: #ffffff; "
+                                        "text-shadow: 0 1px 3px rgba(0,0,0,0.95); background: rgba(0,0,0,0.45); "
+                                        "padding: 1px 6px; border-radius: 4px;"
+                                    )
+                                    ui.icon("palette", size="14px").style(
+                                        "color: #ffffff; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.9));"
+                                    )
 
-                        async def _sc_contour_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["contourLevels"] = int(e.value)
-                                sc_contour_lbl.set_text(str(l["contourLevels"]))
-                                await push_layer_style(l)
+                                async def _sc_cmap_change(e):
+                                    if ps.syncing_editor or not e.value:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["cmapName"] = e.value
+                                        cpt_bounds_btn.set_enabled(e.value in custom_colormaps)
+                                        _refresh_cmap_preview(e.value, bool(l.get("cmapReverse", False)))
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        sc_contour_slider = ui.slider(min=4, max=40, step=1, value=14, on_change=_sc_contour_change).classes("w-full")
+                                async def _sc_cmap_rev_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["cmapReverse"] = bool(e.value)
+                                        _refresh_cmap_preview(l["cmapName"], l["cmapReverse"])
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        async def _sc_cstep_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["contourStep"] = float(e.value or 0.0)
-                                await push_layer_style(l)
+                                with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                                    sc_cmap_select = ui.select(
+                                        label="Colormap", options=_all_cmap_names(), value="Turbo", on_change=_sc_cmap_change
+                                    ).props("dense outlined").classes("flex-1")
+                                    sc_cmap_rev_switch = ui.switch("Flip", value=False, on_change=_sc_cmap_rev_change).props(
+                                        "dense color=red-5"
+                                    ).tooltip("Reverse colormap direction")
 
-                        async def _sc_clbl_hl_change(e=None):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["showContourLabels"] = bool(sc_clbl_switch.value)
-                                l["showHL"] = bool(sc_hl_switch.value)
-                                await push_layer_style(l)
+                                with ui.row().classes("w-full gap-2"):
+                                    async def _sc_bounds(e):
+                                        if ps.syncing_editor:
+                                            return
+                                        l = _active_layer()
+                                        if l and sc_vmin_input.value is not None and sc_vmax_input.value is not None:
+                                            l["vmin"] = float(sc_vmin_input.value)
+                                            l["vmax"] = float(sc_vmax_input.value)
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                        sc_cstep_input = ui.number(
-                            label="Exact Contour Interval (0 = auto count, e.g. 4 hPa / 6 dam)",
-                            value=0.0, min=0.0, format="%.5g", on_change=_sc_cstep_change,
-                        ).props("dense outlined").classes("w-full")
+                                    sc_vmin_input = ui.number(label="Min (vmin)", value=0.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
+                                    sc_vmax_input = ui.number(label="Max (vmax)", value=1.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
 
-                        with ui.row().classes("w-full justify-between"):
-                            sc_clbl_switch = ui.switch("Contour Labels", value=False, on_change=_sc_clbl_hl_change).props("dense")
-                            sc_hl_switch = ui.switch("Auto H / L", value=False, on_change=_sc_clbl_hl_change).props("dense")
+                                with ui.row().classes("w-full gap-1"):
+                                    async def _btn_auto_frame():
+                                        l = _active_layer()
+                                        if l:
+                                            await _autoscale_layer_frame(l)
+                                            populate_style_editor()
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                        with ui.row().classes("w-full gap-2"):
-                            async def _sc_lw(e):
-                                if ps.syncing_editor: return
-                                l = _active_layer()
-                                if l:
-                                    l["lineWidth"] = float(e.value or 1.2)
-                                    await push_layer_style(l)
+                                    async def _btn_auto_all():
+                                        l = _active_layer()
+                                        if l:
+                                            await _autoscale_layer_all(l)
+                                            populate_style_editor()
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                            async def _sc_lc(e):
-                                if ps.syncing_editor: return
-                                l = _active_layer()
-                                if l:
-                                    l["lineColorName"] = e.value
-                                    await push_layer_style(l)
+                                    async def _btn_sym_bounds():
+                                        l = _active_layer()
+                                        if l:
+                                            mag = max(abs(float(l.get("vmin", 0.0))), abs(float(l.get("vmax", 1.0))))
+                                            if mag <= 0.0:
+                                                mag = 1.0
+                                            l["vmin"] = round(-mag, 4)
+                                            l["vmax"] = round(mag, 4)
+                                            populate_style_editor()
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                            sc_lw_input = ui.number(label="Line Width", value=1.3, min=0.4, max=4.0, step=0.2, on_change=_sc_lw).props("dense outlined").classes("flex-1")
-                            sc_lc_select = ui.select(label="Line Color", options=["Dark", "Light"], value="Dark", on_change=_sc_lc).props("dense outlined").classes("flex-1")
+                                    async def _btn_cpt_bounds():
+                                        l = _active_layer()
+                                        if l and l["cmapName"] in custom_colormaps:
+                                            c = custom_colormaps[l["cmapName"]]
+                                            l["vmin"] = round(c["vmin"], 4)
+                                            l["vmax"] = round(c["vmax"], 4)
+                                            populate_style_editor()
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                        ui.separator()
-                        ui.label("UNITS & VALUE TRANSFORM (val × scale + offset)").style("font-size: 10px; font-weight: 700; color: #94a3b8;")
+                                    ui.button("Frame", on_click=_btn_auto_frame, color="#27272a").props("dense no-caps size=sm").classes("flex-1").tooltip("Auto-fit Min/Max to current frame")
+                                    ui.button("All", on_click=_btn_auto_all, color="#27272a").props("dense no-caps size=sm").classes("flex-1").tooltip("Auto-fit Min/Max across all time steps")
+                                    ui.button("±Sym", on_click=_btn_sym_bounds, color="#27272a").props("dense no-caps size=sm").classes("flex-1").tooltip("Center symmetric bounds around 0 (±Max)")
+                                    cpt_bounds_btn = ui.button("CPT", on_click=_btn_cpt_bounds, color="#27272a").props("dense no-caps size=sm").classes("flex-1").tooltip("Use native .CPT bounds")
+                                    cpt_bounds_btn.disable()
 
-                        async def _sc_preset_change(e):
-                            if ps.syncing_editor or not e.value: return
-                            l = _active_layer()
-                            if l and e.value in UNIT_PRESETS:
-                                sc, off, un = UNIT_PRESETS[e.value]
-                                l["scale"] = sc
-                                l["offset"] = off
-                                if un:
-                                    l["displayUnit"] = un
-                                await _autoscale_layer_frame(l)
-                                render_layer_stack()
-                                populate_style_editor()
-                                await push_layer_style(l)
+                                ui.button("Upload Custom .CPT", icon="upload_file", on_click=upload_cpt_native, color="#3f3f46").props("dense no-caps size=sm").classes("w-full")
 
-                        ui.select(label="Unit Preset", options=list(UNIT_PRESETS.keys()), value="Custom / Raw", on_change=_sc_preset_change).props("dense outlined").classes("w-full")
+                        with ui.expansion("Contours & H / L Extrema", icon="ssid_chart", value=False).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label("Contour Levels").style("font-size: 12px; color: #cbd5e1;")
+                                    sc_contour_lbl = ui.label("14").style("font-size: 12px; color: #94a3b8;")
 
-                        with ui.row().classes("w-full gap-1"):
-                            async def _sc_scale_off(e):
-                                if ps.syncing_editor: return
-                                l = _active_layer()
-                                if l:
-                                    l["scale"] = float(sc_scale_input.value if sc_scale_input.value is not None else 1.0)
-                                    l["offset"] = float(sc_offset_input.value if sc_offset_input.value is not None else 0.0)
-                                    l["displayUnit"] = sc_unit_input.value or ""
-                                    render_layer_stack()
-                                    await push_layer_style(l)
+                                async def _sc_contour_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["contourLevels"] = int(e.value)
+                                        sc_contour_lbl.set_text(str(l["contourLevels"]))
+                                        await push_layer_style(l)
 
-                            sc_scale_input = ui.number(label="Scale (×)", value=1.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
-                            sc_offset_input = ui.number(label="Offset (+)", value=0.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
-                            sc_unit_input = ui.input(label="Unit", value="", on_change=_sc_scale_off).props("dense outlined").style("width: 72px;")
+                                sc_contour_slider = ui.slider(min=4, max=40, step=1, value=14, on_change=_sc_contour_change).classes("w-full")
 
-                        ui.separator()
-                        ui.label("COLORMAP & BOUNDARIES").style("font-size: 10px; font-weight: 700; color: #94a3b8;")
+                                async def _sc_cstep_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["contourStep"] = float(e.value or 0.0)
+                                        await push_layer_style(l)
 
-                        async def _sc_cmap_change(e):
-                            if ps.syncing_editor or not e.value: return
-                            l = _active_layer()
-                            if l:
-                                l["cmapName"] = e.value
-                                cpt_bounds_btn.set_enabled(e.value in custom_colormaps)
-                                await push_layer_style(l)
+                                async def _sc_clbl_hl_change(e=None):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["showContourLabels"] = bool(sc_clbl_switch.value)
+                                        l["showHL"] = bool(sc_hl_switch.value)
+                                        await push_layer_style(l)
 
-                        sc_cmap_select = ui.select(label="Colormap", options=_all_cmap_names(), value="Turbo", on_change=_sc_cmap_change).props("dense outlined").classes("w-full")
-                        ui.button("Upload Custom .CPT", on_click=upload_cpt_native, color="#3f3f46").props("dense").classes("w-full")
+                                sc_cstep_input = ui.number(
+                                    label="Exact Contour Interval (0 = auto, e.g. 4 hPa)",
+                                    value=0.0, min=0.0, format="%.5g", on_change=_sc_cstep_change,
+                                ).props("dense outlined").classes("w-full")
 
-                        with ui.row().classes("w-full gap-2"):
-                            async def _sc_bounds(e):
-                                if ps.syncing_editor: return
-                                l = _active_layer()
-                                if l and sc_vmin_input.value is not None and sc_vmax_input.value is not None:
-                                    l["vmin"] = float(sc_vmin_input.value)
-                                    l["vmax"] = float(sc_vmax_input.value)
-                                    await push_layer_style(l)
+                                with ui.row().classes("w-full justify-between"):
+                                    sc_clbl_switch = ui.switch("Contour Labels", value=False, on_change=_sc_clbl_hl_change).props("dense")
+                                    sc_hl_switch = ui.switch("Auto H / L", value=False, on_change=_sc_clbl_hl_change).props("dense")
 
-                            sc_vmin_input = ui.number(label="Min (vmin)", value=0.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
-                            sc_vmax_input = ui.number(label="Max (vmax)", value=1.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
+                                with ui.row().classes("w-full gap-2"):
+                                    async def _sc_lw(e):
+                                        if ps.syncing_editor:
+                                            return
+                                        l = _active_layer()
+                                        if l:
+                                            l["lineWidth"] = float(e.value or 1.2)
+                                            await push_layer_style(l)
 
-                        with ui.row().classes("w-full gap-1"):
-                            async def _btn_auto_frame():
-                                l = _active_layer()
-                                if l:
-                                    await _autoscale_layer_frame(l)
-                                    populate_style_editor()
-                                    await push_layer_style(l)
+                                    async def _sc_lc(e):
+                                        if ps.syncing_editor:
+                                            return
+                                        l = _active_layer()
+                                        if l:
+                                            l["lineColorName"] = e.value
+                                            await push_layer_style(l)
 
-                            async def _btn_auto_all():
-                                l = _active_layer()
-                                if l:
-                                    await _autoscale_layer_all(l)
-                                    populate_style_editor()
-                                    await push_layer_style(l)
+                                    sc_lw_input = ui.number(label="Line Width", value=1.3, min=0.4, max=4.0, step=0.2, on_change=_sc_lw).props("dense outlined").classes("flex-1")
+                                    sc_lc_select = ui.select(label="Line Color", options=["Dark", "Light"], value="Dark", on_change=_sc_lc).props("dense outlined").classes("flex-1")
 
-                            async def _btn_cpt_bounds():
-                                l = _active_layer()
-                                if l and l["cmapName"] in custom_colormaps:
-                                    c = custom_colormaps[l["cmapName"]]
-                                    l["vmin"] = round(c["vmin"], 4)
-                                    l["vmax"] = round(c["vmax"], 4)
-                                    populate_style_editor()
-                                    await push_layer_style(l)
+                        with ui.expansion("Units, Transform & Masking", icon="tune", value=False).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                async def _sc_preset_change(e):
+                                    if ps.syncing_editor or not e.value:
+                                        return
+                                    l = _active_layer()
+                                    if l and e.value in UNIT_PRESETS:
+                                        sc, off, un = UNIT_PRESETS[e.value]
+                                        l["scale"] = sc
+                                        l["offset"] = off
+                                        if un:
+                                            l["displayUnit"] = un
+                                        await _autoscale_layer_frame(l)
+                                        render_layer_stack()
+                                        populate_style_editor()
+                                        await push_layer_style(l)
 
-                            ui.button("Auto Frame", on_click=_btn_auto_frame, color="#27272a").props("dense").classes("flex-1")
-                            ui.button("Auto All", on_click=_btn_auto_all, color="#27272a").props("dense").classes("flex-1")
-                            cpt_bounds_btn = ui.button("CPT Bounds", on_click=_btn_cpt_bounds, color="#27272a").props("dense").classes("flex-1")
-                            cpt_bounds_btn.disable()
+                                ui.select(label="Unit Preset", options=list(UNIT_PRESETS.keys()), value="Custom / Raw", on_change=_sc_preset_change).props("dense outlined").classes("w-full")
 
-                        async def _sc_clip(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["clipOutOfRange"] = bool(e.value)
-                                await push_layer_style(l)
+                                with ui.row().classes("w-full gap-1"):
+                                    async def _sc_scale_off(e):
+                                        if ps.syncing_editor:
+                                            return
+                                        l = _active_layer()
+                                        if l:
+                                            l["scale"] = float(sc_scale_input.value if sc_scale_input.value is not None else 1.0)
+                                            l["offset"] = float(sc_offset_input.value if sc_offset_input.value is not None else 0.0)
+                                            l["displayUnit"] = sc_unit_input.value or ""
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                        async def _sc_mask_change(e=None):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l:
-                                l["maskBelow"] = bool(sc_mask_switch.value)
-                                l["maskThreshold"] = float(sc_mask_thresh_input.value if sc_mask_thresh_input.value is not None else 0.0)
-                                await push_layer_style(l)
+                                    sc_scale_input = ui.number(label="Scale (×)", value=1.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
+                                    sc_offset_input = ui.number(label="Offset (+)", value=0.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
+                                    sc_unit_input = ui.input(label="Unit", value="", on_change=_sc_scale_off).props("dense outlined").style("width: 72px;")
 
-                        with ui.row().classes("w-full items-center gap-2"):
-                            sc_mask_switch = ui.switch("Hide ≤ threshold (transparent 0)", value=False, on_change=_sc_mask_change).props("dense").classes("flex-1")
-                            sc_mask_thresh_input = ui.number(label="≤ Val", value=0.0, format="%.4g", on_change=_sc_mask_change).props("dense outlined").style("width: 82px;")
+                                async def _sc_clip(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["clipOutOfRange"] = bool(e.value)
+                                        await push_layer_style(l)
 
-                        sc_clip_switch = ui.switch("Hide out-of-range (< Min / > Max)", value=False, on_change=_sc_clip).props("dense")
+                                async def _sc_mask_change(e=None):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l:
+                                        l["maskBelow"] = bool(sc_mask_switch.value)
+                                        l["maskThreshold"] = float(sc_mask_thresh_input.value if sc_mask_thresh_input.value is not None else 0.0)
+                                        await push_layer_style(l)
 
-                    # -- Wind Vector Editor --
+                                with ui.row().classes("w-full items-center gap-2"):
+                                    sc_mask_switch = ui.switch("Hide ≤ threshold", value=False, on_change=_sc_mask_change).props("dense").classes("flex-1")
+                                    sc_mask_thresh_input = ui.number(label="≤ Val", value=0.0, format="%.4g", on_change=_sc_mask_change).props("dense outlined").style("width: 82px;")
+
+                                sc_clip_switch = ui.switch("Hide out-of-range (< Min / > Max)", value=False, on_change=_sc_clip).props("dense")
+
                     with ui.column().classes("w-full gap-2") as wind_editor_col:
-                        async def _w_name_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l and l["type"] == "wind":
-                                l["customName"] = e.value or "Wind"
-                                render_layer_stack()
-                                await push_layer_style(l)
+                        with ui.expansion("Wind Components & Style", icon="air", value=True).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                async def _w_name_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "wind":
+                                        l["customName"] = e.value or "Wind"
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        w_name_input = ui.input(label="Layer Name", on_change=_w_name_change).props("dense outlined").classes("w-full")
+                                w_name_input = ui.input(label="Layer Name", on_change=_w_name_change).props("dense outlined").classes("w-full")
 
-                        async def _w_uv_change(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l and l["type"] == "wind":
-                                l["uVarKey"] = w_u_select.value
-                                l["vVarKey"] = w_v_select.value
-                                uinfo = _get_var_info(l["uVarKey"])
-                                l["levelIdx"] = 0
-                                l["dimIndices"] = _default_dim_indices(uinfo)
-                                l["numTimes"] = len(uinfo["times"]) if uinfo else 1
-                                populate_style_editor()
-                                await sync_layers_to_gl(fit_bounds=False)
+                                async def _w_uv_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "wind":
+                                        l["uVarKey"] = w_u_select.value
+                                        l["vVarKey"] = w_v_select.value
+                                        uinfo = _get_var_info(l["uVarKey"])
+                                        l["levelIdx"] = 0
+                                        l["dimIndices"] = _default_dim_indices(uinfo)
+                                        l["numTimes"] = len(uinfo["times"]) if uinfo else 1
+                                        populate_style_editor()
+                                        await sync_layers_to_gl(fit_bounds=False)
 
-                        w_u_select = ui.select(label="U-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
-                        w_v_select = ui.select(label="V-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
+                                w_u_select = ui.select(label="U-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
+                                w_v_select = ui.select(label="V-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
 
-                        w_dims_col = ui.column().classes("w-full gap-1")
-                        w_dims_col.set_visibility(False)
+                                w_dims_col = ui.column().classes("w-full gap-1")
+                                w_dims_col.set_visibility(False)
 
-                        async def _w_style_update(e):
-                            if ps.syncing_editor: return
-                            l = _active_layer()
-                            if l and l["type"] == "wind":
-                                l["vectorStyle"] = w_style_select.value
-                                l["colorMode"] = w_color_select.value
-                                l["spacing"] = int(w_spacing_slider.value)
-                                l["vectorScale"] = float(w_scale_slider.value)
-                                l["opacity"] = float(w_opacity_slider.value)
-                                w_spacing_lbl.set_text(f"{l['spacing']} px")
-                                w_scale_lbl.set_text(f"{l['vectorScale']:.1f}x")
-                                w_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
-                                render_layer_stack()
-                                await push_layer_style(l)
+                                async def _w_style_update(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "wind":
+                                        l["vectorStyle"] = w_style_select.value
+                                        l["colorMode"] = w_color_select.value
+                                        l["spacing"] = int(w_spacing_slider.value)
+                                        l["vectorScale"] = float(w_scale_slider.value)
+                                        l["opacity"] = float(w_opacity_slider.value)
+                                        w_spacing_lbl.set_text(f"{l['spacing']} px")
+                                        w_scale_lbl.set_text(f"{l['vectorScale']:.1f}x")
+                                        w_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        w_style_select = ui.select(
-                            label="Vector Style",
-                            options={"arrows": "Arrows", "barbs": "Wind Barbs (kt)", "streamlines": "Animated Streamlines"},
-                            value="arrows", on_change=_w_style_update,
-                        ).props("dense outlined").classes("w-full")
-                        w_color_select = ui.select(
-                            label="Vector Color",
-                            options={"white": "White", "black": "Black", "cyan": "Cyan", "yellow": "Yellow", "speed": "Color by Speed"},
-                            value="white", on_change=_w_style_update,
-                        ).props("dense outlined").classes("w-full")
+                                w_style_select = ui.select(
+                                    label="Vector Style",
+                                    options={"arrows": "Arrows", "barbs": "Wind Barbs (kt)", "streamlines": "Animated Streamlines"},
+                                    value="arrows", on_change=_w_style_update,
+                                ).props("dense outlined").classes("w-full")
+                                w_color_select = ui.select(
+                                    label="Vector Color",
+                                    options={"white": "White", "black": "Black", "cyan": "Cyan", "yellow": "Yellow", "speed": "Color by Speed"},
+                                    value="white", on_change=_w_style_update,
+                                ).props("dense outlined").classes("w-full")
 
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Spacing (Density)").style("font-size: 12px; color: #cbd5e1;")
-                            w_spacing_lbl = ui.label("36 px").style("font-size: 12px; color: #94a3b8;")
-                        w_spacing_slider = ui.slider(min=18, max=80, step=2, value=36, on_change=_w_style_update).classes("w-full")
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label("Spacing (Density)").style("font-size: 12px; color: #cbd5e1;")
+                                    w_spacing_lbl = ui.label("36 px").style("font-size: 12px; color: #94a3b8;")
+                                w_spacing_slider = ui.slider(min=18, max=80, step=2, value=36, on_change=_w_style_update).classes("w-full")
 
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Arrow / Barb Size").style("font-size: 12px; color: #cbd5e1;")
-                            w_scale_lbl = ui.label("1.0x").style("font-size: 12px; color: #94a3b8;")
-                        w_scale_slider = ui.slider(min=0.4, max=2.5, step=0.1, value=1.0, on_change=_w_style_update).classes("w-full")
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label("Arrow / Barb Size").style("font-size: 12px; color: #cbd5e1;")
+                                    w_scale_lbl = ui.label("1.0x").style("font-size: 12px; color: #94a3b8;")
+                                w_scale_slider = ui.slider(min=0.4, max=2.5, step=0.1, value=1.0, on_change=_w_style_update).classes("w-full")
 
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
-                            w_opacity_lbl = ui.label("90%").style("font-size: 12px; color: #94a3b8;")
-                        w_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=0.9, on_change=_w_style_update).classes("w-full")
+                                with ui.row().classes("w-full items-center justify-between"):
+                                    ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
+                                    w_opacity_lbl = ui.label("90%").style("font-size: 12px; color: #94a3b8;")
+                                w_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=0.9, on_change=_w_style_update).classes("w-full")
 
-                        ui.separator()
-                        async def _w_unit_preset(e):
-                            if ps.syncing_editor or not e.value: return
-                            l = _active_layer()
-                            if l and l["type"] == "wind" and e.value in WIND_UNIT_PRESETS:
-                                sc, un = WIND_UNIT_PRESETS[e.value]
-                                l["scale"] = sc
-                                l["displayUnit"] = un
-                                populate_style_editor()
-                                render_layer_stack()
-                                await push_layer_style(l)
+                        with ui.expansion("Wind Units & Scaling", icon="straighten", value=False).classes(
+                            "w-full bg-zinc-900 rounded"
+                        ).props("dense"):
+                            with ui.column().classes("w-full gap-2 p-2"):
+                                async def _w_unit_preset(e):
+                                    if ps.syncing_editor or not e.value:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "wind" and e.value in WIND_UNIT_PRESETS:
+                                        sc, un = WIND_UNIT_PRESETS[e.value]
+                                        l["scale"] = sc
+                                        l["displayUnit"] = un
+                                        populate_style_editor()
+                                        render_layer_stack()
+                                        await push_layer_style(l)
 
-                        ui.select(label="Wind Unit Preset", options=list(WIND_UNIT_PRESETS.keys()), value="m/s (×1)", on_change=_w_unit_preset).props("dense outlined").classes("w-full")
-                        with ui.row().classes("w-full gap-2"):
-                            async def _w_unit_manual(e):
-                                if ps.syncing_editor: return
-                                l = _active_layer()
-                                if l and l["type"] == "wind":
-                                    l["scale"] = float(w_unit_mult_input.value or 1.0)
-                                    l["displayUnit"] = w_unit_label_input.value or "m/s"
-                                    render_layer_stack()
-                                    await push_layer_style(l)
+                                ui.select(label="Wind Unit Preset", options=list(WIND_UNIT_PRESETS.keys()), value="m/s (×1)", on_change=_w_unit_preset).props("dense outlined").classes("w-full")
+                                with ui.row().classes("w-full gap-2"):
+                                    async def _w_unit_manual(e):
+                                        if ps.syncing_editor:
+                                            return
+                                        l = _active_layer()
+                                        if l and l["type"] == "wind":
+                                            l["scale"] = float(w_unit_mult_input.value or 1.0)
+                                            l["displayUnit"] = w_unit_label_input.value or "m/s"
+                                            render_layer_stack()
+                                            await push_layer_style(l)
 
-                            w_unit_mult_input = ui.number(label="Scale (×)", value=1.0, format="%.5g", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
-                            w_unit_label_input = ui.input(label="Unit", value="m/s", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
+                                    w_unit_mult_input = ui.number(label="Scale (×)", value=1.0, format="%.5g", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
+                                    w_unit_label_input = ui.input(label="Unit", value="m/s", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
 
                     # -- Trajectory Layer Editor --
                     with ui.column().classes("w-full gap-2") as traj_editor_col:
@@ -2265,12 +3047,36 @@ async def plot_page():
                             if l and l.get("type") == "trajectory":
                                 l["customName"] = tr_name_input.value or "Trajectory"
                                 l["targetView"] = tr_view_sel.value or "all"
+                                l["colorMode"] = tr_color_sel.value or "pressure"
                                 l["opacity"] = float(tr_opacity_slider.value or 1.0)
                                 tr_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
                                 render_layer_stack()
                                 await sync_layers_to_gl(fit_bounds=False)
 
+                        async def _open_active_traj_profile():
+                            l = _active_layer()
+                            if not l or l.get("type") != "trajectory" or not l.get("trajData"):
+                                ui.notify("Select a trajectory layer first.", type="warning")
+                                return
+                            await open_trajectory_profile_dialog(
+                                l["trajData"],
+                                l.get("customName", "Trajectory"),
+                                _pending_png_saves,
+                                _run_js,
+                            )
+
                         tr_name_input = ui.input(label="Trajectory Name", on_change=_tr_style_change).props("dense outlined").classes("w-full")
+                        tr_color_sel = ui.select(
+                            label="Color Track By",
+                            options={
+                                "pressure": "Pressure / Altitude (hPa)",
+                                "time": "Elapsed Time",
+                                "speed": "Wind Speed (m/s)",
+                                "omega": "Vertical Velocity ω (Pa/s)",
+                            },
+                            value="pressure",
+                            on_change=_tr_style_change,
+                        ).props("dense outlined").classes("w-full")
                         tr_view_sel = ui.select(
                             label="Show on Map View",
                             options={
@@ -2287,6 +3093,12 @@ async def plot_page():
                             ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
                             tr_opacity_lbl = ui.label("100%").style("font-size: 12px; color: #94a3b8;")
                         tr_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=1.0, on_change=_tr_style_change).classes("w-full")
+                        ui.button(
+                            "Open Vertical Profile (P / ω / Wind)",
+                            icon="stacked_line_chart",
+                            on_click=_open_active_traj_profile,
+                            color="#0284c7",
+                        ).props("dense").classes("w-full mt-1")
 
                     scalar_editor_col.set_visibility(False)
                     wind_editor_col.set_visibility(False)
@@ -2354,9 +3166,14 @@ async def plot_page():
                             on_change=_on_overlays_change,
                         ).props("dense outlined use-chips").classes("w-full mb-2")
 
-                    with ui.row().classes("w-full gap-2 mb-2"):
+                    with ui.row().classes("w-full gap-2 mb-2 items-center"):
                         ui.button("Fit Data", on_click=lambda: _run_js(f"window._metplotCallAll({_mv_count()}, 'fitDataBounds')"), color="#27272a").props("dense").classes("flex-1")
                         ui.button("Clear Box", on_click=lambda: _run_js(f"window._metplotCallAll({_mv_count()}, 'clearRegionBox')"), color="#27272a").props("dense").classes("flex-1")
+                    ui.switch(
+                        "Data Box Only (Hide outside map)",
+                        value=False,
+                        on_change=lambda e: _run_js(f"window._metplotCallAll({_mv_count()}, 'setDataBoxOnly', {json.dumps(bool(e.value))})"),
+                    ).props("dense").tooltip("Mask everything outside the data's bounding box and crop exports tightly to data")
 
                     ui.separator()
                     ui.label("VECTOR COASTLINES & COUNTRY BORDERS (ON TOP)").style("font-size: 10px; font-weight: 700; color: #f87171; margin-top: 6px;")
@@ -2671,6 +3488,25 @@ async def plot_page():
                     busy_ui["row"] = _busy_row
                     busy_ui["lbl"] = _busy_lbl
 
+                    def _toggle_figure_studio():
+                        ctrl = studio_ref.get("ctrl")
+                        if ctrl is None:
+                            return
+                        is_on = ctrl.toggle_studio()
+                        if is_on:
+                            empty_state_overlay.set_visibility(False)
+                        studio_btn.props(f"dense size=sm color={'cyan-7' if is_on else 'grey-9'}")
+                        _save_session_snapshot()
+
+                    studio_btn = ui.button(
+                        "Figure Studio",
+                        icon="design_services",
+                        on_click=_toggle_figure_studio,
+                        color="#27272a",
+                    ).props("dense size=sm").tooltip(
+                        "Toggle Matplotlib-style Figure Builder Studio (outer border, draggable widgets, live formula labels)"
+                    )
+
                     mv_save_btn = ui.button("Snapshot PNG", icon="photo_camera", on_click=_export_mv_png, color="#ef4444").props("dense size=sm").tooltip(
                         "One-click PNG snapshot of the current view (or stitched Multi-View)"
                     )
@@ -2687,10 +3523,17 @@ async def plot_page():
                     "pointer-events: none; padding: 24px;"
                 ) as empty_state_overlay:
                     with ui.card().style(
-                        "pointer-events: auto; background: rgba(24, 24, 27, 0.92); backdrop-filter: blur(8px); "
+                        "position: relative; pointer-events: auto; background: rgba(24, 24, 27, 0.92); backdrop-filter: blur(8px); "
                         "border: 1px solid #3f3f46; border-radius: 14px; padding: 26px 30px; max-width: 440px; "
                         "align-items: center; text-align: center; gap: 10px; box-shadow: 0 18px 40px rgba(0,0,0,0.45);"
                     ):
+                        ui.button(
+                            icon="close",
+                            on_click=lambda: empty_state_overlay.set_visibility(False),
+                            color="transparent",
+                        ).props("flat round dense size=sm text-color=grey-4").style(
+                            "position: absolute; top: 8px; right: 8px;"
+                        ).tooltip("Dismiss")
                         ui.icon("public", size="44px", color="red-5")
                         ui.label("No Weather Dataset Loaded").style("font-size: 18px; font-weight: 700; color: #f8fafc;")
                         ui.label(
@@ -2700,6 +3543,27 @@ async def plot_page():
                             ui.button("Open File", icon="folder_open", on_click=lambda: pick_data_file(False), color="#ef4444").props("dense")
                             ui.button("Apply .metplot", icon="style", on_click=open_project_action, color="#27272a").props("dense")
                             ui.button("Download Data", icon="cloud_download", on_click=lambda: ui.navigate.to("/download"), color="#27272a").props("dense")
+                        recent_existing = [p for p in preset_store.get_recent_files() if Path(p).exists()][:4]
+                        if recent_existing:
+                            ui.separator().classes("my-2")
+                            ui.label("OR REOPEN A RECENT FILE").style("font-size: 10px; font-weight: 700; color: #94a3b8;")
+                            with ui.row().classes("w-full justify-center gap-1 flex-wrap"):
+                                for rf in recent_existing:
+                                    async def _open_emp_r(fp: str = rf) -> None:
+                                        rsnap = preset_store.get_recent_session(fp)
+                                        if rsnap:
+                                            await _load_files_and_apply_session(rsnap, fallback_file=fp)
+                                        else:
+                                            await load_dataset_path(fp, False)
+
+                                    r_sum = preset_store.get_recent_session_summary(rf)
+                                    r_lbl = Path(rf).name + (f" ({r_sum['n_layers']}L)" if r_sum and r_sum.get("n_layers") else "")
+                                    ui.button(
+                                        r_lbl,
+                                        icon="restore" if r_sum else "history",
+                                        on_click=_open_emp_r,
+                                        color="#27272a",
+                                    ).props("dense no-caps size=xs outline").style("color: #cbd5e1; border-color: #3f3f46;")
 
             def _build_pane_header(vi: int):
                 with ui.row().style(
@@ -2788,12 +3652,82 @@ async def plot_page():
 
             with ui.row().style(
                 "width: 100%; height: 58px; background-color: #18181b; "
-                "border-top: 1px solid #27272a; padding: 0 16px; "
-                "align-items: center; gap: 12px; flex-wrap: nowrap;"
+                "border-top: 1px solid #27272a; padding: 0 14px; "
+                "align-items: center; gap: 10px; flex-wrap: nowrap;"
             ):
                 play_btn = ui.button(icon="play_arrow", on_click=toggle_play, color="#ef4444").props("round dense")
                 ui.button(icon="skip_previous", on_click=lambda: step_frame(-1), color="#27272a").props("round dense")
                 ui.button(icon="skip_next", on_click=lambda: step_frame(1), color="#27272a").props("round dense")
+
+                loop_meta = {
+                    "loop": ("repeat", "Loop Mode: Repeat", "grey-9"),
+                    "pingpong": ("sync_alt", "Loop Mode: Ping-Pong (Bounce)", "cyan-8"),
+                    "once": ("trending_flat", "Loop Mode: Play Once", "amber-9"),
+                }
+
+                async def _cycle_loop_mode() -> None:
+                    order = ("loop", "pingpong", "once")
+                    ps.loop_mode = order[(order.index(ps.loop_mode) + 1) % len(order)]
+                    ic, tip, col = loop_meta[ps.loop_mode]
+                    loop_btn.props(f"round dense icon={ic} color={col}")
+                    loop_btn.tooltip(tip)
+                    await push_playback()
+
+                loop_btn = ui.button(icon="repeat", on_click=_cycle_loop_mode, color="#27272a").props("round dense").tooltip(
+                    "Loop Mode: Repeat"
+                )
+
+                trim_btn = ui.button("A–B", icon="content_cut", color="#27272a").props("dense no-caps size=sm").tooltip(
+                    "Set A–B loop trim window"
+                )
+                with trim_btn, ui.menu().props("dark") as trim_menu:
+                    with ui.column().style("padding: 12px; width: 250px; gap: 8px;"):
+                        ui.label("A–B Playback Trim Range").style("font-size: 13px; font-weight: 700; color: #f8fafc;")
+
+                        async def _apply_trim(_=None) -> None:
+                            max_i = max(0, int(ps.num_times) - 1)
+                            ps.trim_enabled = bool(trim_en_sw.value)
+                            ps.trim_start = max(0, min(max_i, int(trim_a_in.value or 0)))
+                            ps.trim_end = max(ps.trim_start, min(max_i, int(trim_b_in.value if trim_b_in.value is not None else max_i)))
+                            _refresh_trim_controls()
+                            await push_playback()
+
+                        trim_en_sw = ui.switch("Enable A–B Trim", value=False, on_change=_apply_trim).props("dense color=amber-5")
+                        with ui.row().classes("w-full gap-2"):
+                            trim_a_in = ui.number(label="Start (A)", value=0, min=0, step=1, on_change=_apply_trim).props("dense outlined").classes("flex-1")
+                            trim_b_in = ui.number(label="End (B)", value=0, min=0, step=1, on_change=_apply_trim).props("dense outlined").classes("flex-1")
+                        with ui.row().classes("w-full gap-1"):
+                            async def _set_trim_now(which: str) -> None:
+                                cur_i = max(0, min(max(0, int(ps.num_times) - 1), int(round(ps.time_float))))
+                                if which == "a":
+                                    trim_a_in.set_value(cur_i)
+                                else:
+                                    trim_b_in.set_value(cur_i)
+                                trim_en_sw.set_value(True)
+                                await _apply_trim()
+
+                            async def _reset_trim() -> None:
+                                trim_en_sw.set_value(False)
+                                trim_a_in.set_value(0)
+                                trim_b_in.set_value(max(0, int(ps.num_times) - 1))
+                                await _apply_trim()
+
+                            ui.button("Set A", on_click=lambda: _set_trim_now("a"), color="#27272a").props("dense no-caps size=xs").classes("flex-1")
+                            ui.button("Set B", on_click=lambda: _set_trim_now("b"), color="#27272a").props("dense no-caps size=xs").classes("flex-1")
+                            ui.button("Reset", on_click=_reset_trim, color="#3f3f46").props("dense no-caps size=xs").classes("flex-1")
+
+                def _refresh_trim_controls() -> None:
+                    max_i = max(0, int(ps.num_times) - 1)
+                    trim_a_in.props(f"max={max_i}")
+                    trim_b_in.props(f"max={max_i}")
+                    trim_a_in.set_value(ps.trim_start)
+                    trim_b_in.set_value(ps.trim_end)
+                    if ps.trim_enabled:
+                        trim_btn.set_text(f"{ps.trim_start + 1}–{ps.trim_end + 1}")
+                        trim_btn.props("dense no-caps size=sm color=amber-9")
+                    else:
+                        trim_btn.set_text("A–B")
+                        trim_btn.props("dense no-caps size=sm color=grey-9")
 
                 async def _pause_for_scrub():
                     if ps.playing:
@@ -2812,19 +3746,25 @@ async def plot_page():
                 time_slider = ui.slider(min=0, max=0, step=0.02, value=0, on_change=_on_slider_change).classes("flex-1")
                 time_slider.on("mousedown", _pause_for_scrub)
                 time_slider.on("touchstart", _pause_for_scrub)
+
+                step_badge = ui.label("Step 1 / 1").style(
+                    "font-size: 11px; font-weight: 700; color: #38bdf8; background: #27272a; "
+                    "border: 1px solid #3f3f46; border-radius: 999px; padding: 2px 9px; "
+                    "white-space: nowrap; font-variant-numeric: tabular-nums;"
+                )
                 time_readout = ui.label("--").style(
-                    "font-size: 12px; color: #e2e8f0; min-width: 195px; text-align: right; font-variant-numeric: tabular-nums;"
+                    "font-size: 12px; color: #e2e8f0; min-width: 145px; text-align: right; "
+                    "white-space: nowrap; font-variant-numeric: tabular-nums;"
                 )
 
                 async def _on_smooth_toggle(e):
                     ps.smooth_interp = bool(e.value)
-                    time_slider._props["step"] = 0.02 if ps.smooth_interp else 1
-                    time_slider.update()
+                    time_slider.props(f"step={0.02 if ps.smooth_interp else 1}")
                     await push_playback()
                     if not ps.playing:
                         await render_current_time()
 
-                ui.switch("Smooth 60fps", value=True, on_change=_on_smooth_toggle).props("dense")
+                smooth_sw = ui.switch("Smooth 60fps", value=True, on_change=_on_smooth_toggle).props("dense")
 
                 def _on_follow_cam_toggle(e):
                     ps.traj_follow_cam = bool(e.value)
@@ -2839,32 +3779,100 @@ async def plot_page():
                     ps.steps_per_sec = float(e.value)
                     await push_playback()
 
-                ui.select(
+                speed_sel = ui.select(
                     options={0.5: "0.5x", 1.0: "1x", 2.0: "2x", 4.0: "4x", 8.0: "8x", 12.0: "12x"},
                     value=2.0,
                     label="Speed",
                     on_change=_on_speed_change,
                 ).props("dense outlined").style("width: 86px;")
 
+        studio_ref["ctrl"] = build_studio_panel(ps, figure_layout_store, _run_js, _mv_count)
+
     render_layer_stack()
+
+    plot_app_state.active_snapshot_fn = _build_plot_snapshot
+
+    def _on_plot_disconnect() -> None:
+        _save_session_snapshot(persist_disk=True)
+        if plot_app_state.active_snapshot_fn is _build_plot_snapshot:
+            plot_app_state.active_snapshot_fn = None
+
+    page_client.on_disconnect(_on_plot_disconnect)
+    ui.timer(8.0, lambda: _save_session_snapshot(persist_disk=True))
+
+    async def _load_files_and_apply_session(snap: dict[str, Any], fallback_file: str | None = None) -> None:
+        """Load dataset file(s) recorded in snap and restore full layers, styles, timeline, and Studio."""
+        files = [f for f in (snap.get("loaded_files") or []) if isinstance(f, str) and Path(f).exists()]
+        if not files and fallback_file and Path(fallback_file).exists():
+            files = [fallback_file]
+        if not files:
+            return
+        await load_dataset_path(files[0], append=False)
+        for extra_f in files[1:]:
+            await load_dataset_path(extra_f, append=True)
+        await _apply_plot_snapshot(snap, is_session_restore=True)
+        await push_playback()
+        _save_session_snapshot(persist_disk=True)
 
     async def _startup_autoload():
         await asyncio.sleep(0.35)
         await push_hud_config()
         if plot_app_state.pending_file:
             target = plot_app_state.pending_file
+            want_restore = bool(plot_app_state.restore_recent_session)
             plot_app_state.pending_file = None
-            await load_dataset_path(target, append=False)
+            plot_app_state.restore_recent_session = False
+            if want_restore:
+                rsnap = preset_store.get_recent_session(target)
+                if rsnap:
+                    await _load_files_and_apply_session(rsnap, fallback_file=target)
+                    ui.notify(f"Restored saved plot settings for {Path(target).name}.", type="positive")
+                else:
+                    await load_dataset_path(target, append=False)
+                    _save_session_snapshot()
+            else:
+                await load_dataset_path(target, append=False)
+                _save_session_snapshot()
         elif dataset_mgr.file_path:
             empty_state_overlay.set_visibility(False)
             ps.meta = dataset_mgr.get_metadata()
+            ps.loaded_files = [ps.meta["file_path"]]
             file_path_input.set_value(ps.meta["file_path"])
             status_label.set_text(f"Loaded: {ps.meta['file_name']} ({len(ps.meta['variables'])} vars)")
             var_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
             sc_var_select.set_options(var_opts)
             w_u_select.set_options(var_opts)
             w_v_select.set_options(var_opts)
-            await add_scalar_layer_action(ps.meta["variables"][0]["key"], mode=0, opacity=1.0, fit=True)
+            if plot_app_state.saved_session:
+                await _apply_plot_snapshot(plot_app_state.saved_session, is_session_restore=True)
+            else:
+                await add_scalar_layer_action(ps.meta["variables"][0]["key"], mode=0, opacity=1.0, fit=True)
+        elif plot_app_state.saved_session:
+            await _apply_plot_snapshot(plot_app_state.saved_session, is_session_restore=True)
+        else:
+            last_snap = preset_store.load_last_session()
+            last_files = (last_snap or {}).get("loaded_files") or []
+            if last_snap and last_files and Path(last_files[0]).exists():
+                await _load_files_and_apply_session(last_snap)
+                n_lyrs = len(last_snap.get("layers") or [])
+                ui.notify(
+                    f"Restored last session: {Path(last_files[0]).name} ({n_lyrs} layer(s)).",
+                    type="positive",
+                )
+        if plot_app_state.pending_project:
+            proj_path = plot_app_state.pending_project
+            plot_app_state.pending_project = None
+            if Path(proj_path).exists():
+                try:
+                    proj = json.loads(Path(proj_path).read_text(encoding="utf-8"))
+                    skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
+                    _save_session_snapshot()
+                    msg = f"Applied template {Path(proj_path).name}"
+                    if skipped:
+                        msg += f" (unmatched: {', '.join(skipped)})"
+                    ui.notify(msg, type="positive" if not skipped else "warning")
+                except Exception as exc:
+                    ui.notify(f"Failed to apply template: {exc}", type="negative")
 
     ui.timer(0.1, _startup_autoload, once=True)
 

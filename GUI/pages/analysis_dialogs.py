@@ -1097,3 +1097,262 @@ async def open_cross_section_dialog(
         cmap_sel.on_value_change(_draw)
     dlg.open()
     await _draw()
+
+
+async def open_trajectory_profile_dialog(
+    traj_data: dict,
+    title: str,
+    pending_png_saves: dict[str, str],
+    run_js: Callable,
+):
+    """Render an interactive 3D Air Trajectory Vertical Profile (Pressure/Altitude, Omega & Wind Speed vs Time)."""
+    tracks = traj_data.get("tracks") or []
+    if not tracks:
+        ui.notify("Trajectory has no track points to plot.", type="warning")
+        return
+
+    is_3d = bool(traj_data.get("is3D"))
+    cid = f"traj_prof_{uuid.uuid4().hex[:8]}"
+    lat0 = float(traj_data.get("startLat", 0.0))
+    lon0 = float(traj_data.get("startLon", 0.0))
+
+    summary_parts: list[str] = [f"Origin: {lat0:.2f}°, {lon0:.2f}°"]
+    if is_3d:
+        p0 = traj_data.get("startPressure")
+        p_min = traj_data.get("minPressure")
+        p_max = traj_data.get("maxPressure")
+        dp = traj_data.get("deltaPressure")
+        w_up = traj_data.get("maxAscentOmega")
+        w_dn = traj_data.get("maxDescentOmega")
+        if p0 is not None:
+            summary_parts.append(f"Start: {p0:.0f} hPa")
+        if p_min is not None and p_max is not None:
+            summary_parts.append(f"Range: {p_max:.0f} → {p_min:.0f} hPa")
+        if dp is not None:
+            summary_parts.append(f"ΔP: {dp:+.0f} hPa")
+        if w_up is not None:
+            summary_parts.append(f"Peak Ascent ω: {w_up:.2f} Pa/s")
+        if w_dn is not None:
+            summary_parts.append(f"Peak Descent ω: {w_dn:+.2f} Pa/s")
+
+    with ui.dialog() as dlg, ui.card().style(
+        "padding: 18px; width: 1020px; max-width: 97vw; background: #111827;"
+    ):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label(f"Trajectory Vertical Profile — {title}").style("font-size: 16px; font-weight: 700;")
+            with ui.row().classes("gap-2"):
+                ui.button(
+                    "Save PNG",
+                    icon="download",
+                    on_click=lambda: _save_canvas_png(
+                        cid,
+                        "trajectory_profile.png",
+                        pending_png_saves,
+                        run_js,
+                        locator_cfg=None,
+                    ),
+                    color="#ef4444",
+                ).props("dense")
+                ui.button(icon="close", on_click=dlg.close, color="#27272a").props("dense flat")
+
+        ui.label("  •  ".join(summary_parts)).style("font-size: 11.5px; color: #94a3b8; margin-bottom: 6px;")
+
+        ui.html(
+            f'<canvas id="{cid}" width="960" height="520" '
+            f'style="width:100%; max-width:960px; height:auto; background:#0b1120; '
+            f'border:1px solid #334155; border-radius:6px; display:block;"></canvas>'
+        )
+
+    dlg.open()
+
+    js = f"""
+    (() => {{
+      const cv = document.getElementById({json.dumps(cid)});
+      if (!cv) return;
+      const ctx = cv.getContext('2d');
+      const W = cv.width, H = cv.height;
+      const data = {json.dumps(traj_data)};
+      const tracks = data.tracks || [];
+      const is3D = Boolean(data.is3D);
+
+      ctx.fillStyle = '#0b1120';
+      ctx.fillRect(0, 0, W, H);
+
+      let minHr = Infinity, maxHr = -Infinity;
+      let maxSpd = 10;
+      let maxAbsOmega = 0.2;
+      for (const tr of tracks) {{
+        for (const pt of (tr.points || [])) {{
+          if (pt.hours < minHr) minHr = pt.hours;
+          if (pt.hours > maxHr) maxHr = pt.hours;
+          if (pt.speed > maxSpd) maxSpd = pt.speed;
+          if (typeof pt.omega === 'number') maxAbsOmega = Math.max(maxAbsOmega, Math.abs(pt.omega));
+        }}
+      }}
+      if (!Number.isFinite(minHr) || !Number.isFinite(maxHr)) return;
+      if (maxHr <= minHr) maxHr = minHr + 6;
+      maxSpd = Math.ceil(maxSpd / 10) * 10;
+      maxAbsOmega = Math.ceil(maxAbsOmega * 5) / 5;
+
+      const padL = 68, padR = 72;
+      const topT = 36, topH = is3D ? 250 : 120;
+      const botT = topT + topH + 44, botH = H - botT - 44;
+      const pw = W - padL - padR;
+
+      const xOfHr = (hr) => padL + ((hr - minHr) / (maxHr - minHr)) * pw;
+      const pTop = Math.max(100, Math.floor(((data.pMin || 150) - 25) / 50) * 50);
+      const pBot = Math.min(1050, Math.ceil(((data.pMax || 1000) + 25) / 50) * 50);
+      const yOfP = (p) => topT + ((p - pTop) / Math.max(1, pBot - pTop)) * topH;
+      const pToAltKm = (p) => 44.3308 * (1 - Math.pow(Math.max(1, p) / 1013.25, 0.190263));
+
+      const pressureColor = (p) => {{
+        const frac = Math.max(0, Math.min(1, (p - 150) / 850));
+        const hue = Math.round(235 - frac * 225);
+        return `hsl(${{hue}}, 90%, 58%)`;
+      }};
+
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(padL, topT, pw, topH);
+      ctx.fillRect(padL, botT, pw, botH);
+
+      if (is3D) {{
+        const pTicks = [100, 150, 200, 300, 400, 500, 700, 850, 1000].filter(p => p >= pTop && p <= pBot);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+        ctx.lineWidth = 1;
+        ctx.font = '11px system-ui, sans-serif';
+        for (const p of pTicks) {{
+          const y = yOfP(p);
+          ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+          ctx.fillStyle = '#cbd5e1'; ctx.textAlign = 'right';
+          ctx.fillText(`${{p}} hPa`, padL - 8, y + 4);
+          ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'left';
+          ctx.fillText(`${{pToAltKm(p).toFixed(1)}} km`, padL + pw + 8, y + 4);
+        }}
+
+        for (const tr of tracks) {{
+          const pts = (tr.points || []).filter(pt => typeof pt.pressure === 'number');
+          if (pts.length < 2) continue;
+          if (!tr.isPrimary) {{
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            pts.forEach((pt, idx) => {{
+              const x = xOfHr(pt.hours), y = yOfP(pt.pressure);
+              if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            }});
+            ctx.stroke();
+          }}
+        }}
+        for (const tr of tracks) {{
+          if (!tr.isPrimary) continue;
+          const pts = (tr.points || []).filter(pt => typeof pt.pressure === 'number');
+          if (pts.length < 2) continue;
+          ctx.lineCap = 'round';
+          for (let i = 0; i < pts.length - 1; i++) {{
+            ctx.strokeStyle = pressureColor(0.5 * (pts[i].pressure + pts[i + 1].pressure));
+            ctx.lineWidth = 3.2;
+            ctx.beginPath();
+            ctx.moveTo(xOfHr(pts[i].hours), yOfP(pts[i].pressure));
+            ctx.lineTo(xOfHr(pts[i + 1].hours), yOfP(pts[i + 1].pressure));
+            ctx.stroke();
+          }}
+          for (let i = 0; i < pts.length; i++) {{
+            const pt = pts[i];
+            if (!pt.isDayMark && i !== 0 && i !== pts.length - 1) continue;
+            const x = xOfHr(pt.hours), y = yOfP(pt.pressure);
+            ctx.beginPath();
+            ctx.arc(x, y, i === 0 ? 5.5 : 4, 0, Math.PI * 2);
+            ctx.fillStyle = i === 0 ? '#ffffff' : pressureColor(pt.pressure);
+            ctx.fill();
+            ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }}
+        }}
+      }} else {{
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '13px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('2D Isobaric Trajectory (no Omega vertical motion enabled)', padL + pw / 2, topT + topH / 2);
+      }}
+
+      const yOfOmega = (w) => botT + botH * 0.5 + (w / maxAbsOmega) * (botH * 0.44);
+      const yOfSpd = (s) => botT + botH - (s / maxSpd) * (botH * 0.90) - botH * 0.05;
+
+      const yZero = yOfOmega(0);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(padL, yZero); ctx.lineTo(padL + pw, yZero); ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const tr of tracks) {{
+        if (!tr.isPrimary) continue;
+        const pts = tr.points || [];
+        if (pts.length < 2) continue;
+        if (is3D) {{
+          for (let i = 0; i < pts.length - 1; i++) {{
+            const x0 = xOfHr(pts[i].hours), x1 = xOfHr(pts[i + 1].hours);
+            const w0 = Number(pts[i].omega || 0), w1 = Number(pts[i + 1].omega || 0);
+            const y0 = yOfOmega(w0), y1 = yOfOmega(w1);
+            const rising = (w0 + w1) * 0.5 < 0;
+            ctx.fillStyle = rising ? 'rgba(56, 189, 248, 0.25)' : 'rgba(251, 146, 60, 0.25)';
+            ctx.beginPath();
+            ctx.moveTo(x0, yZero); ctx.lineTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineTo(x1, yZero);
+            ctx.closePath(); ctx.fill();
+            ctx.strokeStyle = rising ? '#38bdf8' : '#fb923c';
+            ctx.lineWidth = 2.2;
+            ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+          }}
+        }}
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {{
+          const x = xOfHr(pt.hours), y = yOfSpd(pt.speed || 0);
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }});
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }}
+
+      ctx.strokeStyle = '#475569'; ctx.lineWidth = 1.2;
+      ctx.strokeRect(padL, topT, pw, topH);
+      ctx.strokeRect(padL, botT, pw, botH);
+
+      const nTicksX = Math.min(8, Math.max(4, Math.round((maxHr - minHr) / 12)));
+      ctx.fillStyle = '#cbd5e1'; ctx.font = '11px system-ui, sans-serif'; ctx.textAlign = 'center';
+      for (let k = 0; k <= nTicksX; k++) {{
+        const hr = minHr + (maxHr - minHr) * (k / nTicksX);
+        const x = xOfHr(hr);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.beginPath(); ctx.moveTo(x, topT); ctx.lineTo(x, topT + topH); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, botT); ctx.lineTo(x, botT + botH); ctx.stroke();
+        const tag = hr >= 0 ? `+${{Math.round(hr)}}h` : `${{Math.round(hr)}}h`;
+        ctx.fillText(tag, x, botT + botH + 18);
+      }}
+
+      ctx.font = '10.5px system-ui, sans-serif';
+      if (is3D) {{
+        ctx.fillStyle = '#38bdf8'; ctx.textAlign = 'right';
+        ctx.fillText(`-${{maxAbsOmega.toFixed(1)}} (Ascent)`, padL - 6, yOfOmega(-maxAbsOmega) + 4);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText('0.0', padL - 6, yZero + 4);
+        ctx.fillStyle = '#fb923c';
+        ctx.fillText(`+${{maxAbsOmega.toFixed(1)}} (Sink)`, padL - 6, yOfOmega(maxAbsOmega) + 4);
+      }}
+      ctx.fillStyle = '#facc15'; ctx.textAlign = 'left';
+      for (let k = 0; k <= 3; k++) {{
+        const sv = maxSpd * (k / 3);
+        ctx.fillText(`${{Math.round(sv)}} m/s`, padL + pw + 8, yOfSpd(sv) + 4);
+      }}
+
+      ctx.textAlign = 'left'; ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 12.5px system-ui, sans-serif';
+      ctx.fillText(is3D ? 'Parcel Vertical Path — Pressure (hPa) & Altitude (km)' : 'Parcel Path Summary', padL, topT - 10);
+      ctx.fillText(
+        is3D ? 'Vertical Velocity ω (Pa/s, cyan=ascent / orange=subsidence)  &  Wind Speed (m/s, dashed yellow)' : 'Horizontal Wind Speed (m/s, dashed yellow)',
+        padL,
+        botT - 10
+      );
+    }})()
+    """
+    run_js(js)

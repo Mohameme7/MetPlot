@@ -1,0 +1,434 @@
+{
+  "CAPE_mixed_layer_lowest_500m": {
+    "name": "CAPE mixed layer lowest 500m",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "CAPE_most_unstable_below_500hPa": {
+    "name": "CAPE most unstable below 500hPa",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "CAPE_surface": {
+    "name": "CAPE surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "CIN_mixed_layer_lowest_500m": {
+    "name": "CIN mixed layer lowest 500m",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "CIN_most_unstable_below_500hPa": {
+    "name": "CIN most unstable below 500hPa",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "CIN_surface": {
+    "name": "CIN surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_below_1000ft_ASL": {
+    "name": "Cloud amount below 1000ft ASL",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_of_high_cloud": {
+    "name": "Cloud amount of high cloud",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_of_low_cloud": {
+    "name": "Cloud amount of low cloud",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_of_medium_cloud": {
+    "name": "Cloud amount of medium cloud",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_of_total_cloud": {
+    "name": "Cloud amount of total cloud",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_of_total_convective_cloud": {
+    "name": "Cloud amount of total convective cloud",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "cloud_amount_on_height_levels": {
+    "name": "Cloud amount on height levels",
+    "levels": [
+      "hl"
+    ]
+  },
+  "fog_fraction_at_screen_level": {
+    "name": "Fog fraction at screen level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "geopotential_height_on_pressure_levels": {
+    "name": "Geopotential height on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "height_of_orography": {
+    "name": "Height of orography",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "latent_heat_flux_at_surface_mean-PT01H": {
+    "name": "Latent heat flux at surface mean (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "latent_heat_flux_at_surface_mean-PT03H": {
+    "name": "Latent heat flux at surface mean (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "latent_heat_flux_at_surface_mean-PT06H": {
+    "name": "Latent heat flux at surface mean (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "precipitation_accumulation": {
+    "name": "Precipitation accumulation (all steps stitched PT01H/03H/06H)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "precipitation_accumulation-PT01H": {
+    "name": "Precipitation accumulation (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "precipitation_accumulation-PT03H": {
+    "name": "Precipitation accumulation (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "precipitation_accumulation-PT06H": {
+    "name": "Precipitation accumulation (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "precipitation_rate": {
+    "name": "Precipitation rate",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "pressure_at_mean_sea_level": {
+    "name": "Pressure at mean sea level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "pressure_at_tropopause": {
+    "name": "Pressure at tropopause",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "radiation_flux_in_longwave_downward_at_surface": {
+    "name": "Radiation flux in longwave downward at surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "radiation_flux_in_shortwave_direct_downward_at_surface": {
+    "name": "Radiation flux in shortwave direct downward at surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "radiation_flux_in_shortwave_total_downward_at_surface": {
+    "name": "Radiation flux in shortwave total downward at surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "radiation_flux_in_uv_downward_at_surface": {
+    "name": "Radiation flux in uv downward at surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_accumulation": {
+    "name": "Rainfall accumulation (all steps stitched PT01H/03H/06H)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_accumulation-PT01H": {
+    "name": "Rainfall accumulation (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_accumulation-PT03H": {
+    "name": "Rainfall accumulation (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_accumulation-PT06H": {
+    "name": "Rainfall accumulation (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_rate": {
+    "name": "Rainfall rate",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_rate_from_convection": {
+    "name": "Rainfall rate from convection",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_rate_from_convection_max-PT01H": {
+    "name": "Rainfall rate from convection max (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_rate_from_convection_max-PT03H": {
+    "name": "Rainfall rate from convection max (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "rainfall_rate_from_convection_max-PT06H": {
+    "name": "Rainfall rate from convection max (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "relative_humidity_at_screen_level": {
+    "name": "Relative humidity at screen level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "relative_humidity_on_pressure_levels": {
+    "name": "Relative humidity on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "snow_depth_water_equivalent": {
+    "name": "Snow depth water equivalent",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate": {
+    "name": "Snowfall rate",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection": {
+    "name": "Snowfall rate from convection",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_max-PT01H": {
+    "name": "Snowfall rate from convection max (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_max-PT03H": {
+    "name": "Snowfall rate from convection max (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_max-PT06H": {
+    "name": "Snowfall rate from convection max (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_mean-PT01H": {
+    "name": "Snowfall rate from convection mean (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_mean-PT03H": {
+    "name": "Snowfall rate from convection mean (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "snowfall_rate_from_convection_mean-PT06H": {
+    "name": "Snowfall rate from convection mean (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level": {
+    "name": "Temperature at screen level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_max-PT01H": {
+    "name": "Temperature at screen level max (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_max-PT03H": {
+    "name": "Temperature at screen level max (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_max-PT06H": {
+    "name": "Temperature at screen level max (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_min-PT01H": {
+    "name": "Temperature at screen level min (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_min-PT03H": {
+    "name": "Temperature at screen level min (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_screen_level_min-PT06H": {
+    "name": "Temperature at screen level min (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_surface": {
+    "name": "Temperature at surface",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_at_tropopause": {
+    "name": "Temperature at tropopause",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_of_dew_point_at_screen_level": {
+    "name": "Temperature of dew point at screen level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "temperature_on_pressure_levels": {
+    "name": "Temperature on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "visibility_at_screen_level": {
+    "name": "Visibility at screen level",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wet_bulb_potential_temperature_on_pressure_levels": {
+    "name": "Wet bulb potential temperature on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "wind_direction_at_10m": {
+    "name": "Wind direction at 10m",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_direction_on_pressure_levels": {
+    "name": "Wind direction on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "wind_gust_at_10m": {
+    "name": "Wind gust at 10m",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_gust_at_10m_max-PT01H": {
+    "name": "Wind gust at 10m max (1h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_gust_at_10m_max-PT03H": {
+    "name": "Wind gust at 10m max (3h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_gust_at_10m_max-PT06H": {
+    "name": "Wind gust at 10m max (6h)",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_speed_at_10m": {
+    "name": "Wind speed at 10m",
+    "levels": [
+      "sfc"
+    ]
+  },
+  "wind_speed_on_pressure_levels": {
+    "name": "Wind speed on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  },
+  "wind_vertical_velocity_on_pressure_levels": {
+    "name": "Wind vertical velocity on pressure levels",
+    "levels": [
+      "pl"
+    ]
+  }
+}

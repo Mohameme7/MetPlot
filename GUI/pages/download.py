@@ -1,107 +1,76 @@
-"""Download page (/download) — model catalogs, Unified Parameter IDs, and Download Bundles."""
+"""Download page (/download) — async model catalogs, region picker, Unified IDs, and sticky summary."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
-from nicegui import ElementFilter, ui
+from nicegui import run as run_nc, ui
 
-from components.coords import initialize_coords
+from components.coords import initialize_coords, render_region_presets
 from components.navbar import global_navbar
 from MetPlot.Downloader.misc import file_read
 from MetPlot.Downloader.Parsers.ecmwf import ECMWFUSE
 from MetPlot.Downloader.Parsers.GEM import GEMUSE
 from MetPlot.Downloader.Parsers.icon import ICONUSE
-from MetPlot.Downloader.Parsers.NomadsUtils import GFSUSE
+from MetPlot.Downloader.Parsers.ModelAbstract import WeatherModel
+from MetPlot.Downloader.Parsers.NomadsUtils import GEFSUSE, GFSUSE
+from MetPlot.Downloader.Parsers.ukmo import UKMOUSE
 from MetPlot.Variables import catalog_path
-from modeldownloads import load
-from state import CoordsHTML, nomads_content, open_in_plotter, preset_store, state
-
-
-model_loads = {
-    "GFS": lambda: load(
-        GFSUSE(nomads_content),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "GEM": lambda: load(
-        GEMUSE("GEM"),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "GEPS": lambda: load(
-        GEMUSE("GEPS"),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "ICON": lambda: load(
-        ICONUSE(file_read(catalog_path("ICON", "MERGED_PARAMS.json"))),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "ECMWF IFS 0.1°": lambda: load(
-        ECMWFUSE("IFS_0P1"),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "ECMWF IFS 0.25°": lambda: load(
-        ECMWFUSE("IFS_0P25"),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-    "ECMWF AIFS 0.25°": lambda: load(
-        ECMWFUSE("AIFS_0P25"),
-        state.download_button,
-        state.inputs["top"],
-        state.inputs["bottom"],
-        state.inputs["left"],
-        state.inputs["right"],
-        state.temp_elements,
-        on_open_in_plotter=open_in_plotter,
-    ),
-}
+from modeldownloads import open_download_modal
+from state import CoordsHTML, download_app_state, nomads_content, open_in_plotter, preset_store, state
 
 
 MODEL_CATALOG_FILES: dict[str, tuple[str, str]] = {
     "GFS": (catalog_path("GFS", "MERGED_PARAMS.json"), catalog_path("GFS", "VERTICAL_LEVELS.txt")),
+    "GEFS 0.50°": (catalog_path("GEFS/0P50", "MERGED_PARAMS.json"), catalog_path("GEFS/0P50", "VERTICAL_LEVELS.txt")),
+    "GEFS 0.25°": (catalog_path("GEFS/0P25", "MERGED_PARAMS.json"), catalog_path("GEFS/0P25", "VERTICAL_LEVELS.txt")),
     "GEM": (catalog_path("CMC/GEM", "MERGED_PARAMS.json"), catalog_path("CMC/GEM", "VERTICAL_LEVELS.txt")),
     "ICON": (catalog_path("ICON", "MERGED_PARAMS.json"), catalog_path("ICON", "VERTICAL_LEVELS.txt")),
     "GEPS": (catalog_path("CMC/GEPS", "MERGED_PARAMS.json"), catalog_path("CMC/GEPS", "VERTICAL_LEVELS.txt")),
     "ECMWF IFS 0.1°": (catalog_path("ECMWF/IFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS", "VERTICAL_LEVELS.txt")),
     "ECMWF IFS 0.25°": (catalog_path("ECMWF/IFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS", "VERTICAL_LEVELS.txt")),
     "ECMWF AIFS 0.25°": (catalog_path("ECMWF/AIFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/AIFS", "VERTICAL_LEVELS.txt")),
+    "ECMWF IFS ENS 0.1°": (catalog_path("ECMWF/IFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS_ENS", "VERTICAL_LEVELS.txt")),
+    "ECMWF IFS ENS 0.25°": (catalog_path("ECMWF/IFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS_ENS", "VERTICAL_LEVELS.txt")),
+    "ECMWF AIFS ENS 0.25°": (catalog_path("ECMWF/AIFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/AIFS_ENS", "VERTICAL_LEVELS.txt")),
+    "UKMO Global 10km": (catalog_path("UKMO/GLOBAL", "MERGED_PARAMS.json"), catalog_path("UKMO/GLOBAL", "VERTICAL_LEVELS.txt")),
 }
 _model_catalog_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+
+
+def build_model_parser(model_name: str) -> WeatherModel:
+    """Instantiate the WeatherModel parser corresponding to a UI model catalog name."""
+    factories: dict[str, Any] = {
+        "GFS": lambda: GFSUSE(nomads_content),
+        "GEM": lambda: GEMUSE("GEM"),
+        "GEPS": lambda: GEMUSE("GEPS"),
+        "ICON": lambda: ICONUSE(file_read(catalog_path("ICON", "MERGED_PARAMS.json"))),
+        "ECMWF IFS 0.1°": lambda: ECMWFUSE("IFS_0P1"),
+        "ECMWF IFS 0.25°": lambda: ECMWFUSE("IFS_0P25"),
+        "ECMWF AIFS 0.25°": lambda: ECMWFUSE("AIFS_0P25"),
+        "ECMWF IFS ENS 0.1°": lambda: ECMWFUSE("IFS_ENS_0P1"),
+        "ECMWF IFS ENS 0.25°": lambda: ECMWFUSE("IFS_ENS_0P25"),
+        "ECMWF AIFS ENS 0.25°": lambda: ECMWFUSE("AIFS_ENS_0P25"),
+        "GEFS 0.50°": lambda: GEFSUSE("0P50"),
+        "GEFS 0.25°": lambda: GEFSUSE("0P25"),
+        "UKMO Global 10km": lambda: UKMOUSE(),
+    }
+    if model_name not in factories:
+        raise KeyError(f"Unsupported weather model: {model_name}")
+    return factories[model_name]()
+
+
+def _fetch_model_and_runs(model_name: str) -> tuple[WeatherModel, dict[str, list[str]]]:
+    """Construct a model parser and fetch its available run dates/cycles off the event loop."""
+    parser = build_model_parser(model_name)
+    raw = parser.run_options() or {}
+    normalized: dict[str, list[str]] = {}
+    for date_key in sorted(raw.keys(), reverse=True):
+        cycles = [str(c) for c in (raw[date_key] or [])]
+        cycles.sort(key=lambda c: int("".join(ch for ch in c if ch.isdigit()) or "0"), reverse=True)
+        normalized[str(date_key)] = cycles
+    return parser, normalized
 
 
 def get_model_catalog_options(model: str) -> tuple[dict[str, str], dict[str, str]]:
@@ -126,129 +95,447 @@ def get_model_catalog_options(model: str) -> tuple[dict[str, str], dict[str, str
     return var_opts, lvl_opts
 
 
-def model_load(variables_file: str, levels_file: str, model: str, runs_container=None, vars_container=None):
-    while state.temp_elements:
-        element = state.temp_elements.pop()
-        try:
-            element.delete()
-        except RuntimeError:
-            pass
-    if model in model_loads:
-        if runs_container is not None:
-            with runs_container:
-                model_loads[model]()
+def _chip_style(selected: bool) -> str:
+    """Return consistent dark card styling for selectable variable and level chips."""
+    if selected:
+        return (
+            "padding: 6px 9px; border-radius: 7px; background: rgba(239, 68, 68, 0.14); "
+            "border: 1px solid rgba(239, 68, 68, 0.55); transition: border-color 0.15s ease;"
+        )
+    return (
+        "padding: 6px 9px; border-radius: 7px; background: #1f1f23; "
+        "border: 1px solid #27272a; transition: border-color 0.15s ease;"
+    )
+
+
+@ui.page("/download")
+def downloader_page() -> None:
+    """Render the redesigned NWP Download page with embedded region picker and sticky summary bar."""
+    global_navbar("/download")
+    state.temp_elements.clear()
+    state.inputs.clear()
+
+    all_model_names = list(MODEL_CATALOG_FILES.keys())
+    dl_state = SimpleNamespace(
+        model=download_app_state.model if download_app_state.model in MODEL_CATALOG_FILES else None,
+        parser=None,
+        run_options={},
+        queued_runs=[],
+        load_seq=0,
+        var_controls={},
+        lvl_controls={},
+        selected_vars=set(download_app_state.selected_vars),
+        selected_levels=set(download_app_state.selected_levels),
+        coord_inputs={},
+        syncing=False,
+    )
+
+    def _save_dl_coords() -> None:
+        for side in ("top", "bottom", "left", "right"):
+            inp = dl_state.coord_inputs.get(side)
+            if inp is not None:
+                download_app_state.coords[side] = inp.value
+
+    def _get_subregion() -> list[int] | None:
+        vals = [str(dl_state.coord_inputs.get(k).value or "").strip() for k in ("top", "bottom", "left", "right")]
+        if all(vals):
+            try:
+                return [int(float(v)) for v in vals]
+            except ValueError:
+                return None
+        return None
+
+    def _uid_options() -> dict[str, str]:
+        return {uid: f"{uid} — {info.get('label', uid)}" for uid, info in preset_store.unified_ids.items()}
+
+    def _bundle_options() -> list[str]:
+        return list(preset_store.download_bundles.keys())
+
+    def _update_summary_bar() -> None:
+        model_lbl = dl_state.model or "No model selected"
+        if dl_state.queued_runs:
+            run_txt = f"{len(dl_state.queued_runs)} runs queued"
+        elif run_date_sel.value and cycle_sel.value:
+            run_txt = f"{run_date_sel.value} {cycle_sel.value}Z"
+        elif dl_state.model:
+            run_txt = "No run selected"
         else:
-            model_loads[model]()
-    variables = file_read(variables_file)
-    level_data = file_read(levels_file)
-    level_data = [
-        (line.strip(), line.strip().replace("lev_", "").replace("_mb", "mb"))
-        for line in level_data
-    ]
+            run_txt = "—"
 
-    def _build_var_level_ui():
-        with ui.column().style("margin-top: 10px; padding: 10px; width: 100%;") as el:
-            state.temp_elements.append(el)
-            var_items: list[tuple[ui.checkbox, str]] = []
-            with ui.row().classes("w-full items-center gap-3 mb-2"):
-                ui.label("Variables").style("font-size: 14px; font-weight: 600;")
-                var_count_lbl = ui.label(f"{len(variables)} / {len(variables)}").style("font-size: 11px; color: #94a3b8;")
+        n_vars = len(dl_state.selected_vars)
+        n_lvls = len(dl_state.selected_levels)
+        sub = _get_subregion()
+        reg_txt = f"Lat {sub[1]}..{sub[0]}°, Lon {sub[2]}..{sub[3]}°" if sub else "Global (Full)"
 
-                def _filter_vars(e=None):
-                    q = (var_search.value or "").strip().lower()
-                    toks = q.split()
-                    shown = 0
-                    for cb, hay in var_items:
-                        vis = (not toks) or all(tok in hay for tok in toks)
-                        cb.set_visibility(vis)
-                        if vis:
-                            shown += 1
-                    var_count_lbl.set_text(f"{shown} / {len(var_items)}")
+        sum_model_lbl.set_text(f"{model_lbl}  •  {run_txt}")
+        sum_params_lbl.set_text(f"{n_vars} var(s) × {n_lvls} level(s)")
+        sum_params_lbl.style(
+            "font-size: 12px; font-weight: 700; color: " + ("#4ade80;" if n_vars > 0 else "#f59e0b;")
+        )
+        sum_region_lbl.set_text(f"Region: {reg_txt}")
 
+    def _render_run_queue() -> None:
+        queue_row.clear()
+        with queue_row:
+            if not dl_state.queued_runs:
+                return
+            ui.label("Queued:").style("font-size: 11px; font-weight: 700; color: #38bdf8;")
+            for idx, (rdate, rcyc) in enumerate(dl_state.queued_runs):
+                with ui.row().style(
+                    "align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; "
+                    "background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.4);"
+                ):
+                    ui.label(f"{rdate} {rcyc}Z").style("font-size: 11px; color: #bae6fd;")
+
+                    def _rem(i: int = idx) -> None:
+                        dl_state.queued_runs.pop(i)
+                        _render_run_queue()
+                        _update_summary_bar()
+
+                    ui.button(icon="close", on_click=_rem).props("flat round dense size=xs color=light-blue-3")
+        _update_summary_bar()
+
+    def _rebuild_var_level_cards(model_name: str) -> None:
+        vars_card_body.clear()
+        lvls_card_body.clear()
+        dl_state.var_controls.clear()
+        dl_state.lvl_controls.clear()
+
+        if not model_name or model_name not in MODEL_CATALOG_FILES:
+            with vars_card_body:
+                ui.label("Select a weather model above to browse its variables.").style("font-size: 12px; color: #71717a;")
+            with lvls_card_body:
+                ui.label("Select a weather model above to browse vertical levels.").style("font-size: 12px; color: #71717a;")
+            _update_summary_bar()
+            return
+
+        vfile, lfile = MODEL_CATALOG_FILES[model_name]
+        variables = file_read(vfile) or {}
+        raw_levels = file_read(lfile) or []
+        level_data = [
+            (line.strip(), line.strip().replace("lev_", "").replace("_mb", "mb"))
+            for line in raw_levels
+            if line.strip()
+        ]
+
+        valid_var_keys = set(variables.keys())
+        valid_lvl_keys = {orig for orig, _ in level_data}
+        dl_state.selected_vars = dl_state.selected_vars & valid_var_keys
+        dl_state.selected_levels = dl_state.selected_levels & valid_lvl_keys
+        download_app_state.selected_vars = sorted(dl_state.selected_vars)
+        download_app_state.selected_levels = sorted(dl_state.selected_levels)
+
+        with vars_card_body:
+            with ui.row().classes("w-full items-center gap-2 flex-wrap mb-2"):
                 var_search = ui.input(
-                    placeholder="Search variables by code or name (e.g. HGT, geopo, wind)...",
-                    on_change=_filter_vars,
-                ).props("dense outlined clearable").style("min-width: 280px; max-width: 420px; flex: 1;")
+                    placeholder="Search variables by code or description (e.g. TMP, geopo, wind)...",
+                ).props("dense outlined clearable").style("min-width: 240px; flex: 1;")
                 with var_search.add_slot("prepend"):
                     ui.icon("search").props("size=xs color=grey-5")
+                var_sel_only = ui.switch("Selected Only", value=False).props("dense color=red-5")
+                var_sel_vis_btn = ui.button("Select Visible", color="#27272a").props("dense no-caps size=sm")
+                var_clear_btn = ui.button("Clear All", color="#27272a").props("dense no-caps size=sm")
+                var_count_lbl = ui.label("").style("font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums;")
 
-            with ui.row().classes("flex-wrap").style("align-items: center; gap: 4px 10px; width: 100%;"):
+            def _apply_var_filter(_=None) -> None:
+                toks = (var_search.value or "").strip().lower().split()
+                only_sel = bool(var_sel_only.value)
+                shown = 0
+                for key, (card_el, cb_el, hay) in dl_state.var_controls.items():
+                    matches_q = (not toks) or all(tok in hay for tok in toks)
+                    matches_sel = (not only_sel) or bool(cb_el.value)
+                    vis = matches_q and matches_sel
+                    card_el.set_visibility(vis)
+                    if vis:
+                        shown += 1
+                var_count_lbl.set_text(
+                    f"Selected: {len(dl_state.selected_vars)}  •  Showing {shown} / {len(dl_state.var_controls)}"
+                )
+
+            def _on_var_toggle(vk: str, checked: bool, card_el: ui.element) -> None:
+                if checked:
+                    dl_state.selected_vars.add(vk)
+                else:
+                    dl_state.selected_vars.discard(vk)
+                download_app_state.selected_vars = sorted(dl_state.selected_vars)
+                card_el.style(replace=_chip_style(checked))
+                if not dl_state.syncing:
+                    _apply_var_filter()
+                    _update_summary_bar()
+
+            def _select_visible_vars() -> None:
+                dl_state.syncing = True
+                try:
+                    for key, (card_el, cb_el, _) in dl_state.var_controls.items():
+                        if card_el.visible and not cb_el.value:
+                            cb_el.set_value(True)
+                            dl_state.selected_vars.add(key)
+                            card_el.style(replace=_chip_style(True))
+                    download_app_state.selected_vars = sorted(dl_state.selected_vars)
+                finally:
+                    dl_state.syncing = False
+                _apply_var_filter()
+                _update_summary_bar()
+
+            def _clear_all_vars() -> None:
+                dl_state.syncing = True
+                try:
+                    for key, (card_el, cb_el, _) in dl_state.var_controls.items():
+                        if cb_el.value:
+                            cb_el.set_value(False)
+                            card_el.style(replace=_chip_style(False))
+                    dl_state.selected_vars.clear()
+                    download_app_state.selected_vars = []
+                finally:
+                    dl_state.syncing = False
+                _apply_var_filter()
+                _update_summary_bar()
+
+            var_search.on_value_change(_apply_var_filter)
+            var_sel_only.on_value_change(_apply_var_filter)
+            var_sel_vis_btn.on_click(_select_visible_vars)
+            var_clear_btn.on_click(_clear_all_vars)
+
+            with ui.row().classes("w-full flex-wrap").style("gap: 6px; max-height: 360px; overflow-y: auto; padding-right: 4px;"):
                 for key, info in variables.items():
                     v_name = info.get("name", "") if isinstance(info, dict) else ""
                     v_lvls = info.get("levels", []) if isinstance(info, dict) else []
                     levels_str = ", ".join(str(x) for x in v_lvls)
-                    cb = ui.checkbox(text=key).tooltip(
-                        f"Name: {v_name}\nLevels: {levels_str}"
-                    ).mark("Variable")
+                    is_checked = key in dl_state.selected_vars
+                    with ui.column().style(
+                        _chip_style(is_checked) + " min-width: 155px; max-width: 225px; flex: 1 1 170px; gap: 1px;"
+                    ).tooltip(f"Code: {key}\nName: {v_name or key}\nLevels: {levels_str or 'N/A'}") as v_card:
+                        cb = ui.checkbox(
+                            text=key,
+                            value=is_checked,
+                            on_change=lambda e, vk=key, cel=v_card: _on_var_toggle(vk, bool(e.value), cel),
+                        ).props("dense color=red-5").style("font-weight: 700; font-size: 12px;")
+                        if v_name and v_name != key:
+                            ui.label(v_name).style(
+                                "font-size: 10px; color: #94a3b8; padding-left: 26px; "
+                                "white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;"
+                            )
                     hay = f"{key} {v_name} {levels_str}".lower()
-                    var_items.append((cb, hay))
+                    dl_state.var_controls[key] = (v_card, cb, hay)
 
-        with ui.column().style("margin-top: 15px; padding: 10px; width: 100%;") as el:
-            state.temp_elements.append(el)
-            lvl_items: list[tuple[ui.checkbox, str]] = []
-            with ui.row().classes("w-full items-center gap-3 mb-2"):
-                ui.label("Vertical Levels").style("font-size: 14px; font-weight: 600;")
-                lvl_count_lbl = ui.label(f"{len(level_data)} / {len(level_data)}").style("font-size: 11px; color: #94a3b8;")
+            _apply_var_filter()
 
-                def _filter_lvls(e=None):
-                    q = (lvl_search.value or "").strip().lower()
-                    toks = q.split()
+        with lvls_card_body:
+            if not level_data:
+                ui.label("This model catalog does not require separate vertical level selection.").style(
+                    "font-size: 12px; color: #94a3b8;"
+                )
+            else:
+                with ui.row().classes("w-full items-center gap-2 flex-wrap mb-2"):
+                    lvl_search = ui.input(
+                        placeholder="Search levels (e.g. 500, 850, surface, 2_m)...",
+                    ).props("dense outlined clearable").style("min-width: 220px; flex: 1;")
+                    with lvl_search.add_slot("prepend"):
+                        ui.icon("search").props("size=xs color=grey-5")
+                    lvl_sel_only = ui.switch("Selected Only", value=False).props("dense color=red-5")
+                    lvl_sel_vis_btn = ui.button("Select Visible", color="#27272a").props("dense no-caps size=sm")
+                    lvl_clear_btn = ui.button("Clear All", color="#27272a").props("dense no-caps size=sm")
+                    lvl_count_lbl = ui.label("").style("font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums;")
+
+                def _apply_lvl_filter(_=None) -> None:
+                    toks = (lvl_search.value or "").strip().lower().split()
+                    only_sel = bool(lvl_sel_only.value)
                     shown = 0
-                    for cb, hay in lvl_items:
-                        vis = (not toks) or all(tok in hay for tok in toks)
-                        cb.set_visibility(vis)
+                    for orig, (chip_el, cb_el, hay) in dl_state.lvl_controls.items():
+                        matches_q = (not toks) or all(tok in hay for tok in toks)
+                        matches_sel = (not only_sel) or bool(cb_el.value)
+                        vis = matches_q and matches_sel
+                        chip_el.set_visibility(vis)
                         if vis:
                             shown += 1
-                    lvl_count_lbl.set_text(f"{shown} / {len(lvl_items)}")
+                    lvl_count_lbl.set_text(
+                        f"Selected: {len(dl_state.selected_levels)}  •  Showing {shown} / {len(dl_state.lvl_controls)}"
+                    )
 
-                lvl_search = ui.input(
-                    placeholder="Search levels (e.g. 300, 500, 850, surface)...",
-                    on_change=_filter_lvls,
-                ).props("dense outlined clearable").style("min-width: 240px; max-width: 380px; flex: 1;")
-                with lvl_search.add_slot("prepend"):
-                    ui.icon("search").props("size=xs color=grey-5")
+                def _on_lvl_toggle(orig_lvl: str, checked: bool, chip_el: ui.element) -> None:
+                    if checked:
+                        dl_state.selected_levels.add(orig_lvl)
+                    else:
+                        dl_state.selected_levels.discard(orig_lvl)
+                    download_app_state.selected_levels = sorted(dl_state.selected_levels)
+                    chip_el.style(replace=_chip_style(checked))
+                    if not dl_state.syncing:
+                        _apply_lvl_filter()
+                        _update_summary_bar()
 
-            with ui.row().classes("flex-wrap").style("align-items: center; gap: 4px 10px; width: 100%;"):
-                for original, formatted in level_data:
-                    cb = ui.checkbox(text=formatted).mark(f"Level {original}")
-                    hay = f"{formatted} {original}".lower()
-                    lvl_items.append((cb, hay))
+                def _select_visible_lvls() -> None:
+                    dl_state.syncing = True
+                    try:
+                        for orig, (chip_el, cb_el, _) in dl_state.lvl_controls.items():
+                            if chip_el.visible and not cb_el.value:
+                                cb_el.set_value(True)
+                                dl_state.selected_levels.add(orig)
+                                chip_el.style(replace=_chip_style(True))
+                        download_app_state.selected_levels = sorted(dl_state.selected_levels)
+                    finally:
+                        dl_state.syncing = False
+                    _apply_lvl_filter()
+                    _update_summary_bar()
 
-    if vars_container is not None:
-        with vars_container:
-            _build_var_level_ui()
-    else:
-        _build_var_level_ui()
+                def _clear_all_lvls() -> None:
+                    dl_state.syncing = True
+                    try:
+                        for orig, (chip_el, cb_el, _) in dl_state.lvl_controls.items():
+                            if cb_el.value:
+                                cb_el.set_value(False)
+                                chip_el.style(replace=_chip_style(False))
+                        dl_state.selected_levels.clear()
+                        download_app_state.selected_levels = []
+                    finally:
+                        dl_state.syncing = False
+                    _apply_lvl_filter()
+                    _update_summary_bar()
 
+                lvl_search.on_value_change(_apply_lvl_filter)
+                lvl_sel_only.on_value_change(_apply_lvl_filter)
+                lvl_sel_vis_btn.on_click(_select_visible_lvls)
+                lvl_clear_btn.on_click(_clear_all_lvls)
 
-MODELS = {
-    name: (lambda n=name, vf=vfile, lf=lfile: lambda rc=None, vc=None: model_load(vf, lf, n, rc, vc))()
-    for name, (vfile, lfile) in MODEL_CATALOG_FILES.items()
-}
+                with ui.row().classes("w-full flex-wrap").style("gap: 6px; max-height: 240px; overflow-y: auto; padding-right: 4px;"):
+                    for original, formatted in level_data:
+                        is_checked = original in dl_state.selected_levels
+                        with ui.row().style(_chip_style(is_checked) + " align-items: center;") as l_chip:
+                            cb = ui.checkbox(
+                                text=formatted,
+                                value=is_checked,
+                                on_change=lambda e, lo=original, cel=l_chip: _on_lvl_toggle(lo, bool(e.value), cel),
+                            ).props("dense color=red-5").style("font-size: 12px;")
+                        hay = f"{formatted} {original}".lower()
+                        dl_state.lvl_controls[original] = (l_chip, cb, hay)
 
+                _apply_lvl_filter()
 
+        _update_summary_bar()
 
-@ui.page("/download")
-def downloader_page():
-    global_navbar()
-    state.temp_elements.clear()
-    state.inputs.clear()
+    async def _load_model_async(model_name: str, preserve_selection: bool = False) -> None:
+        dl_state.load_seq += 1
+        req_id = dl_state.load_seq
+        dl_state.model = model_name
+        download_app_state.model = model_name
+        dl_state.parser = None
+        dl_state.run_options = {}
+        dl_state.queued_runs.clear()
+        _render_run_queue()
 
-    dl_state = SimpleNamespace(model=None)
-    all_model_names = list(MODELS.keys())
+        if not preserve_selection:
+            dl_state.selected_vars.clear()
+            dl_state.selected_levels.clear()
+            download_app_state.selected_vars = []
+            download_app_state.selected_levels = []
 
-    def _uid_options():
-        return {uid: f"{uid} — {info.get('label', uid)}" for uid, info in preset_store.unified_ids.items()}
+        _rebuild_var_level_cards(model_name)
 
-    def _bundle_options():
-        return list(preset_store.download_bundles.keys())
+        if not model_name or model_name not in MODEL_CATALOG_FILES:
+            run_date_sel.set_options([])
+            run_date_sel.set_value(None)
+            cycle_sel.set_options([])
+            cycle_sel.set_value(None)
+            runs_loading_row.set_visibility(False)
+            _update_summary_bar()
+            return
 
-    def _on_model_change(e):
-        dl_state.model = e.value
-        if e.value in MODELS:
-            MODELS[e.value](runs_container, vars_container)
+        runs_loading_lbl.set_text(f"Fetching available runs for {model_name}...")
+        runs_loading_row.set_visibility(True)
+        run_date_sel.set_options([])
+        run_date_sel.set_value(None)
+        cycle_sel.set_options([])
+        cycle_sel.set_value(None)
+        _update_summary_bar()
 
-    def _apply_unified_ids(clear_existing: bool = False):
+        try:
+            parser, runs_map = await run_nc.io_bound(_fetch_model_and_runs, model_name)
+        except Exception as exc:
+            if req_id != dl_state.load_seq:
+                return
+            runs_loading_row.set_visibility(False)
+            ui.notify(f"Failed to load runs for {model_name}: {exc}", type="negative")
+            _update_summary_bar()
+            return
+
+        if req_id != dl_state.load_seq:
+            return
+
+        dl_state.parser = parser
+        dl_state.run_options = runs_map
+        runs_loading_row.set_visibility(False)
+
+        dates = list(runs_map.keys())
+        run_date_sel.set_options(dates)
+        if dates:
+            newest_date = dates[0]
+            run_date_sel.set_value(newest_date)
+            cycles = runs_map.get(newest_date, [])
+            cycle_sel.set_options(cycles)
+            cycle_sel.set_value(cycles[0] if cycles else None)
+        else:
+            run_date_sel.set_value(None)
+            cycle_sel.set_options([])
+            cycle_sel.set_value(None)
+            ui.notify(f"No live runs returned for {model_name}.", type="warning")
+
+        _update_summary_bar()
+
+    def _on_run_date_change(e) -> None:
+        d = e.value
+        cycles = dl_state.run_options.get(d, []) if d else []
+        cycle_sel.set_options(cycles)
+        cycle_sel.set_value(cycles[0] if cycles else None)
+        _update_summary_bar()
+
+    def _add_run_to_queue() -> None:
+        d, r = run_date_sel.value, cycle_sel.value
+        if not d or not r:
+            ui.notify("Select both a Run Date and Cycle first.", type="warning")
+            return
+        pair = (str(d), str(r))
+        if pair not in dl_state.queued_runs:
+            dl_state.queued_runs.append(pair)
+            _render_run_queue()
+        else:
+            ui.notify(f"{d} {r}Z is already queued.", type="info")
+
+    def _clear_run_queue() -> None:
+        dl_state.queued_runs.clear()
+        _render_run_queue()
+
+    async def _trigger_download() -> None:
+        if not dl_state.model or dl_state.parser is None:
+            ui.notify("Select a weather model and wait for runs to load first.", type="warning")
+            return
+        targets = (
+            list(dl_state.queued_runs)
+            if dl_state.queued_runs
+            else ([(str(run_date_sel.value), str(cycle_sel.value))] if (run_date_sel.value and cycle_sel.value) else [])
+        )
+        if not targets:
+            ui.notify("Select a Run Date & Cycle (or queue runs) first.", type="warning")
+            return
+        if not dl_state.selected_vars:
+            ui.notify("Select at least one variable before downloading.", type="warning")
+            return
+
+        sticky_dl_btn.disable()
+        sticky_dl_btn.props("loading")
+        try:
+            await open_download_modal(
+                model=dl_state.parser,
+                model_name=dl_state.model,
+                targets=targets,
+                selected_vars=sorted(dl_state.selected_vars),
+                selected_levels=sorted(dl_state.selected_levels),
+                subregion=_get_subregion(),
+                on_open_in_plotter=open_in_plotter,
+            )
+        finally:
+            sticky_dl_btn.props(remove="loading")
+            sticky_dl_btn.enable()
+
+    def _apply_unified_ids(clear_existing: bool = False) -> None:
         if not dl_state.model:
             ui.notify("Select a weather model first.", type="warning")
             return
@@ -274,24 +561,38 @@ def downloader_page():
                 if lv:
                     target_levels.add(str(lv).strip().lower())
 
+        dl_state.syncing = True
         matched_vars = 0
-        for cb in ElementFilter(kind=ui.checkbox, marker="Variable"):
-            if clear_existing:
-                cb.set_value(False)
-            if (cb.text or "").strip().lower() in target_vars:
-                cb.set_value(True)
-                matched_vars += 1
-
         matched_lvls = 0
-        for cb in ElementFilter(kind=ui.checkbox, marker="Level"):
+        try:
             if clear_existing:
-                cb.set_value(False)
-            orig = (cb._markers[1] if len(cb._markers) > 1 else "").strip().lower()
-            txt = (cb.text or "").strip().lower()
-            if orig in target_levels or txt in target_levels:
-                cb.set_value(True)
-                matched_lvls += 1
+                dl_state.selected_vars.clear()
+                dl_state.selected_levels.clear()
+            for key, (card_el, cb_el, _) in dl_state.var_controls.items():
+                if clear_existing and cb_el.value:
+                    cb_el.set_value(False)
+                    card_el.style(replace=_chip_style(False))
+                if key.strip().lower() in target_vars:
+                    cb_el.set_value(True)
+                    dl_state.selected_vars.add(key)
+                    card_el.style(replace=_chip_style(True))
+                    matched_vars += 1
+            for orig, (chip_el, cb_el, _) in dl_state.lvl_controls.items():
+                if clear_existing and cb_el.value:
+                    cb_el.set_value(False)
+                    chip_el.style(replace=_chip_style(False))
+                fmt_low = (cb_el.text or "").strip().lower()
+                if orig.strip().lower() in target_levels or fmt_low in target_levels:
+                    cb_el.set_value(True)
+                    dl_state.selected_levels.add(orig)
+                    chip_el.style(replace=_chip_style(True))
+                    matched_lvls += 1
+            download_app_state.selected_vars = sorted(dl_state.selected_vars)
+            download_app_state.selected_levels = sorted(dl_state.selected_levels)
+        finally:
+            dl_state.syncing = False
 
+        _update_summary_bar()
         msg = f"Applied to {dl_state.model}: checked {matched_vars} variable(s)"
         if target_levels:
             msg += f" and {matched_lvls} level(s)"
@@ -299,23 +600,22 @@ def downloader_page():
             msg += f". No mapping for: {', '.join(missing)}"
         ui.notify(msg, type="positive" if matched_vars > 0 and not missing else "warning")
 
-    def _open_manage_unified_dialog():
-        # Per-model extra options buffer for the currently edited Unified ID:
-        # {model_name: {"scale": float|None, "offset": float|None, "unit": str, "plot_var": str}}
-        model_extras: dict[str, dict] = {m: {} for m in all_model_names}
+    def _open_manage_unified_dialog() -> None:
+        model_extras: dict[str, dict[str, Any]] = {m: {} for m in all_model_names}
 
-        with ui.dialog() as mdlg, ui.card().style("padding: 20px; width: 760px; max-width: 96vw; max-height: 90vh; overflow-y: auto;"):
+        with ui.dialog() as mdlg, ui.card().style(
+            "padding: 20px; width: 760px; max-width: 96vw; max-height: 90vh; overflow-y: auto;"
+        ):
             ui.label("Manage Unified Parameter IDs & Download Bundles").style("font-size: 18px; font-weight: 700;")
             with ui.tabs().classes("w-full").props("dense active-color=red-5 indicator-color=red-5") as mtabs:
                 t_uid = ui.tab("Unified IDs")
                 t_bnd = ui.tab("Download Bundles")
 
             with ui.tab_panels(mtabs, value=t_uid).classes("w-full").style("background: transparent;"):
-                # ---- Tab 1: Unified IDs ----
                 with ui.tab_panel(t_uid).style("padding: 10px 2px;"):
                     ui.label(
                         "Pick each model's variable & level directly from its catalog. Use 'Extra' on any model "
-                        "to configure custom scale (×), offset (+), unit, or plot var override for that model."
+                        "to configure custom scale (×), offset (+), unit, or plot var override."
                     ).style("font-size: 11px; color: #94a3b8; margin-bottom: 8px;")
 
                     with ui.row().classes("w-full gap-2 items-center"):
@@ -325,7 +625,7 @@ def downloader_page():
                             value=None,
                         ).props("dense outlined clearable").classes("flex-1")
 
-                        def _del_uid():
+                        def _del_uid() -> None:
                             if not edit_uid_sel.value:
                                 return
                             preset_store.delete_unified_id(edit_uid_sel.value)
@@ -344,9 +644,9 @@ def downloader_page():
                     ui.label("PER-MODEL CATALOG MAPPINGS & EXTRA OPTIONS").style(
                         "font-size: 10px; font-weight: 700; color: #94a3b8; margin-top: 8px;"
                     )
-                    model_controls: dict[str, tuple[ui.select, ui.select, ui.button, dict, dict]] = {}
+                    model_controls: dict[str, tuple[ui.select, ui.select, ui.button, dict[str, str], dict[str, str]]] = {}
 
-                    def _has_extra(ex: dict) -> bool:
+                    def _has_extra(ex: dict[str, Any]) -> bool:
                         sc = ex.get("scale")
                         off = ex.get("offset")
                         return (
@@ -356,12 +656,12 @@ def downloader_page():
                             or bool((ex.get("plot_var") or "").strip())
                         )
 
-                    def _refresh_extra_btn(mname: str):
+                    def _refresh_extra_btn(mname: str) -> None:
                         _, _, btn, _, _ = model_controls[mname]
                         active = _has_extra(model_extras.get(mname, {}))
                         btn.props("color=red-6" if active else "color=grey-8")
 
-                    def _open_model_extra_dialog(mname: str):
+                    def _open_model_extra_dialog(mname: str) -> None:
                         cur = dict(model_extras.get(mname) or {})
                         with ui.dialog() as edlg, ui.card().style("padding: 18px; width: 420px;"):
                             ui.label(f"Extra Options — {mname}").style("font-size: 16px; font-weight: 700;")
@@ -393,13 +693,13 @@ def downloader_page():
                                 placeholder="Only if GRIB/NetCDF name differs from catalog",
                             ).props("dense outlined").classes("w-full")
 
-                            def _reset_ex():
+                            def _reset_ex() -> None:
                                 model_extras[mname] = {}
                                 _refresh_extra_btn(mname)
                                 edlg.close()
 
-                            def _save_ex():
-                                new_ex = {}
+                            def _save_ex() -> None:
+                                new_ex: dict[str, Any] = {}
                                 if ex_scale_in.value is not None:
                                     new_ex["scale"] = float(ex_scale_in.value)
                                 if ex_offset_in.value is not None:
@@ -456,7 +756,7 @@ def downloader_page():
                             placeholder="e.g. 500",
                         ).props("dense outlined").style("width: 140px;")
 
-                    def _load_uid_into_form(e):
+                    def _load_uid_into_form(e) -> None:
                         uid = e.value
                         if not uid or uid not in preset_store.unified_ids:
                             uid_id_in.set_value("")
@@ -502,19 +802,19 @@ def downloader_page():
 
                     edit_uid_sel.on_value_change(_load_uid_into_form)
 
-                    def _save_uid():
+                    def _save_uid() -> None:
                         uid = (uid_id_in.value or "").strip()
                         if not uid:
                             ui.notify("Enter a Unified ID.", type="warning")
                             return
-                        models_dict = {}
+                        models_dict: dict[str, dict[str, Any]] = {}
                         auto_pm_vars: list[str] = []
                         for mname, (v_sel, l_sel, _, _, _) in model_controls.items():
                             vv = (v_sel.value or "").strip() if isinstance(v_sel.value, str) else ""
                             ll = (l_sel.value or "").strip() if isinstance(l_sel.value, str) else ""
                             ex = model_extras.get(mname) or {}
                             if vv or ll or ex:
-                                entry = {"variable": vv, "level": ll}
+                                entry: dict[str, Any] = {"variable": vv, "level": ll}
                                 for k in ("scale", "offset", "unit", "plot_var"):
                                     if k in ex and ex[k] not in (None, ""):
                                         entry[k] = ex[k]
@@ -525,7 +825,7 @@ def downloader_page():
                                     auto_pm_vars.append(ex["plot_var"])
                         pm_vars = [x.strip() for x in (pm_vars_in.value or "").split(",") if x.strip()]
                         lv_raw = (pm_lvl_in.value or "").strip()
-                        lv_val = None
+                        lv_val: Any = None
                         if lv_raw:
                             try:
                                 lv_val = float(lv_raw)
@@ -548,7 +848,6 @@ def downloader_page():
                     with ui.row().classes("w-full justify-end gap-2 mt-3"):
                         ui.button("Save Unified ID", icon="save", on_click=_save_uid, color="#ef4444").props("dense")
 
-                # ---- Tab 2: Download Bundles ----
                 with ui.tab_panel(t_bnd).style("padding: 10px 2px;"):
                     ui.label(
                         "Group multiple Unified IDs into a one-click Download Bundle (works across any model)."
@@ -561,7 +860,7 @@ def downloader_page():
                             value=None,
                         ).props("dense outlined clearable").classes("flex-1")
 
-                        def _del_bnd():
+                        def _del_bnd() -> None:
                             if not edit_bnd_sel.value:
                                 return
                             preset_store.delete_download_bundle(edit_bnd_sel.value)
@@ -580,7 +879,7 @@ def downloader_page():
                         value=[],
                     ).props("dense outlined use-chips").classes("w-full mt-2")
 
-                    def _load_bnd(e):
+                    def _load_bnd(e) -> None:
                         nm = e.value
                         if nm and nm in preset_store.download_bundles:
                             bnd_name_in.set_value(nm)
@@ -591,7 +890,7 @@ def downloader_page():
 
                     edit_bnd_sel.on_value_change(_load_bnd)
 
-                    def _save_bnd():
+                    def _save_bnd() -> None:
                         nm = (bnd_name_in.value or "").strip()
                         uids = list(bnd_uids_sel.value or [])
                         if not nm or not uids:
@@ -610,67 +909,169 @@ def downloader_page():
                 ui.button("Close", on_click=mdlg.close, color="#3f3f46").props("dense")
         mdlg.open()
 
-    # 1. Model Selector (top-left, clear of navbar)
-    ui.select(
-        label="Model",
-        options=all_model_names,
-        on_change=_on_model_change,
-    ).props("dense outlined").style("margin-top: 96px; margin-left: 10px; min-width: 220px;")
-
-    # 2. Bounding-box Coordinates
-    with ui.row().style("gap: 10px; margin-top: 12px; padding: 0 10px;"):
-        initialize_coords()
-
-    # 3. Download Button + Run Date / Cycle selectors (populated by model_loads[model])
-    with ui.row().style("gap: 16px; margin-top: 16px; padding: 0 10px; align-items: center; flex-wrap: wrap;"):
-        state.download_button = ui.button("Download", color="#ef4444")
-        runs_container = ui.row().style("gap: 10px; align-items: center;")
-
-    # 4. Compact Unified Parameter Presets bar (under coords & runs, above variables/levels)
-    with ui.row().style(
-        "margin-top: 12px; margin-left: 10px; padding: 6px 10px; background: #18181b; "
-        "border: 1px solid #27272a; border-radius: 8px; max-width: 780px; "
-        "align-items: center; gap: 8px; flex-wrap: wrap;"
+    with ui.column().style(
+        "margin-top: 56px; padding: 18px 26px 90px 26px; width: 100%; "
+        "max-width: 1460px; margin-left: auto; margin-right: auto; gap: 16px;"
     ):
-        ui.label("Presets:").style("font-size: 12px; font-weight: 700; color: #f87171;")
+        with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+            with ui.column().style("gap: 2px;"):
+                ui.label("Download NWP Model Data").style("font-size: 22px; font-weight: 700; color: #f8fafc;")
+                ui.label(
+                    "Choose a model, auto-loaded latest run cycle, optional region box, and variables or Unified Presets."
+                ).style("font-size: 13px; color: #94a3b8;")
 
-        def _on_bundle_pick(e):
-            if e.value and e.value in preset_store.download_bundles:
-                uid_multi_sel.set_value(list(preset_store.download_bundles[e.value]))
+        with ui.row().classes("w-full gap-4 flex-wrap items-stretch"):
+            with ui.card().style(
+                "flex: 1.15 1 480px; padding: 18px; background: #18181b; "
+                "border: 1px solid #27272a; border-radius: 10px; gap: 12px;"
+            ):
+                ui.label("1. MODEL, RUN CYCLE & UNIFIED PRESETS").style(
+                    "font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;"
+                )
 
-        bundle_sel = ui.select(
-            label="Bundle",
-            options=_bundle_options(),
-            value=None,
-            on_change=_on_bundle_pick,
-        ).props("dense outlined clearable").style("width: 175px;")
+                async def _on_model_pick(e) -> None:
+                    if e.value != dl_state.model:
+                        await _load_model_async(e.value, preserve_selection=False)
 
-        uid_multi_sel = ui.select(
-            label="Unified IDs",
-            options=_uid_options(),
-            multiple=True,
-            value=[],
-        ).props("dense outlined").style("min-width: 200px; max-width: 280px; flex: 1;")
+                model_sel = ui.select(
+                    label="Weather Model",
+                    options=all_model_names,
+                    value=dl_state.model,
+                    with_input=True,
+                    on_change=_on_model_pick,
+                ).props("dense outlined").classes("w-full")
 
-        ui.button(
-            "Apply",
-            on_click=lambda: _apply_unified_ids(clear_existing=False),
+                with ui.row().classes("w-full items-center gap-2") as runs_loading_row:
+                    ui.spinner("dots", size="sm", color="red-4")
+                    runs_loading_lbl = ui.label("Fetching available runs...").style("font-size: 12px; color: #fca5a5;")
+                runs_loading_row.set_visibility(False)
+
+                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                    run_date_sel = ui.select(
+                        label="Run Date",
+                        options=[],
+                        on_change=_on_run_date_change,
+                    ).props("dense outlined").style("flex: 1.1 1 135px;")
+                    cycle_sel = ui.select(
+                        label="Cycle (UTC)",
+                        options=[],
+                        on_change=lambda _: _update_summary_bar(),
+                    ).props("dense outlined").style("flex: 0.8 1 100px;")
+                    ui.button("+ Queue Run", on_click=_add_run_to_queue, color="#27272a").props(
+                        "dense no-caps size=sm"
+                    ).tooltip("Queue multiple dates/cycles to download together")
+                    ui.button("Clear Queue", on_click=_clear_run_queue, color="#27272a").props("dense no-caps size=sm")
+
+                queue_row = ui.row().classes("w-full items-center gap-1 flex-wrap")
+
+                ui.separator()
+                ui.label("UNIFIED PARAMETER PRESETS (CROSS-MODEL)").style(
+                    "font-size: 10px; font-weight: 700; color: #94a3b8;"
+                )
+
+                def _on_bundle_pick(e) -> None:
+                    download_app_state.bundle = e.value
+                    if e.value and e.value in preset_store.download_bundles:
+                        uid_multi_sel.set_value(list(preset_store.download_bundles[e.value]))
+
+                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                    bundle_sel = ui.select(
+                        label="Bundle",
+                        options=_bundle_options(),
+                        value=download_app_state.bundle if download_app_state.bundle in preset_store.download_bundles else None,
+                        on_change=_on_bundle_pick,
+                    ).props("dense outlined clearable").style("flex: 0.8 1 160px;")
+
+                    uid_multi_sel = ui.select(
+                        label="Unified IDs",
+                        options=_uid_options(),
+                        multiple=True,
+                        value=[u for u in download_app_state.uids if u in preset_store.unified_ids],
+                        on_change=lambda e: setattr(download_app_state, "uids", list(e.value or [])),
+                    ).props("dense outlined use-chips").style("flex: 1.4 1 220px;")
+
+                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                    ui.button(
+                        "Apply to Model",
+                        icon="check",
+                        on_click=lambda: _apply_unified_ids(clear_existing=False),
+                        color="#ef4444",
+                    ).props("dense no-caps size=sm").tooltip("Check matching variables & levels for active model")
+                    ui.button(
+                        "Replace Selection",
+                        icon="published_with_changes",
+                        on_click=lambda: _apply_unified_ids(clear_existing=True),
+                        color="#27272a",
+                    ).props("dense no-caps size=sm").tooltip("Clear existing selections first, then apply")
+                    ui.button(
+                        "Manage IDs & Bundles",
+                        icon="tune",
+                        on_click=_open_manage_unified_dialog,
+                        color="#3f3f46",
+                    ).props("dense no-caps size=sm")
+
+            with ui.card().style(
+                "flex: 1 1 440px; padding: 18px; background: #18181b; "
+                "border: 1px solid #27272a; border-radius: 10px; gap: 10px;"
+            ):
+                ui.label("2. SPATIAL SUBREGION (OPTIONAL)").style(
+                    "font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;"
+                )
+
+                def _on_coords_changed() -> None:
+                    _save_dl_coords()
+                    _update_summary_bar()
+
+                dl_state.coord_inputs = initialize_coords(on_change_cb=_on_coords_changed)
+                render_region_presets(dl_state.coord_inputs, on_change_cb=_on_coords_changed)
+                ui.html('<div id="coords-map-slot" style="width: 100%; height: 235px; margin-top: 2px;"></div>').classes("w-full")
+
+        with ui.card().style(
+            "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
+        ):
+            ui.label("3. VARIABLES").style("font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;")
+            vars_card_body = ui.column().classes("w-full gap-1")
+
+        with ui.card().style(
+            "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
+        ):
+            ui.label("4. VERTICAL LEVELS").style("font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;")
+            lvls_card_body = ui.column().classes("w-full gap-1")
+
+    with ui.row().style(
+        "position: fixed; bottom: 0; left: 0; right: 0; height: 58px; z-index: 900; "
+        "background: rgba(20, 20, 24, 0.96); backdrop-filter: blur(8px); "
+        "border-top: 1px solid #27272a; padding: 0 24px; "
+        "align-items: center; justify-content: space-between; gap: 14px; flex-wrap: nowrap;"
+    ):
+        with ui.row().classes("items-center gap-4 flex-wrap").style("min-width: 0; overflow: hidden;"):
+            sum_model_lbl = ui.label("No model selected").style(
+                "font-size: 13px; font-weight: 700; color: #f8fafc; white-space: nowrap;"
+            )
+            sum_params_lbl = ui.label("0 var(s) × 0 level(s)").style(
+                "font-size: 12px; font-weight: 700; color: #f59e0b; white-space: nowrap;"
+            )
+            sum_region_lbl = ui.label("Region: Global (Full)").style(
+                "font-size: 12px; color: #94a3b8; white-space: nowrap;"
+            )
+
+        sticky_dl_btn = ui.button(
+            "Download Forecast...",
+            icon="download",
+            on_click=_trigger_download,
             color="#ef4444",
-        ).props("dense size=sm").tooltip("Check matching variables & levels for the active model")
-        ui.button(
-            "Replace",
-            on_click=lambda: _apply_unified_ids(clear_existing=True),
-            color="#27272a",
-        ).props("dense size=sm").tooltip("Clear existing checkboxes first, then apply")
-        ui.button(
-            "Manage",
-            icon="tune",
-            on_click=_open_manage_unified_dialog,
-            color="#3f3f46",
-        ).props("dense size=sm")
+        ).props("no-caps").style("font-weight: 700; padding: 6px 18px;")
+        state.download_button = sticky_dl_btn
 
-    # 5. Variables & Vertical Levels container (populated by model_load)
-    vars_container = ui.column().classes("w-full")
+    for _side in ("top", "bottom", "left", "right"):
+        _inp = dl_state.coord_inputs.get(_side)
+        if _inp is not None and _side in download_app_state.coords and download_app_state.coords[_side] is not None:
+            _inp.set_value(download_app_state.coords[_side])
 
     ui.add_body_html(CoordsHTML)
+    ui.context.client.on_disconnect(_save_dl_coords)
 
+    if dl_state.model and dl_state.model in MODEL_CATALOG_FILES:
+        ui.timer(0.05, lambda: _load_model_async(dl_state.model, preserve_selection=True), once=True)
+    else:
+        _rebuild_var_level_cards("")

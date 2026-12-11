@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MetPlot Multi-Layer Map</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="/static/figure_builder.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/figure_builder.js"></script>
 <style>
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -86,14 +88,61 @@
     font-variant-numeric: tabular-nums;
   }
   #hint-hud {
-    position: absolute; top: 12px; right: 14px; z-index: 800;
-    background: rgba(18, 18, 24, 0.76);
-    color: #94a3b8;
-    padding: 5px 10px;
-    border-radius: 6px;
-    font-size: 11px;
-    pointer-events: none;
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 860;
+    background: rgba(15, 23, 42, 0.94);
+    backdrop-filter: blur(8px);
+    color: #f8fafc;
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1.5px solid #38bdf8;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    font-size: 12px;
+    font-weight: 600;
+    pointer-events: auto;
     display: none;
+    align-items: center;
+    gap: 10px;
+    max-width: 82%;
+  }
+  #hint-hud-dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: #38bdf8; flex-shrink: 0;
+  }
+  #hint-hud-text {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #hint-hud-cancel {
+    background: rgba(255, 255, 255, 0.12);
+    color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  #hint-hud-cancel:hover {
+    background: #ef4444;
+    border-color: #f87171;
+  }
+  #drop-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 950;
+    background: rgba(15, 23, 42, 0.84);
+    backdrop-filter: blur(6px);
+    border: 3px dashed #ef4444;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 8px;
+    color: #f8fafc;
+    pointer-events: none;
+  }
+  #drop-overlay.open {
+    display: flex;
   }
   .leaflet-control-attribution {
     display: none !important;
@@ -260,11 +309,51 @@
 </style>
 </head>
 <body>
-<div id="map"></div>
-<canvas id="gl-canvas"></canvas>
-<canvas id="overlay-canvas"></canvas>
-<div id="swipe-divider"></div>
-<div id="watermark-hud"></div>
+<div id="figure-viewport">
+  <div id="figure-stage">
+    <div id="map-axes-box">
+      <div id="map"></div>
+      <canvas id="gl-canvas"></canvas>
+      <canvas id="overlay-canvas"></canvas>
+      <div id="swipe-divider"></div>
+      <div id="watermark-hud"></div>
+
+      <div id="title-hud">
+        <div class="var-title" id="hud-var-title"></div>
+        <div class="time-sub" id="hud-time-sub"></div>
+      </div>
+
+      <div id="hint-hud">
+        <span id="hint-hud-dot"></span>
+        <span id="hint-hud-text"></span>
+        <button id="hint-hud-cancel" type="button">✕ Cancel</button>
+      </div>
+      <div id="hover-hud">Move cursor over data to inspect values</div>
+
+      <div id="colorbar-hud">
+        <div id="colorbar-title"></div>
+        <canvas id="colorbar-canvas" width="260" height="14"></canvas>
+        <div id="colorbar-ticks">
+          <span id="cb-t0"></span>
+          <span id="cb-t1"></span>
+          <span id="cb-t2"></span>
+          <span id="cb-t3"></span>
+          <span id="cb-t4"></span>
+        </div>
+      </div>
+    </div>
+    <canvas id="figure-axes-ticks"></canvas>
+    <div id="figure-widgets-layer"></div>
+    <div id="fb-snap-v" class="fb-snap-line"></div>
+    <div id="fb-snap-h" class="fb-snap-line"></div>
+    <div id="fb-edit-pill">BUILDER MODE — Drag / Resize / Double-Click Text</div>
+  </div>
+</div>
+
+<div id="drop-overlay">
+  <div style="font-size: 20px; font-weight: 800;">Drop Weather File to Open</div>
+  <div style="font-size: 13px; color: #94a3b8;">Supports .nc, .grib2, .metplot templates, and .cpt colormaps</div>
+</div>
 
 <div id="panel-grid-overlay">
   <div id="panel-grid-header">
@@ -291,26 +380,6 @@
       <canvas id="pg-cb-canvas" width="320" height="14" style="border-radius:3px; border:1px solid rgba(255,255,255,0.2);"></canvas>
       <div id="pg-cb-ticks" style="display:flex; justify-content:space-between; font-size:10px; color:#cbd5e1; margin-top:2px;"></div>
     </div>
-  </div>
-</div>
-
-<div id="title-hud">
-  <div class="var-title" id="hud-var-title"></div>
-  <div class="time-sub" id="hud-time-sub"></div>
-</div>
-
-<div id="hint-hud"></div>
-<div id="hover-hud">Move cursor over data to inspect values</div>
-
-<div id="colorbar-hud">
-  <div id="colorbar-title"></div>
-  <canvas id="colorbar-canvas" width="260" height="14"></canvas>
-  <div id="colorbar-ticks">
-    <span id="cb-t0"></span>
-    <span id="cb-t1"></span>
-    <span id="cb-t2"></span>
-    <span id="cb-t3"></span>
-    <span id="cb-t4"></span>
   </div>
 </div>
 
@@ -488,25 +557,23 @@
     ctx.restore();
   }
 
-  // Air Parcel Trajectories Overlay (Forward / Backward RK4 tracks + Follow-Cam + live parcel dot)
+  // Air Parcel Trajectories Overlay (Forward / Backward 2D & 3D Omega RK4 tracks + Follow-Cam + live parcel telemetry)
   let trajectories = [];
   let trajFollowCam = false;
 
   function getActiveTrajectories() {
     const fromLayers = layers
       .filter(l => l.type === 'trajectory' && l.visible && l.trajData)
-      .map(l => ({ ...l.trajData, opacity: l.opacity ?? 1.0 }));
+      .map(l => ({
+        ...l.trajData,
+        opacity: l.opacity ?? 1.0,
+        colorMode: l.colorMode || (l.trajData.is3D ? 'pressure' : 'time'),
+      }));
     return trajectories.length ? [...fromLayers, ...trajectories] : fromLayers;
   }
 
-  function getActiveParcelLatLon(tFloat) {
-    const allTr = getActiveTrajectories();
-    if (!allTr.length) return null;
-    const grp = allTr[allTr.length - 1];
-    const tracks = grp.tracks || [];
-    const primary = tracks.find(tr => tr.isPrimary && tr.points && tr.points.length >= 2) || tracks[0];
-    if (!primary || !primary.points || !primary.points.length) return null;
-    const pts = primary.points;
+  function _interpTrackAtTime(pts, tFloat) {
+    if (!pts || !pts.length) return null;
     for (let i = 0; i < pts.length - 1; i++) {
       const tA = pts[i].t, tB = pts[i + 1].t;
       const loT = Math.min(tA, tB), hiT = Math.max(tA, tB);
@@ -517,13 +584,53 @@
         if (dlo > 180) dlo -= 360;
         if (dlo < -180) dlo += 360;
         const lo = ((pts[i].lon + dlo * f + 540) % 360) - 180;
-        return { lat: la, lon: lo };
+        const out = {
+          lat: la,
+          lon: lo,
+          speed: (pts[i].speed || 0) + ((pts[i + 1].speed || 0) - (pts[i].speed || 0)) * f,
+        };
+        if (typeof pts[i].pressure === 'number' && typeof pts[i + 1].pressure === 'number') {
+          out.pressure = pts[i].pressure + (pts[i + 1].pressure - pts[i].pressure) * f;
+        }
+        if (typeof pts[i].omega === 'number' && typeof pts[i + 1].omega === 'number') {
+          out.omega = pts[i].omega + (pts[i + 1].omega - pts[i].omega) * f;
+        }
+        if (typeof pts[i].altKm === 'number' && typeof pts[i + 1].altKm === 'number') {
+          out.altKm = pts[i].altKm + (pts[i + 1].altKm - pts[i].altKm) * f;
+        }
+        return out;
       }
     }
-    // Clamp to nearest endpoint in time
-    const first = pts[0], last = pts[pts.length - 1];
-    const pNear = Math.abs(tFloat - first.t) <= Math.abs(tFloat - last.t) ? first : last;
-    return { lat: pNear.lat, lon: pNear.lon };
+    return null;
+  }
+
+  function getActiveParcelLatLon(tFloat) {
+    const allTr = getActiveTrajectories();
+    if (!allTr.length) return null;
+    const grp = allTr[allTr.length - 1];
+    const tracks = grp.tracks || [];
+    const primaries = tracks.filter(tr => tr.isPrimary && tr.points && tr.points.length >= 2);
+    const pool = primaries.length ? primaries : tracks.filter(tr => tr.points && tr.points.length >= 1);
+    if (!pool.length) return null;
+
+    for (const tr of pool) {
+      const hit = _interpTrackAtTime(tr.points, tFloat);
+      if (hit) return hit;
+    }
+
+    let bestPt = null;
+    let bestDist = Infinity;
+    for (const tr of pool) {
+      const pts = tr.points;
+      for (const ep of [pts[0], pts[pts.length - 1]]) {
+        const d = Math.abs(tFloat - ep.t);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPt = ep;
+        }
+      }
+    }
+    return bestPt ? { lat: bestPt.lat, lon: bestPt.lon } : null;
   }
 
   function centerCameraOnParcel(tFloat) {
@@ -563,17 +670,50 @@
     }
   }
 
+  function _trajSegmentColor(ptA, ptB, frac, isFwd, colorMode, isLight, alpha) {
+    const lit = isLight ? 42 : 58;
+    if (colorMode === 'pressure' && typeof ptA.pressure === 'number') {
+      const pMid = 0.5 * (ptA.pressure + (typeof ptB.pressure === 'number' ? ptB.pressure : ptA.pressure));
+      const pFrac = Math.max(0, Math.min(1, (pMid - 150) / 850));
+      const hue = Math.round(235 - pFrac * 225);
+      return `hsla(${hue}, 92%, ${lit}%, ${alpha})`;
+    }
+    if (colorMode === 'omega' && typeof ptA.omega === 'number') {
+      const wMid = 0.5 * (ptA.omega + (typeof ptB.omega === 'number' ? ptB.omega : ptA.omega));
+      const norm = Math.max(-1, Math.min(1, wMid / 1.0));
+      const hue = norm < 0 ? Math.round(195 + Math.abs(norm) * 25) : Math.round(35 - norm * 25);
+      const sat = Math.round(25 + Math.abs(norm) * 70);
+      return `hsla(${hue}, ${sat}%, ${lit}%, ${alpha})`;
+    }
+    if (colorMode === 'speed') {
+      const sMid = 0.5 * ((ptA.speed || 0) + (ptB.speed || 0));
+      const sFrac = Math.max(0, Math.min(1, sMid / 55));
+      const hue = Math.round(195 - sFrac * 195);
+      return `hsla(${hue}, 92%, ${lit}%, ${alpha})`;
+    }
+    const hue = isFwd ? Math.round(190 - frac * 175) : Math.round(270 - frac * 80);
+    return `hsla(${hue}, 92%, ${lit}%, ${alpha})`;
+  }
+
   function drawTrajectories(ctx, W, H) {
     const allTr = getActiveTrajectories();
     if (!allTr.length) return;
     const isMerc = projState.mode === 'mercator';
     const shifts = isMerc ? [-360, 0, 360] : [0];
     const isLight = (projState.theme === 'light' && !isMerc);
+    const maxSegPx = Math.max(W, H) * 0.45;
+    let legendMode = null;
 
     ctx.save();
     for (const group of allTr) {
       ctx.globalAlpha = Number(group.opacity ?? 1.0);
       const tracks = group.tracks || [];
+      const is3D = Boolean(group.is3D);
+      const colorMode = group.colorMode || (is3D ? 'pressure' : 'time');
+      if (is3D && (colorMode === 'pressure' || colorMode === 'omega')) {
+        legendMode = colorMode;
+      }
+
       for (const tr of tracks) {
         const pts = tr.points || [];
         if (pts.length < 2) continue;
@@ -587,23 +727,28 @@
             const p0 = projectLatLon(pts[i].lat, pts[i].lon + sh, W, H);
             const p1 = projectLatLon(pts[i + 1].lat, pts[i + 1].lon + sh, W, H);
             if (!p0 || !p1) continue;
-            if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 140) continue;
+            if (Math.abs(pts[i + 1].lon - pts[i].lon) > 180) continue;
+            if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxSegPx) continue;
             const frac = i / Math.max(1, pts.length - 1);
-            const hue = isFwd ? Math.round(190 - frac * 175) : Math.round(270 - frac * 80);
             const segT = (pts[i].t + pts[i + 1].t) * 0.5;
             const isPast = isFwd ? (segT <= currentT + 0.05) : (segT >= currentT - 0.05);
             const alphaPri = (trajFollowCam && !isPast) ? 0.25 : 0.95;
-            ctx.strokeStyle = isPrimary
-              ? `hsla(${hue}, 92%, ${isLight ? 42 : 58}%, ${alphaPri})`
-              : `hsla(${hue}, 80%, ${isLight ? 48 : 62}%, 0.42)`;
-            ctx.lineWidth = isPrimary ? (trajFollowCam && isPast ? 3.5 : 2.8) : 1.4;
+            ctx.strokeStyle = _trajSegmentColor(
+              pts[i],
+              pts[i + 1],
+              frac,
+              isFwd,
+              colorMode,
+              isLight,
+              isPrimary ? alphaPri : 0.42
+            );
+            ctx.lineWidth = isPrimary ? (trajFollowCam && isPast ? 3.8 : 3.0) : 1.4;
             ctx.lineCap = 'round';
             ctx.beginPath();
             ctx.moveTo(p0[0], p0[1]);
             ctx.lineTo(p1[0], p1[1]);
             ctx.stroke();
 
-            // Subtle directional arrowhead every ~6 segments on primary track
             if (isPrimary && i > 0 && i % 6 === 0) {
               const ang = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
               const mx = (p0[0] + p1[0]) * 0.5, my = (p0[1] + p1[1]) * 0.5;
@@ -620,7 +765,7 @@
 
           if (!isPrimary) continue;
 
-          // 2. Day marker dots & labels (D0, D+1, D+2 / D-1, D-2...)
+          // 2. Day marker dots & labels (D0, D+1, D+2 / D-1, D-2 + pressure in 3D)
           ctx.font = 'bold 10.5px system-ui, sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
@@ -632,54 +777,120 @@
             const isStart = (i === 0);
             ctx.beginPath();
             ctx.arc(p[0], p[1], isStart ? 5.5 : 4.2, 0, Math.PI * 2);
-            ctx.fillStyle = isStart ? '#ffffff' : (isFwd ? '#f97316' : '#a855f7');
+            ctx.fillStyle = isStart
+              ? '#ffffff'
+              : _trajSegmentColor(pt, pt, i / Math.max(1, pts.length - 1), isFwd, colorMode, isLight, 1.0);
             ctx.fill();
             ctx.lineWidth = 1.8;
             ctx.strokeStyle = isStart ? '#ef4444' : '#0f172a';
             ctx.stroke();
 
             if (pt.isDayMark && pt.day !== 0) {
-              const lbl = pt.day > 0 ? `D+${pt.day}` : `D${pt.day}`;
-              const tw = ctx.measureText(lbl).width + 8;
-              const bx = p[0] - tw / 2, by = p[1] - 20;
+              const dayTxt = pt.day > 0 ? `D+${pt.day}` : `D${pt.day}`;
+              const lbl = (is3D && typeof pt.pressure === 'number')
+                ? `${dayTxt} · ${Math.round(pt.pressure)}hPa`
+                : dayTxt;
+              const tw = ctx.measureText(lbl).width + 10;
+              const bx = p[0] - tw / 2, by = p[1] - 21;
               ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.85)' : 'rgba(15, 23, 42, 0.90)';
               ctx.beginPath();
-              ctx.roundRect(bx, by, tw, 15, 4);
+              ctx.roundRect(bx, by, tw, 16, 4);
               ctx.fill();
               ctx.fillStyle = '#f8fafc';
-              ctx.fillText(lbl, p[0], by + 7.5);
+              ctx.fillText(lbl, p[0], by + 8);
             }
           }
 
-          // 3. Live animated parcel dot interpolated at currentT
-          for (let i = 0; i < pts.length - 1; i++) {
-            const tA = pts[i].t, tB = pts[i + 1].t;
-            const loT = Math.min(tA, tB), hiT = Math.max(tA, tB);
-            if (currentT >= loT - 0.001 && currentT <= hiT + 0.001) {
-              const f = Math.abs(tB - tA) > 1e-6 ? (currentT - tA) / (tB - tA) : 0;
-              const la = pts[i].lat + (pts[i + 1].lat - pts[i].lat) * f;
-              let dlo = pts[i + 1].lon - pts[i].lon;
-              if (dlo > 180) dlo -= 360;
-              if (dlo < -180) dlo += 360;
-              const lo = pts[i].lon + dlo * f;
-              const p = projectLatLon(la, lo + sh, W, H);
-              if (p) {
+          // 3. Live animated parcel dot + 3D telemetry pill interpolated at currentT
+          const live = _interpTrackAtTime(pts, currentT);
+          if (live) {
+            const p = projectLatLon(live.lat, live.lon + sh, W, H);
+            if (p) {
+              ctx.beginPath();
+              ctx.arc(p[0], p[1], 8.0, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+              ctx.fill();
+              ctx.beginPath();
+              ctx.arc(p[0], p[1], 4.6, 0, Math.PI * 2);
+              ctx.fillStyle = '#ffffff';
+              ctx.fill();
+              ctx.lineWidth = 2;
+              ctx.strokeStyle = '#ef4444';
+              ctx.stroke();
+
+              if (is3D && typeof live.pressure === 'number' && p[0] > 0 && p[0] < W && p[1] > 0 && p[1] < H) {
+                const wTxt = typeof live.omega === 'number'
+                  ? ` · ω ${live.omega >= 0 ? '+' : ''}${live.omega.toFixed(2)} Pa/s`
+                  : '';
+                const altTxt = typeof live.altKm === 'number' ? ` (${live.altKm.toFixed(1)}km)` : '';
+                const pill = `${Math.round(live.pressure)} hPa${altTxt}${wTxt} · ${Math.round(live.speed || 0)} m/s`;
+                ctx.font = 'bold 10.5px system-ui, sans-serif';
+                ctx.textAlign = 'left';
+                ctx.textBaseline = 'middle';
+                const pw = ctx.measureText(pill).width + 12;
+                const px = Math.min(W - pw - 8, p[0] + 12);
+                const py = Math.max(8, p[1] - 10);
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
                 ctx.beginPath();
-                ctx.arc(p[0], p[1], 7.5, 0, Math.PI * 2);
-                ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+                ctx.roundRect(px, py, pw, 19, 5);
                 ctx.fill();
-                ctx.beginPath();
-                ctx.arc(p[0], p[1], 4.5, 0, Math.PI * 2);
-                ctx.fillStyle = '#ffffff';
-                ctx.fill();
-                ctx.lineWidth = 2;
-                ctx.strokeStyle = '#ef4444';
+                ctx.strokeStyle = '#38bdf8';
+                ctx.lineWidth = 1;
                 ctx.stroke();
+                ctx.fillStyle = '#f8fafc';
+                ctx.fillText(pill, px + 6, py + 9.5);
               }
-              break;
             }
           }
         }
+      }
+    }
+
+    if (legendMode) {
+      ctx.globalAlpha = 1.0;
+      const lw = 176, lh = 44;
+      const lx = 14, ly = Math.max(60, H - 108);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, lw, lh, 6);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.font = 'bold 10px system-ui, sans-serif';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(
+        legendMode === 'pressure' ? '3D Parcel Pressure (hPa)' : 'Parcel Vertical Velocity ω (Pa/s)',
+        lx + 8,
+        ly + 5
+      );
+      const bx = lx + 8, by = ly + 20, bw = lw - 16, bh = 8;
+      const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+      if (legendMode === 'pressure') {
+        grad.addColorStop(0.0, 'hsl(10, 92%, 56%)');
+        grad.addColorStop(0.35, 'hsl(70, 92%, 52%)');
+        grad.addColorStop(0.7, 'hsl(180, 92%, 54%)');
+        grad.addColorStop(1.0, 'hsl(235, 92%, 58%)');
+      } else {
+        grad.addColorStop(0.0, 'hsl(220, 95%, 56%)');
+        grad.addColorStop(0.5, 'hsl(200, 25%, 65%)');
+        grad.addColorStop(1.0, 'hsl(10, 95%, 56%)');
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.font = '9.5px system-ui, sans-serif';
+      ctx.fillStyle = '#cbd5e1';
+      ctx.textBaseline = 'top';
+      if (legendMode === 'pressure') {
+        ctx.textAlign = 'left'; ctx.fillText('1000', bx, by + 10);
+        ctx.textAlign = 'center'; ctx.fillText('500', bx + bw * 0.58, by + 10);
+        ctx.textAlign = 'right'; ctx.fillText('150 hPa', bx + bw, by + 10);
+      } else {
+        ctx.textAlign = 'left'; ctx.fillText('-1 (Up)', bx, by + 10);
+        ctx.textAlign = 'center'; ctx.fillText('0', bx + bw * 0.5, by + 10);
+        ctx.textAlign = 'right'; ctx.fillText('+1 (Sink)', bx + bw, by + 10);
       }
     }
     ctx.restore();
@@ -776,44 +987,113 @@
     xsecStartLatLng = null;
   }
 
+  function _showHintBanner(text, accentColor) {
+    const hint = document.getElementById('hint-hud');
+    const dot = document.getElementById('hint-hud-dot');
+    const txt = document.getElementById('hint-hud-text');
+    if (!hint) return;
+    if (txt) txt.textContent = text || '';
+    if (dot) dot.style.background = accentColor || '#38bdf8';
+    hint.style.borderColor = accentColor || '#38bdf8';
+    hint.style.display = 'flex';
+  }
+
+  function _hideHintBanner() {
+    const hint = document.getElementById('hint-hud');
+    const txt = document.getElementById('hint-hud-text');
+    if (txt) txt.textContent = '';
+    if (hint) hint.style.display = 'none';
+  }
+
+  const _cancelHintBtn = document.getElementById('hint-hud-cancel');
+  if (_cancelHintBtn) {
+    _cancelHintBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      analysisPickMode = null;
+      labelPlaceMode = false;
+      clearAnalysisGraphics();
+      const mapEl = document.getElementById('map');
+      if (mapEl) mapEl.classList.remove('label-place-cursor');
+      if (projState.mode !== 'mercator') canvas.style.cursor = 'grab';
+      _hideHintBanner();
+      window.parent.postMessage({ type: 'metplot_pick_cancelled' }, '*');
+    });
+  }
+
+  let _dropDepth = 0;
+  const _dropOverlay = document.getElementById('drop-overlay');
+  window.addEventListener('dragenter', (ev) => {
+    ev.preventDefault();
+    _dropDepth++;
+    if (_dropOverlay) _dropOverlay.classList.add('open');
+  });
+  window.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+  });
+  window.addEventListener('dragleave', (ev) => {
+    ev.preventDefault();
+    _dropDepth = Math.max(0, _dropDepth - 1);
+    if (_dropDepth === 0 && _dropOverlay) _dropOverlay.classList.remove('open');
+  });
+  window.addEventListener('drop', async (ev) => {
+    ev.preventDefault();
+    _dropDepth = 0;
+    if (_dropOverlay) _dropOverlay.classList.remove('open');
+    const dt = ev.dataTransfer;
+    if (!dt) return;
+    if (dt.files && dt.files.length > 0) {
+      const f = dt.files[0];
+      if (f.size > 250 * 1024 * 1024) {
+        window.parent.postMessage({ type: 'metplot_file_dropped', error: 'File exceeds 250 MB drop limit. Use Open button for instant zero-copy loading.' }, '*');
+        return;
+      }
+      try {
+        const resp = await fetch(`/api/plot/drop_upload?name=${encodeURIComponent(f.name)}`, {
+          method: 'POST',
+          body: f,
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        const data = await resp.json();
+        window.parent.postMessage({ type: 'metplot_file_dropped', path: data.path, ext: data.ext, name: f.name }, '*');
+      } catch (err) {
+        window.parent.postMessage({ type: 'metplot_file_dropped', error: String(err) }, '*');
+      }
+      return;
+    }
+    const uri = dt.getData('text/uri-list') || dt.getData('text/plain') || '';
+    if (uri.trim()) {
+      window.parent.postMessage({ type: 'metplot_file_dropped', uri: uri.trim() }, '*');
+    }
+  });
+
   function setAnalysisPickMode(mode) {
     analysisPickMode = mode || null;
     xsecStartLatLng = null;
     const mapEl = document.getElementById('map');
-    const hint = document.getElementById('hint-hud');
     if (analysisPickMode === 'meteogram') {
       labelPlaceMode = false;
       mapEl.classList.add('label-place-cursor');
       if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
-      hint.textContent = 'Click anywhere on map to open Point Meteogram / Ensemble Plume';
-      hint.style.color = '#38bdf8';
-      hint.style.display = 'block';
+      _showHintBanner('Meteogram: Click anywhere on the map to open Point Time Series / Plume', '#38bdf8');
     } else if (analysisPickMode === 'skewt') {
       labelPlaceMode = false;
       mapEl.classList.add('label-place-cursor');
       if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
-      hint.textContent = 'Click anywhere on map to open Skew-T Log-P + Hodograph + STP/SHIP';
-      hint.style.color = '#facc15';
-      hint.style.display = 'block';
+      _showHintBanner('Skew-T & Hodograph: Click anywhere on the map to extract sounding', '#facc15');
     } else if (analysisPickMode === 'xsec') {
       labelPlaceMode = false;
       mapEl.classList.add('label-place-cursor');
       if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
-      hint.textContent = 'Cross-Section: Click Point A, then click Point B on map';
-      hint.style.color = '#f87171';
-      hint.style.display = 'block';
+      _showHintBanner('Cross-Section: Click Point A, then click Point B on the map', '#f87171');
     } else if (analysisPickMode === 'trajectory') {
       labelPlaceMode = false;
       mapEl.classList.add('label-place-cursor');
       if (projState.mode !== 'mercator') canvas.style.cursor = 'crosshair';
-      hint.textContent = 'Trajectory: Click anywhere on map to trace air parcel path';
-      hint.style.color = '#22d3ee';
-      hint.style.display = 'block';
+      _showHintBanner('Trajectory: Click anywhere on the map to trace air parcel path', '#22d3ee');
     } else {
       mapEl.classList.remove('label-place-cursor');
       if (projState.mode !== 'mercator') canvas.style.cursor = 'grab';
-      hint.textContent = '';
-      hint.style.display = 'none';
+      _hideHintBanner();
     }
   }
 
@@ -866,7 +1146,7 @@
         L.circleMarker([lat, lon], {
           radius: 6, color: '#ffffff', weight: 2, fillColor: '#ef4444', fillOpacity: 1,
         }).bindTooltip('A', { permanent: true, direction: 'top' }).addTo(analysisOverlayGroup);
-        document.getElementById('hint-hud').textContent = `Point A (${lat.toFixed(2)}, ${lon.toFixed(2)}) set — now click Point B`;
+        _showHintBanner(`Cross-Section: Point A (${lat.toFixed(2)}, ${lon.toFixed(2)}) set — now click Point B`, '#f87171');
         renderOverlay();
       } else {
         const [lat1, lon1] = xsecStartLatLng;
@@ -1476,7 +1756,7 @@
 
   // Shared Byte-Capped LRU Frame Cache: key = `${varKey}|${levelIdx}|${idx}`
   const MAX_CACHE_ITEMS = 260;
-  const MAX_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB cap prevents WebView2 OOM on 1.4GB+ files
+  const MAX_CACHE_BYTES = 384 * 1024 * 1024;
   const frameCache = new Map();
   const inflightFetches = new Map();
   let cacheBytes = 0;
@@ -1637,34 +1917,59 @@
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, layer.cmapLUT);
   }
 
+  function _swapLayerTexSlots(layer, s1, s2) {
+    const t1 = layer[`tex${s1}`]; layer[`tex${s1}`] = layer[`tex${s2}`]; layer[`tex${s2}`] = t1;
+    const k1 = layer[`uploadedKey${s1}`]; layer[`uploadedKey${s1}`] = layer[`uploadedKey${s2}`]; layer[`uploadedKey${s2}`] = k1;
+    const u1 = layer[`isU16${s1}`]; layer[`isU16${s1}`] = layer[`isU16${s2}`]; layer[`isU16${s2}`] = u1;
+    const q1 = layer[`qRange${s1}`]; layer[`qRange${s1}`] = layer[`qRange${s2}`]; layer[`qRange${s2}`] = q1;
+  }
+
   function uploadLayerTex(layer, slot, entry) {
     if (!gl || !entry) return;
-    const upload = (unit, tex) => {
-      gl.activeTexture(unit);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      if (entry.isU16) {
-        const bytes = new Uint8Array(entry.arr.buffer, entry.arr.byteOffset, entry.arr.byteLength);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, entry.meta.width, entry.meta.height, 0, gl.RG, gl.UNSIGNED_BYTE, bytes);
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, entry.meta.width, entry.meta.height, 0, gl.RED, gl.FLOAT, entry.arr);
-      }
-    };
+    const curKey = layer[`uploadedKey${slot}`];
+    if (curKey === entry.key) return;
+
     if (slot === 'A') {
-      if (layer.uploadedKeyA === entry.key) return;
-      if (!layer.texA) layer.texA = makeDataTex();
-      upload(gl.TEXTURE0, layer.texA);
-      layer.uploadedKeyA = entry.key;
-      layer.isU16A = entry.isU16 ? 1 : 0;
-      layer.qRangeA = [entry.meta.frameMin, entry.meta.frameMax];
-    } else {
-      if (layer.uploadedKeyB === entry.key) return;
-      if (!layer.texB) layer.texB = makeDataTex();
-      upload(gl.TEXTURE2, layer.texB);
-      layer.uploadedKeyB = entry.key;
-      layer.isU16B = entry.isU16 ? 1 : 0;
-      layer.qRangeB = [entry.meta.frameMin, entry.meta.frameMax];
+      if (layer.uploadedKeyB === entry.key) { _swapLayerTexSlots(layer, 'A', 'B'); return; }
+      if (layer.uploadedKeyC === entry.key) { _swapLayerTexSlots(layer, 'A', 'C'); return; }
+    } else if (slot === 'B') {
+      if (layer.uploadedKeyC === entry.key) { _swapLayerTexSlots(layer, 'B', 'C'); return; }
+      if (layer.uploadedKeyA === entry.key) { _swapLayerTexSlots(layer, 'B', 'A'); return; }
+    } else if (slot === 'C') {
+      if (layer.uploadedKeyA === entry.key || layer.uploadedKeyB === entry.key) return;
     }
+
+    const unit = slot === 'A' ? gl.TEXTURE0 : (slot === 'B' ? gl.TEXTURE2 : gl.TEXTURE3);
+    let tex = layer[`tex${slot}`];
+    if (!tex) {
+      tex = makeDataTex();
+      layer[`tex${slot}`] = tex;
+    }
+    const w = entry.meta.width;
+    const h = entry.meta.height;
+    const spec = `${w}x${h}:${entry.isU16 ? 1 : 0}`;
+    gl.activeTexture(unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    if (entry.isU16) {
+      const bytes = new Uint8Array(entry.arr.buffer, entry.arr.byteOffset, entry.arr.byteLength);
+      if (tex._allocSpec === spec) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RG, gl.UNSIGNED_BYTE, bytes);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, w, h, 0, gl.RG, gl.UNSIGNED_BYTE, bytes);
+        tex._allocSpec = spec;
+      }
+    } else {
+      if (tex._allocSpec === spec) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.FLOAT, entry.arr);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, w, h, 0, gl.RED, gl.FLOAT, entry.arr);
+        tex._allocSpec = spec;
+      }
+    }
+    layer[`uploadedKey${slot}`] = entry.key;
+    layer[`isU16${slot}`] = entry.isU16 ? 1 : 0;
+    layer[`qRange${slot}`] = [entry.meta.frameMin, entry.meta.frameMax];
   }
 
   function parseUtcMs(label) {
@@ -1706,13 +2011,18 @@
     return layers.find(l => l.type === 'scalar' && l.visible && l.hasData) || null;
   }
 
+  let _lastCbKey = '';
   function drawColorbar() {
     const primary = getPrimaryScalarLayer();
     const cbHud = document.getElementById('colorbar-hud');
     if (!primary || !hudConfig.showColorbar || !primary.cmapLUT) {
       cbHud.style.display = 'none';
+      _lastCbKey = '';
       return;
     }
+    const cbKey = `${primary.id}|${primary.vmin}|${primary.vmax}|${primary.mode}|${primary.contourLevels}|${primary._stopsJson || ''}|${primary.customName || ''}|${primary.displayUnit || ''}|${primary.meta ? primary.meta.varName : ''}`;
+    if (cbKey === _lastCbKey && cbHud.style.display === 'block') return;
+    _lastCbKey = cbKey;
     cbHud.style.display = 'block';
     const cbCanvas = document.getElementById('colorbar-canvas');
     const ctx = cbCanvas.getContext('2d');
@@ -1745,6 +2055,14 @@
 
   function updateHUD() {
     const titleHud = document.getElementById('title-hud');
+    const cbHud = document.getElementById('colorbar-hud');
+    const wmHud = document.getElementById('watermark-hud');
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      if (titleHud.style.display !== 'none') titleHud.style.display = 'none';
+      if (cbHud.style.display !== 'none') cbHud.style.display = 'none';
+      if (wmHud.style.display !== 'none') wmHud.style.display = 'none';
+      return;
+    }
     const anyVisible = layers.some(l => l.visible && l.hasData);
     if (!anyVisible || !hudConfig.showTitle) {
       titleHud.style.display = 'none';
@@ -1789,6 +2107,7 @@
     if (overlayCanvas.width !== pw || overlayCanvas.height !== ph) {
       overlayCanvas.width = pw; overlayCanvas.height = ph;
       overlayCanvas.style.width = size.x + 'px'; overlayCanvas.style.height = size.y + 'px';
+      _lastLiveOvKey = '';
     }
     if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
   }
@@ -1946,12 +2265,141 @@
     ctx.restore();
   }
 
+  const _staticOvCanvas = document.createElement('canvas');
+  const _staticOvCtx = _staticOvCanvas.getContext('2d');
+  let _staticOvKey = '';
+  let _lastLiveOvKey = '';
+
+  function _computeStaticOverlayKey(W, H, dpr) {
+    let camKey = '';
+    if (projState.mode === 'mercator') {
+      const c = map.getCenter();
+      camKey = `m:${c.lat.toFixed(4)},${c.lng.toFixed(4)},${map.getZoom().toFixed(3)}`;
+    } else {
+      camKey = `${projState.mode}:${projState.centerLat.toFixed(3)},${projState.centerLon.toFixed(3)},${projState.scale.toFixed(4)}`;
+    }
+    const vbKey = `${vectorBorders.enabled ? 1 : 0}:${vectorBorders.showLabels ? 1 : 0}:${vectorBorders.color}:${vectorBorders.width}:${vectorBorders.coasts.length}:${vectorBorders.borders.length}`;
+    const lblKey = mapLabels.length ? mapLabels.map(l => `${l.id}:${l.lat}:${l.lon}:${l.text}:${l.color}`).join('|') : '0';
+    const rbKey = regionBounds ? regionBounds.join(',') : '';
+    return `${W}x${H}@${dpr}|${camKey}|${vbKey}|${lblKey}|${dataBoxOnly ? 1 : 0}|${rbKey}`;
+  }
+
+  function _hasDynamicOverlays() {
+    if (spaghettiState.enabled) return true;
+    if (getActiveTrajectories().length > 0) return true;
+    for (const layer of layers) {
+      if (!layer.visible || !layer.hasData) continue;
+      if (layer.type === 'wind') return true;
+      if (layer.type === 'scalar' && (layer.showContourLabels || layer.showHL)) return true;
+    }
+    return false;
+  }
+
+  function _drawStaticOverlayContent(ctx, W, H, isExportTarget) {
+    if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
+      drawVectorBorders(ctx, W, H);
+    }
+    for (const lbl of mapLabels) {
+      const pArr = projectLatLon(lbl.lat, lbl.lon, W, H);
+      if (!pArr) continue;
+      const pt = { x: pArr[0], y: pArr[1] };
+      if (pt.x < -80 || pt.x > W + 80 || pt.y < -40 || pt.y > H + 40) continue;
+
+      const fSize = Number(lbl.fontSize || 13);
+      ctx.font = `600 ${fSize}px "Segoe UI", sans-serif`;
+      const textW = ctx.measureText(lbl.text).width;
+      const padX = 7, padY = 4;
+      const boxW = textW + padX * 2;
+      const boxH = fSize + padY * 2;
+
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = lbl.color || '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      const bx = pt.x - boxW / 2;
+      const by = pt.y - boxH - 8;
+      ctx.fillStyle = 'rgba(15, 18, 25, 0.82)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, boxW, boxH, 5);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = lbl.color || '#ffffff';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(lbl.text, pt.x, by + boxH / 2 + 0.5);
+    }
+    if (dataBoxOnly && !isExportTarget) {
+      const r = getDataPixelRect(W, H);
+      if (r) {
+        ctx.fillStyle = _projBgColor();
+        ctx.beginPath();
+        ctx.rect(0, 0, W, H);
+        ctx.rect(r.x, r.y, r.w, r.h);
+        ctx.fill('evenodd');
+      }
+    }
+    if (regionBounds && !isExportTarget && projState.mode === 'mercator') {
+      const [n, s, w, e] = regionBounds;
+      const nw = map.latLngToContainerPoint([n, w]);
+      const se = map.latLngToContainerPoint([s, e]);
+      const rx = Math.min(nw.x, se.x), ry = Math.min(nw.y, se.y);
+      const rw = Math.abs(se.x - nw.x), rh = Math.abs(se.y - nw.y);
+      if (rw > 2 && rh > 2) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';
+        ctx.fillRect(rx, ry, rw, rh);
+      }
+    }
+  }
+
   function renderOverlay(targetCtx = null, cssW = null, cssH = null, mode = 'all') {
     const size = map.getSize();
     const dpr = targetCtx ? 1 : getEffectiveDpr();
     const W = cssW || size.x;
     const H = cssH || size.y;
     const ctx = targetCtx || overlayCtx;
+
+    if (!targetCtx && mode === 'all') {
+      const sKey = _computeStaticOverlayKey(W, H, dpr);
+      const hasDyn = _hasDynamicOverlays();
+      if (!hasDyn && _lastLiveOvKey === sKey) {
+        return;
+      }
+      if (_staticOvKey !== sKey) {
+        const pw = Math.max(1, Math.round(W * dpr));
+        const ph = Math.max(1, Math.round(H * dpr));
+        if (_staticOvCanvas.width !== pw || _staticOvCanvas.height !== ph) {
+          _staticOvCanvas.width = pw;
+          _staticOvCanvas.height = ph;
+        }
+        _staticOvCtx.setTransform(1, 0, 0, 1, 0, 0);
+        _staticOvCtx.clearRect(0, 0, pw, ph);
+        _staticOvCtx.scale(dpr, dpr);
+        _drawStaticOverlayContent(_staticOvCtx, W, H, false);
+        _staticOvKey = sKey;
+      }
+      if (!hasDyn) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        ctx.drawImage(_staticOvCanvas, 0, 0);
+        ctx.restore();
+        _lastLiveOvKey = sKey;
+        return;
+      }
+      _lastLiveOvKey = '';
+    }
 
     ctx.save();
     if (!targetCtx) {
@@ -2032,51 +2480,15 @@
     } // end dynamic overlays
 
     if (mode !== 'dynamic') {
-      // 1c. Crisp 60 FPS Vector Coastlines & Country Borders ALWAYS ON TOP of 100% solid data!
-      if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
-        drawVectorBorders(ctx, W, H);
+      if (!targetCtx && _staticOvCanvas.width > 0 && _staticOvCanvas.height > 0) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(_staticOvCanvas, 0, 0);
+        ctx.restore();
+      } else {
+        _drawStaticOverlayContent(ctx, W, H, Boolean(targetCtx));
       }
-
-    // 2. Draw all custom Map Labels / Pins (works on ALL projections!)
-    for (const lbl of mapLabels) {
-      const pArr = projectLatLon(lbl.lat, lbl.lon, W, H);
-      if (!pArr) continue;
-      const pt = { x: pArr[0], y: pArr[1] };
-      if (pt.x < -80 || pt.x > W + 80 || pt.y < -40 || pt.y > H + 40) continue;
-
-      const fSize = Number(lbl.fontSize || 13);
-      ctx.font = `600 ${fSize}px "Segoe UI", sans-serif`;
-      const textW = ctx.measureText(lbl.text).width;
-      const padX = 7, padY = 4;
-      const boxW = textW + padX * 2;
-      const boxH = fSize + padY * 2;
-
-      // Marker dot
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 3.8, 0, Math.PI * 2);
-      ctx.fillStyle = lbl.color || '#ffffff';
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.8)';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-
-      // Label pill above dot
-      const bx = pt.x - boxW / 2;
-      const by = pt.y - boxH - 8;
-      ctx.fillStyle = 'rgba(15, 18, 25, 0.82)';
-      ctx.beginPath();
-      ctx.roundRect(bx, by, boxW, boxH, 5);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.fillStyle = lbl.color || '#ffffff';
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'center';
-      ctx.fillText(lbl.text, pt.x, by + boxH / 2 + 0.5);
     }
-    } // end static overlays
 
     ctx.restore();
   }
@@ -2566,27 +2978,39 @@
   function prefetchAllLayers(fromIdx, count = 4, force = false) {
     if (numTimes <= 1) return;
     if (!force && fromIdx === lastPrefetchedIdx) return;
-    lastPrefetchedIdx = fromIdx;
 
     const isLargeGrid = lastFrameBytes > 4 * 1024 * 1024;
-    const ahead = isLargeGrid ? 2 : count;
-    const maxInflight = isLargeGrid ? 2 : 4;
+    const ahead = isLargeGrid ? 4 : count;
+    const maxInflight = isLargeGrid ? 6 : 8;
+    let throttled = false;
 
-    for (const layer of layers) {
-      if (!layer.visible) continue;
-      const lMax = Math.max(1, layer.numTimes || numTimes);
-      for (let k = 1; k <= ahead; k++) {
-        if (inflightFetches.size >= maxInflight) return;
+    for (let k = 1; k <= ahead; k++) {
+      for (const layer of layers) {
+        if (!layer.visible) continue;
+        const lMax = Math.max(1, layer.numTimes || numTimes);
         const idx = (fromIdx + k) % lMax;
         if (layer.type === 'scalar' && layer.varKey) {
+          const fk = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          if (frameCache.has(fk) || inflightFetches.has(fk)) continue;
+          if (inflightFetches.size >= maxInflight) { throttled = true; break; }
           fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
         } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
-          if (inflightFetches.size < maxInflight) {
+          const fku = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          if (!frameCache.has(fku) && !inflightFetches.has(fku)) {
+            if (inflightFetches.size >= maxInflight) { throttled = true; break; }
+            fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+          }
+          const fkv = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          if (!frameCache.has(fkv) && !inflightFetches.has(fkv)) {
+            if (inflightFetches.size >= maxInflight) { throttled = true; break; }
             fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
           }
         }
       }
+      if (throttled) break;
+    }
+    if (!throttled) {
+      lastPrefetchedIdx = fromIdx;
     }
   }
 
@@ -2655,6 +3079,9 @@
     prefetchAllLayers(idxA, 6);
     updateHUD();
     render();
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      window.MetPlotFigureBuilder.onTimeOrLayerChanged();
+    }
     return firstMeta;
   }
 
@@ -2681,8 +3108,39 @@
     playback.lastTs = nowMs;
 
     const maxIdx = numTimes - 1;
-    let nextT = currentT + dtSec * playback.stepsPerSec;
-    if (nextT >= maxIdx) nextT = nextT % maxIdx;
+    const loIdx = Math.max(0, Math.min(maxIdx, Number(playback.trimStart ?? 0)));
+    const hiIdx = (playback.trimEnd !== null && playback.trimEnd !== undefined)
+      ? Math.max(loIdx, Math.min(maxIdx, Number(playback.trimEnd)))
+      : maxIdx;
+    const loopMode = playback.loopMode || 'loop';
+    if (!playback.dir) playback.dir = 1;
+
+    let nextT = currentT + playback.dir * dtSec * playback.stepsPerSec;
+    let endedOnce = false;
+    if (hiIdx <= loIdx) {
+      nextT = loIdx;
+    } else if (loopMode === 'pingpong') {
+      if (nextT >= hiIdx) {
+        nextT = hiIdx;
+        playback.dir = -1;
+      } else if (nextT <= loIdx) {
+        nextT = loIdx;
+        playback.dir = 1;
+      }
+    } else if (loopMode === 'once') {
+      playback.dir = 1;
+      if (nextT >= hiIdx) {
+        nextT = hiIdx;
+        endedOnce = true;
+      } else if (nextT < loIdx) {
+        nextT = loIdx;
+      }
+    } else {
+      playback.dir = 1;
+      const span = hiIdx - loIdx;
+      if (nextT >= hiIdx) nextT = loIdx + ((nextT - loIdx) % span);
+      else if (nextT < loIdx) nextT = loIdx;
+    }
 
     const idxA = Math.floor(nextT);
     const idxB = Math.min(maxIdx, idxA + 1);
@@ -2733,6 +3191,13 @@
         layer.blend = blend; layer.meta = eA.meta; layer.hasData = true;
         uploadLayerTex(layer, 'A', eA);
         if (blend > 0.0005) uploadLayerTex(layer, 'B', eB);
+        if (blend >= 0.35 && lMax > 0) {
+          const nextIdx = (b + 1) <= lMax ? (b + 1) : 0;
+          const eC = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, nextIdx));
+          if (eC && layer.uploadedKeyC !== eC.key && layer.uploadedKeyA !== eC.key && layer.uploadedKeyB !== eC.key) {
+            uploadLayerTex(layer, 'C', eC);
+          }
+        }
         if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
         const uA = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a));
@@ -2751,16 +3216,44 @@
     if (spaghettiState.enabled) refreshSpaghetti(false);
     updateHUD();
     render();
-    notifyParentTime(nowMs, false);
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive() && playback._lastFbIdx !== idxA) {
+      playback._lastFbIdx = idxA;
+      window.MetPlotFigureBuilder.onTimeOrLayerChanged();
+    }
+    notifyParentTime(nowMs, endedOnce);
+    if (endedOnce) {
+      playback.playing = false;
+      if (playback.rafId) {
+        cancelAnimationFrame(playback.rafId);
+        playback.rafId = null;
+      }
+      window.parent.postMessage({ type: 'metplot_playback_ended', t: currentT }, '*');
+    }
   }
 
   function setPlayback(cfg) {
     if (cfg.stepsPerSec !== undefined) playback.stepsPerSec = Math.max(0.1, Number(cfg.stepsPerSec));
     if (cfg.smooth !== undefined) playback.smooth = Boolean(cfg.smooth);
     if (cfg.numTimes !== undefined) numTimes = Math.max(1, Number(cfg.numTimes));
+    if (cfg.loopMode !== undefined) {
+      playback.loopMode = String(cfg.loopMode || 'loop');
+      if (playback.loopMode !== 'pingpong') playback.dir = 1;
+    }
+    if (cfg.trimStart !== undefined) playback.trimStart = Math.max(0, Number(cfg.trimStart || 0));
+    if (cfg.trimEnd !== undefined) playback.trimEnd = (cfg.trimEnd === null ? null : Math.max(0, Number(cfg.trimEnd)));
     if (cfg.playing !== undefined) {
       const wantPlay = Boolean(cfg.playing);
       if (wantPlay && !playback.playing) {
+        const maxIdx = Math.max(0, numTimes - 1);
+        const loIdx = Math.max(0, Math.min(maxIdx, Number(playback.trimStart ?? 0)));
+        const hiIdx = (playback.trimEnd !== null && playback.trimEnd !== undefined)
+          ? Math.max(loIdx, Math.min(maxIdx, Number(playback.trimEnd)))
+          : maxIdx;
+        if ((playback.loopMode || 'loop') === 'once' && currentT >= hiIdx - 0.001) {
+          currentT = loIdx;
+        } else if (currentT < loIdx || currentT > hiIdx) {
+          currentT = loIdx;
+        }
         playback.playing = true;
         playback.lastTs = performance.now();
         prefetchAllLayers(Math.floor(currentT), 8);
@@ -2787,22 +3280,137 @@
     });
   }
 
-  function compositeFrameToBlob(includeHud) {
+  let dataBoxOnly = false;
+
+  function getBboxPixelRect(bbox, W, H) {
+    if (!Array.isArray(bbox) || bbox.length !== 4) return null;
+    const [top, bottom, left, right] = bbox;
+    if (projState.mode === 'mercator') {
+      const nw = map.latLngToContainerPoint([top, left]);
+      const se = map.latLngToContainerPoint([bottom, right]);
+      const x0 = Math.max(0, Math.round(Math.min(nw.x, se.x)));
+      const y0 = Math.max(0, Math.round(Math.min(nw.y, se.y)));
+      const x1 = Math.min(W, Math.round(Math.max(nw.x, se.x)));
+      const y1 = Math.min(H, Math.round(Math.max(nw.y, se.y)));
+      if (x1 - x0 < 8 || y1 - y0 < 8) return null;
+      return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    }
+    return null;
+  }
+
+  function getDataPixelRect(W, H) {
+    const first = layers.find(l => l.hasData && l.meta);
+    if (!first) return null;
+    const m = first.meta;
+    if (projState.mode === 'mercator') {
+      return getBboxPixelRect([m.latMax, m.latMin, m.lonMin, m.lonMax], W, H);
+    }
+    let minX = W, minY = H, maxX = 0, maxY = 0, any = false;
+    for (let i = 0; i <= 12; i++) {
+      const la = m.latMin + (m.latMax - m.latMin) * (i / 12);
+      for (let j = 0; j <= 12; j++) {
+        const lo = m.lonMin + (m.lonMax - m.lonMin) * (j / 12);
+        const p = projectLatLon(la, lo, W, H);
+        if (p) {
+          any = true;
+          if (p[0] < minX) minX = p[0];
+          if (p[0] > maxX) maxX = p[0];
+          if (p[1] < minY) minY = p[1];
+          if (p[1] > maxY) maxY = p[1];
+        }
+      }
+    }
+    if (!any) return null;
+    const x0 = Math.max(0, Math.floor(minX)), y0 = Math.max(0, Math.floor(minY));
+    const x1 = Math.min(W, Math.ceil(maxX)), y1 = Math.min(H, Math.ceil(maxY));
+    if (x1 - x0 < 8 || y1 - y0 < 8) return null;
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  function setDataBoxOnly(enabled) {
+    dataBoxOnly = Boolean(enabled);
+    const first = layers.find(l => l.hasData && l.meta);
+    if (dataBoxOnly && first && projState.mode === 'mercator') {
+      const m = first.meta;
+      const b = [[m.latMin, m.lonMin], [m.latMax, m.lonMax]];
+      map.fitBounds(b, { animate: false, padding: [0, 0] });
+      map.setMaxBounds(b);
+    } else if (!dataBoxOnly) {
+      map.setMaxBounds(null);
+    }
+    render();
+  }
+
+  let exportViewportSaved = null;
+
+  function setExportViewport(targetW, targetH) {
+    const W = Math.max(0, Math.round(Number(targetW || 0)));
+    const H = Math.max(0, Math.round(Number(targetH || 0)));
+    if (W < 64 || H < 64) return null;
+    const mapEl = document.getElementById('map');
+    const r = mapEl.getBoundingClientRect();
+    const curBounds = map.getBounds();
+    exportViewportSaved = {
+      styleW: mapEl.style.width,
+      styleH: mapEl.style.height,
+      stylePos: mapEl.style.position,
+      bounds: curBounds,
+      cW: canvas.width,
+      cH: canvas.height,
+      cStyleW: canvas.style.width,
+      cStyleH: canvas.style.height,
+      targetW: W,
+      targetH: H,
+    };
+    if (projState.mode === 'mercator') {
+      mapEl.style.position = 'fixed';
+      mapEl.style.width = W + 'px';
+      mapEl.style.height = H + 'px';
+      map.invalidateSize({ animate: false });
+      map.fitBounds(curBounds, { animate: false, padding: [0, 0] });
+    }
+    canvas.width = W;
+    canvas.height = H;
+    if (gl) gl.viewport(0, 0, W, H);
+    return { width: W, height: H };
+  }
+
+  function restoreExportViewport() {
+    if (!exportViewportSaved) return;
+    const s = exportViewportSaved;
+    exportViewportSaved = null;
+    const mapEl = document.getElementById('map');
+    mapEl.style.width = s.styleW;
+    mapEl.style.height = s.styleH;
+    mapEl.style.position = s.stylePos;
+    canvas.style.width = s.cStyleW;
+    canvas.style.height = s.cStyleH;
+    map.invalidateSize({ animate: false });
+    if (projState.mode === 'mercator' && s.bounds) {
+      map.fitBounds(s.bounds, { animate: false, padding: [0, 0] });
+    }
+    resizeCanvases();
+    render();
+  }
+
+  async function compositeFrameToBlob(includeHud, cropDataOnly = false, cropBbox = null) {
+    const fbActive = Boolean(window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive());
+    if (fbActive) {
+      await window.MetPlotFigureBuilder.evaluateLabelsNow();
+    }
     const mapEl = document.getElementById('map');
     const mapRect = mapEl.getBoundingClientRect();
-    const W = Math.max(2, Math.round(mapRect.width));
-    const H = Math.max(2, Math.round(mapRect.height));
-    const dockBottom = Boolean(includeHud && hudConfig.showColorbar && hudConfig.colorbarPos === 'dock-bottom');
-    const extraH = dockBottom ? 64 : 0;
+    const W = exportViewportSaved ? exportViewportSaved.targetW : Math.max(2, Math.round(mapRect.width));
+    const H = exportViewportSaved ? exportViewportSaved.targetH : Math.max(2, Math.round(mapRect.height));
     const isLight = (projState.theme === 'light' && projState.mode !== 'mercator');
 
     const off = document.createElement('canvas');
     off.width = W;
-    off.height = H + extraH;
+    off.height = H;
     const ctx = off.getContext('2d');
 
     ctx.fillStyle = _projBgColor();
-    ctx.fillRect(0, 0, W, H + extraH);
+    ctx.fillRect(0, 0, W, H);
 
     // 1. OSM tiles (Mercator mode only)
     if (projState.mode === 'mercator') {
@@ -2817,8 +3425,13 @@
       }
     }
 
-    // 2. All scalar/contour layers
-    render();
+    // 2. All scalar/contour layers (rendered at exact target W x H!)
+    if (exportViewportSaved && (canvas.width !== W || canvas.height !== H)) {
+      canvas.width = W;
+      canvas.height = H;
+      if (gl) gl.viewport(0, 0, W, H);
+    }
+    render(true);
     ctx.save();
     if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
       ctx.globalCompositeOperation = renderQuality.blendMode;
@@ -2826,96 +3439,150 @@
     ctx.drawImage(canvas, 0, 0, W, H);
     ctx.restore();
 
-    // 2b. Top Borders & City Labels Overlay Tiles (drawn ABOVE everything!)
-    const topTiles = document.querySelectorAll('#top-borders-map .leaflet-tile-pane img.leaflet-tile');
-    for (const img of topTiles) {
-      if (!img.complete || img.naturalWidth === 0) continue;
-      const r = img.getBoundingClientRect();
-      if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
-      try {
-        ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
-      } catch (e) {}
-    }
-
-    // 3. Wind vectors + custom map labels
+    // 3. Wind vectors + borders + custom map labels (drawn directly at crisp target W x H)
     renderOverlay(ctx, W, H);
 
-    // 4. Title & Colorbar HUD
-    if (includeHud) {
+    // 3b. Crop map+data to chosen box or data box BEFORE drawing HUD so Title/Colorbar stay inside!
+    let finalCanvas = off;
+    let outW = W, outH = H;
+    const cropRect = cropBbox ? getBboxPixelRect(cropBbox, W, H) : ((cropDataOnly || dataBoxOnly) ? getDataPixelRect(W, H) : null);
+    if (cropRect && cropRect.w >= 16 && cropRect.h >= 16) {
+      outW = Math.max(2, cropRect.w - (cropRect.w % 2));
+      outH = Math.max(2, cropRect.h - (cropRect.h % 2));
+      const c2 = document.createElement('canvas');
+      c2.width = outW;
+      c2.height = outH;
+      c2.getContext('2d').drawImage(off, cropRect.x, cropRect.y, outW, outH, 0, 0, outW, outH);
+      finalCanvas = c2;
+    }
+
+    const hudScale = Math.max(0.75, Math.min(1.6, outW / 1280));
+    const dockBottom = Boolean(includeHud && !fbActive && hudConfig.showColorbar && hudConfig.colorbarPos === 'dock-bottom');
+    const extraH = dockBottom ? Math.round(64 * hudScale) : 0;
+    if (extraH > 0) {
+      const c3 = document.createElement('canvas');
+      c3.width = outW;
+      c3.height = outH + extraH;
+      const c3ctx = c3.getContext('2d');
+      c3ctx.fillStyle = _projBgColor();
+      c3ctx.fillRect(0, 0, outW, outH + extraH);
+      c3ctx.drawImage(finalCanvas, 0, 0);
+      finalCanvas = c3;
+    }
+    const fctx = finalCanvas.getContext('2d');
+
+    if (includeHud && !fbActive) {
+      const pad = Math.round(14 * hudScale);
       if (hudConfig.showTitle) {
-        const titleText = document.getElementById('hud-var-title').textContent;
-        const subText = document.getElementById('hud-time-sub').textContent;
+        const titleText = document.getElementById('hud-var-title').textContent || '';
+        const subText = document.getElementById('hud-time-sub').textContent || '';
         if (titleText) {
-          ctx.font = 'bold 14px "Segoe UI", sans-serif';
-          const w1 = ctx.measureText(titleText).width;
-          ctx.font = '12px "Segoe UI", sans-serif';
-          const w2 = ctx.measureText(subText).width;
-          const boxW = Math.min(W - 32, Math.max(w1, w2) + 28);
-          const boxH = subText ? 48 : 32;
+          const f1 = Math.round(15 * hudScale);
+          const f2 = Math.round(12 * hudScale);
+          const maxBoxW = Math.max(160, outW - pad * 2);
+          const innerPad = Math.round(14 * hudScale);
 
-          ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.84)';
-          ctx.beginPath(); ctx.roundRect(14, 14, boxW, boxH, 8); ctx.fill();
-          ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; ctx.stroke();
+          const fitText = (txt, fontPx, bold) => {
+            fctx.font = `${bold ? 'bold ' : ''}${fontPx}px "Segoe UI", sans-serif`;
+            let s = txt;
+            const maxTW = maxBoxW - innerPad * 2;
+            while (s.length > 4 && fctx.measureText(s).width > maxTW) {
+              s = s.slice(0, -2) + '…';
+            }
+            return { text: s, w: fctx.measureText(s).width };
+          };
+          const t1 = fitText(titleText, f1, true);
+          const t2 = subText ? fitText(subText, f2, false) : { text: '', w: 0 };
+          const boxW = Math.min(maxBoxW, Math.max(t1.w, t2.w) + innerPad * 2);
+          const boxH = t2.text ? Math.round(52 * hudScale) : Math.round(34 * hudScale);
 
-          ctx.fillStyle = isLight ? '#0f172a' : '#f3f4f6'; ctx.font = 'bold 14px "Segoe UI", sans-serif';
-          ctx.fillText(titleText, 26, 33);
-          if (subText) {
-            ctx.fillStyle = isLight ? '#475569' : '#cbd5e1'; ctx.font = '12px "Segoe UI", sans-serif';
-            ctx.fillText(subText, 26, 51);
+          fctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.84)';
+          fctx.beginPath(); fctx.roundRect(pad, pad, boxW, boxH, 8); fctx.fill();
+          fctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; fctx.stroke();
+
+          fctx.fillStyle = isLight ? '#0f172a' : '#f3f4f6';
+          fctx.font = `bold ${f1}px "Segoe UI", sans-serif`;
+          fctx.fillText(t1.text, pad + innerPad, pad + Math.round(21 * hudScale));
+          if (t2.text) {
+            fctx.fillStyle = isLight ? '#475569' : '#cbd5e1';
+            fctx.font = `${f2}px "Segoe UI", sans-serif`;
+            fctx.fillText(t2.text, pad + innerPad, pad + Math.round(41 * hudScale));
           }
         }
       }
 
+      if (hudConfig.watermark && hudConfig.watermark.trim()) {
+        fctx.font = `bold ${Math.round(12 * hudScale)}px "Segoe UI", sans-serif`;
+        fctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.65)' : 'rgba(255, 255, 255, 0.72)';
+        fctx.fillText(hudConfig.watermark.trim(), pad, outH - Math.round(14 * hudScale));
+      }
+
       const primary = getPrimaryScalarLayer();
       if (primary && hudConfig.showColorbar) {
-        const cbW = 284, cbH = 54;
-        let cbX = W - cbW - 14, cbY = H - cbH - 14;
+        const barW = Math.min(Math.round(280 * hudScale), Math.max(150, outW - pad * 4));
+        const cbW = barW + Math.round(24 * hudScale);
+        const cbH = Math.round(56 * hudScale);
+        let cbX = outW - cbW - pad, cbY = outH - cbH - pad;
         if (hudConfig.colorbarPos === 'dock-bottom') {
-          cbX = Math.round((W - cbW) / 2);
-          cbY = H + 5;
+          cbX = Math.round((outW - cbW) / 2);
+          cbY = outH + Math.round(5 * hudScale);
         } else if (hudConfig.colorbarPos === 'bottom-center') {
-          cbX = Math.round((W - cbW) / 2);
-          cbY = H - cbH - 14;
+          cbX = Math.round((outW - cbW) / 2);
+          cbY = outH - cbH - pad;
         } else if (hudConfig.colorbarPos === 'top-right') {
-          cbX = W - cbW - 14;
-          cbY = 14;
+          cbX = outW - cbW - pad;
+          cbY = pad;
         }
         if (!dockBottom) {
-          ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.86)';
-          ctx.beginPath(); ctx.roundRect(cbX, cbY, cbW, cbH, 8); ctx.fill();
-          ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; ctx.stroke();
+          fctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.86)';
+          fctx.beginPath(); fctx.roundRect(cbX, cbY, cbW, cbH, 8); fctx.fill();
+          fctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; fctx.stroke();
         }
 
         const cbTitle = document.getElementById('colorbar-title').textContent;
-        ctx.fillStyle = isLight ? '#0f172a' : '#cbd5e1'; ctx.font = '11px "Segoe UI", sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText(cbTitle, cbX + cbW / 2, cbY + 14);
+        fctx.fillStyle = isLight ? '#0f172a' : '#cbd5e1';
+        fctx.font = `${Math.round(11 * hudScale)}px "Segoe UI", sans-serif`;
+        fctx.textAlign = 'center';
+        fctx.fillText(cbTitle, cbX + cbW / 2, cbY + Math.round(15 * hudScale));
 
-        ctx.drawImage(document.getElementById('colorbar-canvas'), cbX + 12, cbY + 20, 260, 14);
+        const barX = cbX + Math.round(12 * hudScale);
+        const barY = cbY + Math.round(21 * hudScale);
+        const barH = Math.round(14 * hudScale);
+        fctx.drawImage(document.getElementById('colorbar-canvas'), barX, barY, barW, barH);
 
-        ctx.fillStyle = isLight ? '#334155' : '#e2e8f0'; ctx.font = '10px "Segoe UI", sans-serif';
+        fctx.fillStyle = isLight ? '#334155' : '#e2e8f0';
+        fctx.font = `${Math.round(10.5 * hudScale)}px "Segoe UI", sans-serif`;
         const span = primary.vmax - primary.vmin;
         for (let i = 0; i < 5; i++) {
-          const tx = cbX + 12 + (260 * i) / 4;
-          ctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
-          ctx.fillText(formatNum(primary.vmin + span * (i / 4)), tx, cbY + 46);
+          const tx = barX + (barW * i) / 4;
+          fctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
+          fctx.fillText(formatNum(primary.vmin + span * (i / 4)), tx, cbY + Math.round(48 * hudScale));
         }
-        ctx.textAlign = 'left';
+        fctx.textAlign = 'left';
       }
     }
 
-    return new Promise((resolve) => off.toBlob(resolve, 'image/png'));
+    if (fbActive) {
+      finalCanvas = window.MetPlotFigureBuilder.compositeFigureCanvas(finalCanvas, false);
+    }
+
+    return new Promise((resolve) => finalCanvas.toBlob(resolve, 'image/png'));
   }
 
   async function runExport(opts) {
     setPlayback({ playing: false });
     if (regionRect) { map.removeLayer(regionRect); regionRect = null; }
 
+    if (opts.exportWidth && opts.exportHeight) {
+      setExportViewport(opts.exportWidth, opts.exportHeight);
+    }
+
     if (opts.bbox && opts.bbox.length === 4) {
       const [top, bottom, left, right] = opts.bbox;
       map.fitBounds([[bottom, left], [top, right]], { animate: false, padding: [0, 0] });
       await waitForTiles(3000);
     } else {
-      await waitForTiles(1200);
+      await waitForTiles(1400);
     }
 
     const subframes = Math.max(1, Math.round(opts.subframes || 1));
@@ -2931,7 +3598,7 @@
           if (trajFollowCam && projState.mode === 'mercator') {
             await waitForTiles(450);
           }
-          const blob = await compositeFrameToBlob(opts.includeHud);
+          const blob = await compositeFrameToBlob(opts.includeHud, Boolean(opts.cropDataOnly), opts.bbox || null);
           const resp = await fetch(
             `/api/plot/export/frame?sid=${encodeURIComponent(opts.sessionId)}&idx=${frameNum}`,
             { method: 'POST', body: blob }
@@ -2942,6 +3609,7 @@
       }
     } finally {
       playback.smooth = prevSmooth;
+      restoreExportViewport();
     }
     return frameNum;
   }
@@ -3141,6 +3809,9 @@
         ctx.fillText(formatNum(primary.vmin + span * (i / 4)), cbX + cbW * (i / 4), cbY + 30);
       }
       ctx.textAlign = 'left';
+    }
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      return window.MetPlotFigureBuilder.compositeFigureCanvas(out, true);
     }
     return out;
   }
@@ -3527,6 +4198,7 @@
         if (!keptIds.has(old.id) && gl) {
           if (old.texA) gl.deleteTexture(old.texA);
           if (old.texB) gl.deleteTexture(old.texB);
+          if (old.texC) gl.deleteTexture(old.texC);
           if (old.cmapTex) gl.deleteTexture(old.cmapTex);
         }
       }
@@ -3545,6 +4217,9 @@
         uploadLayerCmap(layer);
       }
       updateHUD();
+      if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+        window.MetPlotFigureBuilder.renderAllWidgets();
+      }
       render();
       if (panelGridActive) {
         renderPanelGridPass(currentT);
@@ -3554,6 +4229,9 @@
     setActiveLayer(layerId) {
       activeLayerId = layerId;
       updateHUD();
+      if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+        window.MetPlotFigureBuilder.onTimeOrLayerChanged();
+      }
     },
 
     loadTime(tFloat, fitBounds = false) {
@@ -3641,16 +4319,12 @@
       pendingLabelText = text || 'Label';
       pendingLabelColor = color || '#ffffff';
       const mapEl = document.getElementById('map');
-      const hint = document.getElementById('hint-hud');
       if (labelPlaceMode) {
         mapEl.classList.add('label-place-cursor');
-        hint.textContent = `Click map to place label: "${pendingLabelText}"`;
-        hint.style.color = '#f87171';
-        hint.style.display = 'block';
+        _showHintBanner(`Place Label: Click map to drop "${pendingLabelText}"`, '#f87171');
       } else {
         mapEl.classList.remove('label-place-cursor');
-        hint.textContent = '';
-        hint.style.display = 'none';
+        _hideHintBanner();
       }
     },
 
@@ -3674,7 +4348,10 @@
       const m = first.meta;
       map.fitBounds([[m.latMin, m.lonMin], [m.latMax, m.lonMax]], { padding: [24, 24] });
     },
+    setDataBoxOnly,
     runExport,
+    setExportViewport,
+    restoreExportViewport,
     compositeFrameToBlob,
     renderPanelGrid,
     closePanelGrid,
@@ -3682,7 +4359,98 @@
     exportPanelGridVideo,
     setAnalysisPickMode,
     clearAnalysisGraphics,
+    setFigureMode(active, editMode, layout) {
+      if (!window.MetPlotFigureBuilder) return;
+      window.MetPlotFigureBuilder.setMode(active, editMode, layout);
+      updateHUD();
+      render();
+    },
+    setFigureEditMode(editMode) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.setEditMode(editMode);
+    },
+    setFigureLayout(layout) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.setLayout(layout);
+    },
+    updateFigureConfig(patch) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.updateFigureConfig(patch);
+    },
+    addFigureWidget(type) {
+      return window.MetPlotFigureBuilder ? window.MetPlotFigureBuilder.addWidget(type) : null;
+    },
+    updateFigureWidget(widgetId, patch) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.updateWidget(widgetId, patch);
+    },
+    deleteFigureWidget(widgetId) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.deleteWidget(widgetId);
+    },
+    selectFigureWidget(widgetId) {
+      if (window.MetPlotFigureBuilder) window.MetPlotFigureBuilder.selectWidget(widgetId);
+    },
   };
+
+  if (window.MetPlotFigureBuilder) {
+    window.MetPlotFigureBuilder.init({
+      getLayers: () => layers,
+      getPrimaryScalarLayer: () => getPrimaryScalarLayer(),
+      getViewportBbox: () => {
+        if (projState.mode === 'mercator') {
+          const b = map.getBounds();
+          return [
+            Number(b.getNorth().toFixed(4)),
+            Number(b.getSouth().toFixed(4)),
+            Number(b.getWest().toFixed(4)),
+            Number(b.getEast().toFixed(4)),
+          ];
+        }
+        return [90, -90, -180, 180];
+      },
+      getMetersPerPixel: () => {
+        if (projState.mode !== 'mercator') return 10000;
+        const c = map.getCenter();
+        const z = map.getZoom();
+        return 156543.03392 * Math.cos((c.lat * Math.PI) / 180) / Math.pow(2, z);
+      },
+      projectGeoToAxesXY: (lat, lon, W, H) => {
+        const size = map.getSize();
+        const aw = W || size.x;
+        const ah = H || size.y;
+        const pt = projectLatLon(lat, lon, aw, ah);
+        return pt ? { x: pt[0], y: pt[1] } : null;
+      },
+      unprojectAxesXY: (x, y) => {
+        const size = map.getSize();
+        const ll = unprojectXY(x, y, size.x, size.y);
+        return ll ? { lat: ll[0], lon: ll[1] } : null;
+      },
+      onAxesResize: () => {
+        map.invalidateSize({ animate: false });
+        resizeCanvases();
+        render();
+      },
+      getEvalContext: () => {
+        const primary = getPrimaryScalarLayer() || layers.find(l => l.visible) || layers[0];
+        const b = projState.mode === 'mercator' ? map.getBounds() : null;
+        return {
+          activeVarKey: primary ? (primary.varKey || primary.uVarKey || null) : null,
+          timeIdx: Math.round(currentT || 0),
+          levelIdx: primary ? (primary.levelIdx || 0) : 0,
+          dimIndices: primary ? (primary.dimIndices || {}) : {},
+          bbox: b ? [b.getNorth(), b.getSouth(), b.getWest(), b.getEast()] : null,
+          metaContext: {
+            var: primary ? (primary.customName || (primary.meta && primary.meta.varName) || primary.varKey || '') : '',
+            units: primary ? (primary.displayUnit || (primary.meta && primary.meta.units) || '') : '',
+            valid_time: currentTimeLabel || '',
+            num_steps: numTimes || 1,
+          },
+        };
+      },
+    });
+    map.on('moveend zoomend', () => {
+      if (window.MetPlotFigureBuilder.isActive()) {
+        window.MetPlotFigureBuilder.onMapMoved();
+      }
+    });
+  }
 })();
 </script>
 </body>

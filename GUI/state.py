@@ -10,6 +10,7 @@ import requests
 import webview
 from nicegui import app, ui
 
+from figure_builder import FigureLayoutStore, LabelFormulaEngine
 from plotting_backend import DatasetManager, ExportSessionManager, GridWebSocketServer
 from presets_and_formulas import PresetStore
 
@@ -29,14 +30,32 @@ except Exception as exc:
 dataset_mgr = DatasetManager()
 export_mgr = ExportSessionManager()
 preset_store = PresetStore()
+figure_layout_store = FigureLayoutStore(preset_store)
+label_formula_engine = LabelFormulaEngine()
 grid_ws_server = GridWebSocketServer(dataset_mgr)
 grid_ws_server.start()
-custom_colormaps: dict[str, dict] = {}
+custom_colormaps: dict[str, dict] = dict(preset_store.custom_colormaps)
 
 
 class PlotAppState:
+    """Cross-navigation handoff state for the /plot page."""
+
     def __init__(self) -> None:
         self.pending_file: str | None = None
+        self.pending_project: str | None = None
+        self.restore_recent_session: bool = False
+        self.saved_session: dict | None = None
+        self.active_snapshot_fn = None
+
+
+class DownloadAppState:
+    def __init__(self) -> None:
+        self.model: str | None = None
+        self.coords: dict[str, float | None] = {}
+        self.selected_vars: list[str] = []
+        self.selected_levels: list[str] = []
+        self.bundle: str | None = None
+        self.uids: list[str] = []
 
 
 class AppState:
@@ -47,11 +66,14 @@ class AppState:
 
 
 plot_app_state = PlotAppState()
+download_app_state = DownloadAppState()
 state = AppState()
 
 
-def open_in_plotter(file_path: str) -> None:
+def open_in_plotter(file_path: str, restore_session: bool = False) -> None:
+    """Queue a weather dataset path for /plot and navigate there."""
     plot_app_state.pending_file = os.path.abspath(file_path)
+    plot_app_state.restore_recent_session = bool(restore_session)
     ui.navigate.to("/plot")
 
 

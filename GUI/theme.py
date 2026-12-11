@@ -1,0 +1,43 @@
+"""Application-wide visual themes for the NiceGUI shell and plotter chrome."""
+
+THEMES = {
+    "Dark": {"bg": "#09090b", "surface": "#18181b", "surface2": "#27272a", "border": "#3f3f46", "text": "#f4f4f5", "muted": "#a1a1aa", "accent": "#f87171"},
+    "Light": {"bg": "#f1f5f9", "surface": "#ffffff", "surface2": "#e2e8f0", "border": "#cbd5e1", "text": "#0f172a", "muted": "#475569", "accent": "#dc2626"},
+    "Ocean Blue": {"bg": "#071827", "surface": "#0d263a", "surface2": "#153b55", "border": "#28536d", "text": "#e6f6ff", "muted": "#9bbdd0", "accent": "#38bdf8"},
+    "Violet": {"bg": "#160f24", "surface": "#241832", "surface2": "#38254d", "border": "#59406f", "text": "#f5edff", "muted": "#c2add8", "accent": "#c084fc"},
+    "Forest Green": {"bg": "#0b1711", "surface": "#14251a", "surface2": "#203a29", "border": "#365642", "text": "#eef8ef", "muted": "#a9c4ae", "accent": "#4ade80"},
+    "Sunset": {"bg": "#21120f", "surface": "#321b16", "surface2": "#4c2820", "border": "#754438", "text": "#fff3e9", "muted": "#d8b4a6", "accent": "#fb923c"},
+}
+
+
+def normalize_theme(name: str | None) -> str:
+    """Return a supported theme name, falling back to Dark for unknown values."""
+    return name if name in THEMES else "Dark"
+
+
+def theme_css(name: str | None) -> str:
+    """Build theme overrides for application controls while leaving plotted data untouched."""
+    t = THEMES[normalize_theme(name)]
+    return f"""
+      :root {{ --mp-bg: {t['bg']}; --mp-surface: {t['surface']}; --mp-surface-2: {t['surface2']}; --mp-border: {t['border']}; --mp-text: {t['text']}; --mp-muted: {t['muted']}; --mp-accent: {t['accent']}; color-scheme: {'light' if normalize_theme(name) == 'Light' else 'dark'}; }}
+      html, body, .q-page {{ background: var(--mp-bg) !important; color: var(--mp-text) !important; }}
+      .q-card, .q-dialog .q-card, .q-menu, .q-tooltip {{ background: var(--mp-surface) !important; color: var(--mp-text) !important; border-color: var(--mp-border) !important; }}
+      .q-btn.mp-theme-preview {{ background: var(--mp-preview-surface) !important; color: var(--mp-preview-text) !important; border-color: var(--mp-preview-border) !important; text-align: left; }}
+      .mp-theme-preview .q-btn__content {{ width: 100%; }}
+      .q-btn.mp-theme-selected {{ outline: 2px solid var(--mp-accent); outline-offset: 2px; }}
+      .q-field__control, .q-field--outlined .q-field__control:before {{ border-color: var(--mp-border) !important; }}
+      .q-field__control, .q-field__native, .q-field__input, .q-field__label, .q-checkbox__label, .q-radio__label, .q-toggle__label, .q-tab, .q-item {{ color: var(--mp-text) !important; }}
+      .q-field__control {{ background: color-mix(in srgb, var(--mp-surface-2) 58%, transparent) !important; }}
+      .q-tab-panels, .q-tab-panel {{ background: transparent !important; color: var(--mp-text) !important; }}
+      .q-tab--active, .q-tabs__indicator {{ color: var(--mp-accent) !important; }}
+      .mp-navbar {{ background: color-mix(in srgb, var(--mp-surface) 96%, transparent) !important; border-color: var(--mp-border) !important; color: var(--mp-text) !important; }}
+      .mp-nav-link {{ color: var(--mp-muted) !important; }}
+      .mp-nav-link[style*="color: #f87171"] {{ color: var(--mp-accent) !important; background: color-mix(in srgb, var(--mp-accent) 16%, transparent) !important; border-color: color-mix(in srgb, var(--mp-accent) 42%, transparent) !important; }}
+      .mp-nav-link:hover {{ background: color-mix(in srgb, var(--mp-accent) 16%, transparent) !important; color: var(--mp-text) !important; }}
+      [style*="color: #f8fafc"], [style*="color: #f3f4f6"], [style*="color: #e2e8f0"], [style*="color: #cbd5e1"], [style*="color: #94a3b8"], [style*="color: #71717a"] {{ color: var(--mp-text) !important; }}
+      [style*="background: #18181b"], [style*="background-color: #18181b"], [style*="background: #1f1f23"], [style*="background-color: #1f1f23"], [style*="background: #27272a"], [style*="background-color: #27272a"], [style*="background: #0b1120"], [style*="background-color: #0b1120"], [style*="background: #0f172a"], [style*="background-color: #0f172a"], [style*="background: #1e293b"], [style*="background-color: #1e293b"], [style*="background: #334155"], [style*="background-color: #334155"], [style*="background: #060b16"], [style*="background-color: #060b16"] {{ background: var(--mp-surface) !important; border-color: var(--mp-border) !important; }}
+      #map {{ background: var(--mp-bg) !important; }}
+      #title-hud, #hover-hud, #colorbar-hud, #hint-hud, #panel-grid-overlay, #panel-grid-header, .plot-theme-panel {{ background: var(--mp-surface) !important; color: var(--mp-text) !important; border-color: var(--mp-border) !important; }}
+      #title-hud .time-sub, #colorbar-title, #colorbar-ticks {{ color: var(--mp-muted) !important; }}
+      #panel-grid-title {{ color: var(--mp-text) !important; }}
+    """

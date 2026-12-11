@@ -53,24 +53,44 @@ async def open_formula_dialog(ctx: SimpleNamespace) -> None:
         ui.notify("Load a NetCDF or GRIB file first.", type="warning")
         return
 
-    var_hints = []
+    var_entries: list[tuple[str, str, str]] = []
     for v in ps.meta["variables"]:
+        fname = v.get("formula_name") or v["var_name"]
         dims = []
         if len(v.get("times") or []) > 1:
             dims.append(f"time({len(v['times'])})")
         for ed in v.get("extra_dims") or []:
             dims.append(f"{ed['dim']}({len(ed['values'])})")
         dim_s = f" [{', '.join(dims)}]" if dims else ""
-        var_hints.append(f"{v['var_name']}{dim_s}")
+        var_entries.append((fname, f"{fname}{dim_s}", v.get("label") or fname))
     uid_hints = ", ".join(sorted(preset_store.unified_ids.keys()))
 
-    with ui.dialog() as fdlg, ui.card().style("padding: 20px; width: 580px; max-width: 95vw;"):
+    with ui.dialog() as fdlg, ui.card().style("padding: 20px; width: 600px; max-width: 95vw;"):
         ui.label("Formula Builder & Saved Presets").style("font-size: 18px; font-weight: 700;")
-        ui.label(f"Loaded vars: {', '.join(var_hints)}").style("font-size: 11px; color: #38bdf8; word-break: break-word;")
-        ui.label(f"Unified IDs available in formulas: {uid_hints}").style("font-size: 11px; color: #a1a1aa; word-break: break-word;")
+
+        def _insert_token(token: str) -> None:
+            cur = f_expr_in.value or ""
+            sep = " " if cur and not cur[-1].isspace() and cur[-1] not in "(+-*/,[" else ""
+            f_expr_in.set_value(f"{cur}{sep}{token}")
+
+        ui.label("Click a variable to insert into formula:").style("font-size: 11px; color: #94a3b8; margin-top: 2px;")
+        with ui.row().classes("w-full flex-wrap gap-1").style(
+            "max-height: 110px; overflow-y: auto; padding: 6px; background: #18181b; "
+            "border: 1px solid #27272a; border-radius: 6px;"
+        ):
+            for fname, chip_lbl, full_lbl in var_entries:
+                ui.button(
+                    chip_lbl,
+                    on_click=lambda fn=fname: _insert_token(fn),
+                    color="#27272a",
+                ).props("dense no-caps size=sm").style(
+                    "font-family: monospace; font-size: 11px; color: #38bdf8; padding: 2px 8px;"
+                ).tooltip(full_lbl)
+
+        ui.label(f"Unified IDs available in formulas: {uid_hints}").style("font-size: 11px; color: #a1a1aa; word-break: break-word; margin-top: 4px;")
         ui.label(
-            "Functions: sqrt, log10, exp, abs, clip, where, sum(x, dim='time'), mean(x, dim='number'), "
-            "std, min, max, percentile(x, 90, dim='number'), prob(x > 10, dim='number'), diff(x, dim='time'), cumsum, sel, isel"
+            "Functions: sqrt, log10, exp, abs, clip, where, sum/mean/std/min/max, percentile, prob, diff, cumsum, sel, isel, "
+            "period_mean(x, '14d', start='0d', end='2d'), period_sum/max/min/std, time_slice(x, start='1d', end='3d'), rolling_mean(x, '24h')"
         ).style("font-size: 10px; color: #94a3b8; margin-bottom: 6px;")
 
         def _preset_names():
@@ -118,6 +138,12 @@ async def open_formula_dialog(ctx: SimpleNamespace) -> None:
             f_preset_sel.set_value(nm)
             ui.notify(f"Saved formula preset '{nm}'.", type="positive")
 
+        prog_box = ui.column().classes("w-full gap-1 mt-2")
+        with prog_box:
+            prog_lbl = ui.label("").style("font-size: 11px; color: #38bdf8; font-weight: 600;")
+            prog_bar = ui.linear_progress(value=0.0, show_value=False, color="red-5").props("instant-feedback rounded")
+        prog_box.set_visibility(False)
+
         async def _eval_and_add():
             nm = (f_name_in.value or "").strip()
             ex = (f_expr_in.value or "").strip()
@@ -125,10 +151,34 @@ async def open_formula_dialog(ctx: SimpleNamespace) -> None:
             if not nm or not ex:
                 ui.notify("Enter both a Name and Expression.", type="warning")
                 return
+            prog_state = {"done": 0, "total": 0, "dim": ""}
+
+            def _on_progress(done: int, total: int, dim_name: str) -> None:
+                prog_state["done"] = int(done)
+                prog_state["total"] = int(total)
+                prog_state["dim"] = str(dim_name)
+
+            def _poll_progress() -> None:
+                tot = prog_state["total"]
+                dn = prog_state["done"]
+                dm = prog_state["dim"]
+                if tot > 0:
+                    frac = max(0.0, min(1.0, dn / tot))
+                    pct = int(round(frac * 100))
+                    msg = f"Processing {dm} {dn} / {tot} ({pct}%)"
+                    prog_lbl.set_text(msg)
+                    prog_bar.set_value(frac)
+                    ctx.set_busy(f"{nm}: {dm} {dn}/{tot} ({pct}%)")
+
+            eval_btn.disable()
+            prog_lbl.set_text(f"Evaluating '{nm}'...")
+            prog_bar.set_value(0.0)
+            prog_box.set_visibility(True)
             ctx.set_busy(f"Evaluating formula '{nm}'...")
+            prog_timer = ui.timer(0.15, _poll_progress)
             try:
                 new_key, new_meta = await run_nc.io_bound(
-                    dataset_mgr.add_formula_variable, nm, ex, un, preset_store
+                    dataset_mgr.add_formula_variable, nm, ex, un, preset_store, _on_progress
                 )
                 ps.meta = new_meta
                 ctx.refresh_var_dropdowns()
@@ -148,13 +198,16 @@ async def open_formula_dialog(ctx: SimpleNamespace) -> None:
             except Exception as exc:
                 ui.notify(f"Formula error: {exc}", type="negative")
             finally:
+                prog_timer.cancel()
+                prog_box.set_visibility(False)
+                eval_btn.enable()
                 ctx.set_busy(None)
 
         with ui.row().classes("w-full justify-between items-center mt-3"):
             ui.button("Save as Preset", icon="bookmark_add", on_click=_save_f_preset, color="#27272a").props("dense")
             with ui.row().classes("gap-2"):
                 ui.button("Cancel", on_click=fdlg.close, color="#3f3f46").props("dense")
-                ui.button("Evaluate & Add Layer", icon="functions", on_click=_eval_and_add, color="#ef4444").props("dense")
+                eval_btn = ui.button("Evaluate & Add Layer", icon="functions", on_click=_eval_and_add, color="#ef4444").props("dense")
     fdlg.open()
 
 
@@ -223,6 +276,17 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
         ).style("font-size: 12px; color: #94a3b8; margin-bottom: 8px;")
 
         fmt_select = ui.select(label="Output Format", options={"mp4": "MP4 Video (.mp4)", "gif": "Animated GIF (.gif)"}, value="mp4").classes("w-full")
+        res_select = ui.select(
+            label="Output Resolution (Device-Independent)",
+            options={
+                "1920x1080": "1080p Full HD (1920×1080) — Recommended",
+                "1280x720": "720p HD (1280×720)",
+                "2560x1440": "1440p 2K QHD (2560×1440)",
+                "1600x1000": "Publication 16:10 (1600×1000)",
+                "window": "Current Window Size",
+            },
+            value="1920x1080",
+        ).classes("w-full")
         region_mode = ui.select(
             label="Region",
             options={
@@ -253,6 +317,7 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
             fps_in = ui.number(label="Output FPS", value=24 if ps.smooth_interp else 6, min=1, max=60, step=1).classes("w-28")
 
         include_hud_cb = ui.checkbox("Include Title, Timestamp & Colorbar HUD", value=True)
+        crop_data_cb = ui.checkbox("Crop Export to Data Box Only (no empty map margins)", value=False)
         exp_progress = ui.linear_progress(value=0).classes("w-full")
         exp_progress.set_visibility(False)
         exp_status = ui.label("").style("font-size: 12px; color: #cbd5e1;")
@@ -289,8 +354,20 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
             exp_status.set_text(f"Rendering {total_frames} multi-layer frames...")
 
             sid = export_mgr.start(out_path, fmt=fmt, fps=fps_val)
+            res_val = res_select.value or "1920x1080"
+            exp_w, exp_h = (0, 0) if res_val == "window" else tuple(int(x) for x in res_val.split("x"))
             try:
-                opts = {"sessionId": sid, "startIdx": s_idx, "endIdx": e_idx, "includeHud": bool(include_hud_cb.value), "bbox": bbox, "subframes": subf}
+                opts = {
+                    "sessionId": sid,
+                    "startIdx": s_idx,
+                    "endIdx": e_idx,
+                    "includeHud": bool(include_hud_cb.value),
+                    "cropDataOnly": bool(crop_data_cb.value),
+                    "bbox": bbox,
+                    "subframes": subf,
+                    "exportWidth": exp_w,
+                    "exportHeight": exp_h,
+                }
                 timeout_sec = max(90.0, total_frames * 1.4 * ctx.mv_count())
                 if ctx.mv_count() > 1:
                     bg_hex = "#f8fafc" if ctx.mv_ui_state.theme == "light" else "#060b16"
@@ -321,77 +398,240 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
 
 async def open_trajectory_dialog(ctx: SimpleNamespace) -> None:
     ps = ctx.ps
-    if not ps.meta or not ps.meta.get("variables"):
-        ui.notify("Load a dataset with U and V wind components first.", type="warning")
-        return
-    v_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
+    has_data = bool(ps.meta and ps.meta.get("variables"))
+    vars_list = ps.meta["variables"] if has_data else []
+    v_opts = {v["key"]: v["label"] for v in vars_list}
     keys = list(v_opts.keys())
-    auto_u = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("u", "u10", "u100", "ugrd", "u_10m")), keys[0])
-    auto_v = next((v["key"] for v in ps.meta["variables"] if v["var_name"].lower() in ("v", "v10", "v100", "vgrd", "v_10m")), keys[min(1, len(keys) - 1)])
 
-    with ui.dialog() as tdlg, ui.card().style("min-width: 440px; max-width: 520px; padding: 18px;"):
-        ui.label("Air Parcel Trajectory Follower (RK4)").style("font-size: 16px; font-weight: 700;")
+    def _has_multi_level(v: dict) -> bool:
+        return any(len(ed.get("values") or []) >= 2 for ed in (v.get("extra_dims") or []))
+
+    def _find_var(names: tuple[str, ...], prefer_multi: bool = True, fallback: str | None = None) -> str | None:
+        if prefer_multi:
+            hit = next((v["key"] for v in vars_list if v["var_name"].lower() in names and _has_multi_level(v)), None)
+            if hit:
+                return hit
+        hit = next((v["key"] for v in vars_list if v["var_name"].lower() in names), None)
+        return hit if hit is not None else fallback
+
+    auto_u = _find_var(("u", "ugrd", "u10", "u100", "u_10m"), prefer_multi=True, fallback=keys[0] if keys else "")
+    auto_v = _find_var(
+        ("v", "vgrd", "v10", "v100", "v_10m"),
+        prefer_multi=True,
+        fallback=keys[min(1, len(keys) - 1)] if keys else "",
+    )
+    auto_w = _find_var(("w", "vvel", "omega", "wz", "dzdt", "vertical_velocity"), prefer_multi=True, fallback=None)
+
+    with ui.dialog() as tdlg, ui.card().style("min-width: 470px; max-width: 560px; padding: 18px;"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("3D Air Parcel Trajectory Follower (RK4 + Omega)").style("font-size: 16px; font-weight: 700;")
+            ui.button(
+                "Load 3D Demo",
+                icon="science",
+                on_click=lambda: _launch_demo(),
+                color="#0284c7",
+            ).props("dense size=sm").tooltip("Load synthetic 4D baroclinic cyclone + Warm Conveyor Belt Omega demo")
+
         ui.label(
-            "Trace where an airmass travels (Forward) or came from (Backward) using 4th-order Runge-Kutta wind advection."
+            "Trace 2D isobaric or 3D kinematic (U, V, ω=dp/dt) airmass trajectories with 4th-order Runge-Kutta integration."
         ).style("font-size: 11px; color: #94a3b8; margin-bottom: 4px;")
+
+        async def _launch_demo():
+            tdlg.close()
+            if hasattr(ctx, "load_trajectory_demo_action"):
+                await ctx.load_trajectory_demo_action()
+
+        if not has_data:
+            ui.label(
+                "No dataset is currently loaded. Load a multi-level GRIB/NetCDF with U, V (and optional Omega/W), "
+                "or click 'Load 3D Demo' to launch an interactive 4D Warm Conveyor Belt demonstration."
+            ).style("font-size: 12px; color: #cbd5e1; margin: 10px 0;")
+            with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                ui.button("Close", on_click=tdlg.close, color="#27272a").props("dense")
+                ui.button("Launch 3D Omega Demo", icon="science", on_click=_launch_demo, color="#ef4444").props("dense")
+            tdlg.open()
+            return
 
         dir_sel = ui.select(
             label="Direction",
-            options={"forward": "Forward (Where airmass goes →)", "backward": "Backward (Where airmass came from ←)", "both": "Both Forward & Backward (← →)"},
+            options={
+                "forward": "Forward (Where airmass goes →)",
+                "backward": "Backward (Where airmass came from ←)",
+                "both": "Both Forward & Backward (← →)",
+            },
             value=ps.traj_cfg.get("direction", "forward"),
         ).props("dense outlined").classes("w-full")
 
         with ui.row().classes("w-full gap-2"):
-            tu_sel = ui.select(label="U-Wind", options=v_opts, value=ps.traj_cfg.get("u_key") if ps.traj_cfg.get("u_key") in v_opts else auto_u, with_input=True).props("dense outlined").classes("flex-1")
-            tv_sel = ui.select(label="V-Wind", options=v_opts, value=ps.traj_cfg.get("v_key") if ps.traj_cfg.get("v_key") in v_opts else auto_v, with_input=True).props("dense outlined").classes("flex-1")
+            tu_sel = ui.select(
+                label="U-Wind",
+                options=v_opts,
+                value=ps.traj_cfg.get("u_key") if ps.traj_cfg.get("u_key") in v_opts else auto_u,
+                with_input=True,
+            ).props("dense outlined").classes("flex-1")
+            tv_sel = ui.select(
+                label="V-Wind",
+                options=v_opts,
+                value=ps.traj_cfg.get("v_key") if ps.traj_cfg.get("v_key") in v_opts else auto_v,
+                with_input=True,
+            ).props("dense outlined").classes("flex-1")
+
+        saved_w = ps.traj_cfg.get("w_key")
+        init_w = saved_w if (saved_w and saved_w in v_opts) else auto_w
+        init_use_3d = bool(ps.traj_cfg.get("use_3d", init_w is not None))
+
+        use_3d_sw = ui.switch(
+            "3D Vertical Motion using Omega (ω = dp/dt in Pa/s)",
+            value=init_use_3d and (init_w is not None),
+        ).props("dense")
+
+        w_row = ui.row().classes("w-full gap-2 items-center")
+        with w_row:
+            tw_sel = ui.select(
+                label="Omega / Vertical Velocity (ω)",
+                options=v_opts,
+                value=init_w if init_w in v_opts else (keys[0] if keys else None),
+                with_input=True,
+            ).props("dense outlined").classes("flex-1")
 
         lvl_box = ui.column().classes("w-full gap-1")
-        lvl_state = {"dim": None, "idx": 0}
+        saved_dims = dict(ps.traj_cfg.get("dim_indices") or {})
+        dim_state: dict[str, int] = dict(saved_dims)
+        p_level_state: dict[str, object] = {"dim": None, "pressure": ps.traj_cfg.get("start_pressure_hpa")}
+
+        def _is_pressure_dim(ed: dict) -> bool:
+            dn = str(ed.get("dim", "")).lower()
+            ul = str(ed.get("units", "")).lower()
+            return dn in ("isobaricinhpa", "isobaricinpa", "plev", "pressure", "level", "pl", "pres", "lev") or any(
+                u in ul for u in ("hpa", "pa", "mb")
+            )
+
+        def _parse_hpa(val_str: str, units_str: str) -> float | None:
+            try:
+                v = float(val_str)
+            except (TypeError, ValueError):
+                return None
+            ul = str(units_str or "").lower()
+            if ("pa" in ul and "hpa" not in ul and "mb" not in ul) or v > 2000.0:
+                v /= 100.0
+            return v
 
         def _refresh_lvl():
             lvl_box.clear()
+            dim_state.clear()
+            p_level_state["dim"] = None
             vi = ctx.get_var_info(tu_sel.value)
-            if vi and vi.get("extra_dims"):
-                ed = vi["extra_dims"][0]
-                lvl_state["dim"] = ed["dim"]
-                opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(ed["values"])}
-                with lvl_box:
-                    ui.select(
-                        label=f"Level / {ed['dim']}",
-                        options=opts,
-                        value=0,
-                        with_input=True,
-                        on_change=lambda e: lvl_state.__setitem__("idx", int(e.value or 0)),
-                    ).props("dense outlined").classes("w-full")
-            else:
-                lvl_state["dim"] = None
+            if not vi or not vi.get("extra_dims"):
+                return
+            with lvl_box:
+                for ed in vi["extra_dims"]:
+                    dn = ed["dim"]
+                    vals = ed.get("values") or []
+                    if not vals:
+                        continue
+                    is_p = _is_pressure_dim(ed)
+                    opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(vals)}
+                    cur_i = int(saved_dims.get(dn, 0))
+                    if is_p and p_level_state.get("pressure") is not None:
+                        target_p = float(p_level_state["pressure"])
+                        parsed = [_parse_hpa(v, ed.get("units", "")) for v in vals]
+                        best_i = min(
+                            range(len(vals)),
+                            key=lambda idx: abs((parsed[idx] if parsed[idx] is not None else 1e9) - target_p),
+                        )
+                        cur_i = best_i
+                    cur_i = max(0, min(len(vals) - 1, cur_i))
+                    dim_state[dn] = cur_i
+                    if is_p:
+                        p_level_state["dim"] = dn
+                        p_level_state["pressure"] = _parse_hpa(vals[cur_i], ed.get("units", ""))
 
-        tu_sel.on_value_change(lambda _: _refresh_lvl())
-        _refresh_lvl()
+                    lbl = f"Start Pressure ({dn})" if (is_p and use_3d_sw.value) else f"Level / {dn}"
+
+                    def _make_cb(dim_name: str, is_pres: bool, dim_vals: list, dim_units: str):
+                        def _cb(e):
+                            idx_v = int(e.value or 0)
+                            dim_state[dim_name] = idx_v
+                            saved_dims[dim_name] = idx_v
+                            if is_pres and 0 <= idx_v < len(dim_vals):
+                                p_level_state["pressure"] = _parse_hpa(dim_vals[idx_v], dim_units)
+                        return _cb
+
+                    ui.select(
+                        label=lbl,
+                        options=opts,
+                        value=cur_i,
+                        with_input=True,
+                        on_change=_make_cb(dn, is_p, vals, ed.get("units", "")),
+                    ).props("dense outlined").classes("w-full")
+
+        def _sync_3d_vis(_=None):
+            is3 = bool(use_3d_sw.value)
+            w_row.set_visibility(is3)
+            vclust_sw.set_visibility(is3)
+            if is3 and color_sel.value == "time":
+                color_sel.set_value("pressure")
+            elif not is3 and color_sel.value in ("pressure", "omega"):
+                color_sel.set_value("time")
+            _refresh_lvl()
 
         with ui.row().classes("w-full gap-2 items-center mt-1"):
-            max_days_in = ui.number(label="Max Days (0 = full file)", value=float(ps.traj_cfg.get("max_days", 5.0)), min=0, max=60, step=1).props("dense outlined").classes("flex-1")
+            max_days_in = ui.number(
+                label="Max Days (0 = full file)",
+                value=float(ps.traj_cfg.get("max_days", 5.0)),
+                min=0,
+                max=60,
+                step=1,
+            ).props("dense outlined").classes("flex-1")
+            color_sel = ui.select(
+                label="Color Track By",
+                options={
+                    "pressure": "Pressure / Altitude (hPa)",
+                    "time": "Elapsed Time",
+                    "speed": "Wind Speed (m/s)",
+                    "omega": "Vertical Velocity ω (Pa/s)",
+                },
+                value=ps.traj_cfg.get("color_mode", "pressure" if use_3d_sw.value else "time"),
+            ).props("dense outlined").classes("flex-1")
+
+        with ui.row().classes("w-full gap-3 items-center"):
             clust_sw = ui.switch("5-Parcel Cluster (±0.6°)", value=bool(ps.traj_cfg.get("cluster", False))).props("dense")
+            vclust_sw = ui.switch(
+                "Vertical Spread (±75 hPa)",
+                value=bool(ps.traj_cfg.get("vertical_cluster", False)),
+            ).props("dense")
 
         follow_dlg_sw = ui.switch(
             "Follow-Cam Animation (keep map / 3D globe centered on parcel as time plays & exports)",
             value=bool(ps.traj_follow_cam),
         ).props("dense")
 
+        tu_sel.on_value_change(lambda _: _refresh_lvl())
+        use_3d_sw.on_value_change(_sync_3d_vis)
+        _sync_3d_vis()
+
         def _start_traj_pick():
+            is3 = bool(use_3d_sw.value)
             ps.traj_follow_cam = bool(follow_dlg_sw.value)
             ps.traj_cfg = {
                 "u_key": tu_sel.value,
                 "v_key": tv_sel.value,
+                "w_key": tw_sel.value if is3 else "",
+                "use_3d": is3,
                 "direction": dir_sel.value or "forward",
-                "dim_indices": ({lvl_state["dim"]: lvl_state["idx"]} if lvl_state["dim"] else {}),
+                "dim_indices": dict(dim_state),
+                "start_pressure_hpa": p_level_state.get("pressure") if is3 else None,
+                "level_dim": p_level_state.get("dim") if is3 else None,
                 "cluster": bool(clust_sw.value),
+                "vertical_cluster": bool(vclust_sw.value) if is3 else False,
                 "max_days": float(max_days_in.value or 0.0),
+                "color_mode": color_sel.value or ("pressure" if is3 else "time"),
             }
             tdlg.close()
             ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
             ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setAnalysisPickMode', 'trajectory')")
-            ui.notify("Click anywhere on the map to launch the air parcel trajectory!", type="info")
+            mode_txt = "3D Omega" if is3 else "2D"
+            ui.notify(f"Click anywhere on the map to launch the {mode_txt} air parcel trajectory!", type="info")
 
         async def _clear_trajs():
             ps.trajectories = []

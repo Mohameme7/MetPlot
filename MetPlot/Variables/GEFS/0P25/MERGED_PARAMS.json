@@ -1,0 +1,213 @@
+{
+  "APCP": {
+    "name": "Total Precipitation",
+    "levels": [
+      "surface"
+    ]
+  },
+  "CAPE": {
+    "name": "Convective available potential energy",
+    "levels": [
+      "180-0_mb_above_ground",
+      "surface"
+    ]
+  },
+  "CFRZR": {
+    "name": "Categorical freezing rain",
+    "levels": [
+      "surface"
+    ]
+  },
+  "CICEP": {
+    "name": "Categorical ice pellets",
+    "levels": [
+      "surface"
+    ]
+  },
+  "CIN": {
+    "name": "Convective inhibition",
+    "levels": [
+      "180-0_mb_above_ground",
+      "surface"
+    ]
+  },
+  "CPOFP": {
+    "name": "Percent frozen precipitation",
+    "levels": [
+      "surface"
+    ]
+  },
+  "CRAIN": {
+    "name": "Categorical rain",
+    "levels": [
+      "surface"
+    ]
+  },
+  "CSNOW": {
+    "name": "Categorical snow",
+    "levels": [
+      "surface"
+    ]
+  },
+  "DLWRF": {
+    "name": "Downward long-wave radiation flux",
+    "levels": [
+      "surface"
+    ]
+  },
+  "DPT": {
+    "name": "Dew point temperature",
+    "levels": [
+      "2_m_above_ground"
+    ]
+  },
+  "DSWRF": {
+    "name": "Downward short-wave radiation flux",
+    "levels": [
+      "surface"
+    ]
+  },
+  "GUST": {
+    "name": "Wind speed (gust)",
+    "levels": [
+      "surface"
+    ]
+  },
+  "HGT": {
+    "name": "Geopotential height",
+    "levels": [
+      "cloud_ceiling",
+      "surface"
+    ]
+  },
+  "HLCY": {
+    "name": "Storm relative helicity",
+    "levels": [
+      "3000-0_m_above_ground"
+    ]
+  },
+  "ICETK": {
+    "name": "Ice thickness",
+    "levels": [
+      "surface"
+    ]
+  },
+  "LHTFL": {
+    "name": "Latent heat net flux",
+    "levels": [
+      "surface"
+    ]
+  },
+  "PRES": {
+    "name": "Pressure",
+    "levels": [
+      "surface"
+    ]
+  },
+  "PRMSL": {
+    "name": "Pressure Reduced to MSL",
+    "levels": [
+      "mean_sea_level"
+    ]
+  },
+  "PWAT": {
+    "name": "Precipitable Water",
+    "levels": [
+      "entire_atmosphere_(considered_as_a_single_layer)"
+    ]
+  },
+  "RH": {
+    "name": "Relative Humidity",
+    "levels": [
+      "entire_atmosphere_(considered_as_a_single_layer)",
+      "2_m_above_ground"
+    ]
+  },
+  "SHTFL": {
+    "name": "Sensible Heat Net Flux",
+    "levels": [
+      "surface"
+    ]
+  },
+  "SNOD": {
+    "name": "Snow Depth",
+    "levels": [
+      "surface"
+    ]
+  },
+  "SOILW": {
+    "name": "Volumetric Soil Moisture Content",
+    "levels": [
+      "0-0.1_m_below_ground"
+    ]
+  },
+  "TCDC": {
+    "name": "Total Cloud Cover",
+    "levels": [
+      "entire_atmosphere"
+    ]
+  },
+  "TMAX": {
+    "name": "Maximum Temperature",
+    "levels": [
+      "2_m_above_ground"
+    ]
+  },
+  "TMIN": {
+    "name": "Minimum Temperature",
+    "levels": [
+      "2_m_above_ground"
+    ]
+  },
+  "TMP": {
+    "name": "Temperature",
+    "levels": [
+      "surface",
+      "2_m_above_ground"
+    ]
+  },
+  "TSOIL": {
+    "name": "Soil Temperaure",
+    "levels": [
+      "0-0.1_m_below_ground"
+    ]
+  },
+  "UGRD": {
+    "name": "U-Component of Wind",
+    "levels": [
+      "10_m_above_ground"
+    ]
+  },
+  "ULWRF": {
+    "name": "Upward long wave rad. flux",
+    "levels": [
+      "top_of_atmosphere",
+      "surface"
+    ]
+  },
+  "USWRF": {
+    "name": "Upward short wave radiation flux",
+    "levels": [
+      "top_of_atmosphere",
+      "surface"
+    ]
+  },
+  "VGRD": {
+    "name": "V-Component of Wind",
+    "levels": [
+      "10_m_above_ground"
+    ]
+  },
+  "VIS": {
+    "name": "Visibility",
+    "levels": [
+      "surface"
+    ]
+  },
+  "WEASD": {
+    "name": "Water equiv. of accum. snow depth",
+    "levels": [
+      "surface"
+    ]
+  }
+}
