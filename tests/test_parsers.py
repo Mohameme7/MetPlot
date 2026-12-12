@@ -271,10 +271,10 @@ def test_gemuse_finalize(gemuse, tmp_path):
 
 # ---------------- ICON ----------------
 def test_icon_create_url_single_and_pressure():
-    u = IconParse.create_url(5, "18", "20250812", "single-level", "alb_rad")
-    assert u.endswith("icon_global_icosahedral_single-level_2025081218_005_ALB_RAD.grib2.bz2")
-    u = IconParse.create_url(14, "18", "20250812", "pressure-level", "t", 800)
-    assert u.endswith("icon_global_icosahedral_pressure-level_2025081218_014_800_T.grib2.bz2")
+    u = IconParse.create_url(5, "18", "20261211", "single-level", "alb_rad")
+    assert u == "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/ALB_RAD/r/2026-12-11T18%3A00/s/PT005H00M.grib2"
+    u = IconParse.create_url(14, "18", "20261211", "pressure-level", "t", 800)
+    assert u == "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/T/lvt1/100/lv1/80000/r/2026-12-11T18%3A00/s/PT014H00M.grib2"
 
 
 def test_icon_find_text_between_element():
@@ -283,22 +283,33 @@ def test_icon_find_text_between_element():
 
 
 def test_icon_available_runs():
-    html = b"<a href='x'>alb_rad</a> 12-Aug-2025 18:00:00 <a>z</a>"
-    with mock.patch("MetPlot.Downloader.Parsers.icon.requests.get",
-                    return_value=types.SimpleNamespace(content=html)), \
-         mock.patch("MetPlot.Downloader.Parsers.icon.random.choice", return_value="alb_rad"):
+    html = (
+        b"<a href='../'>../</a>"
+        b"<a href='2026-12-11T00%3A00/'>2026-12-11T00:00/</a>"
+        b"<a href='2026-12-11T06%3A00/'>2026-12-11T06:00/</a>"
+        b"<a href='2026-12-11T12%3A00/'>2026-12-11T12:00/</a>"
+        b"<a href='2026-12-11T18%3A00/'>2026-12-11T18:00/</a>"
+    )
+    with mock.patch(
+        "MetPlot.Downloader.Parsers.icon.requests.get",
+        return_value=types.SimpleNamespace(status_code=200, content=html),
+    ):
         runs = IconParse().get_available_runs()
-    assert runs == {"20250812": ["00", "06", "12", "18"]}
+    assert runs == {"20261211": ["00", "06", "12", "18"]}
 
 
 def test_icon_forecast_hours():
-    html = (b"<a href='icon_global_icosahedral_single-level_2025081218_000_ALB_RAD.grib2.bz2'>a</a>"
-            b"<a href='icon_global_icosahedral_single-level_2025081218_003_ALB_RAD.grib2.bz2'>b</a>"
-            b"<a href='readme'>c</a>")
+    html = (
+        b"<a href='../'>../</a>"
+        b"<a href='PT000H00M.grib2'>PT000H00M.grib2</a>"
+        b"<a href='PT003H00M.grib2'>PT003H00M.grib2</a>"
+        b"<a href='readme'>c</a>"
+    )
     resp = mock.Mock(content=html)
-    with mock.patch("MetPlot.Downloader.Parsers.icon.requests.get", return_value=resp):
-        assert list(IconParse().get_forecast_hours("18")) == ["000", "003"]
+    with mock.patch("MetPlot.Downloader.Parsers.icon.requests.get", return_value=resp) as get_mock:
+        assert list(IconParse().get_forecast_hours("18", run_date="20261211")) == ["000", "003"]
     resp.raise_for_status.assert_called_once()
+    assert "/r/2026-12-11T18%3A00/s/" in get_mock.call_args.args[0]
 
 
 @pytest.fixture
@@ -319,11 +330,12 @@ def test_icon_build_urls(icon):
                     run="00", run_date="20250101")
     urls = icon.build_urls(sel)
     assert len(urls) == 4 + 2  # t: 2h*2lvl, alb_rad: 2h, weird skipped
-    assert sum("_500_T" in u for u in urls) == 2
+    assert sum("/T/lvt1/100/lv1/50000/r/2025-01-01T00%3A00/s/" in u for u in urls) == 2
+    assert sum("/ALB_RAD/r/2025-01-01T00%3A00/s/" in u for u in urls) == 2
 
 
 def test_icon_postprocess(icon):
-    assert icon.postprocess([bz2.compress(b"abc"), bz2.compress(b"")]) == [b"abc", b""]
+    assert icon.postprocess([b"GRIBraw", bz2.compress(b"abc"), b""]) == [b"GRIBraw", b"abc", b""]
 
 
 def test_icon_estimate_size_and_options(icon):
@@ -333,7 +345,7 @@ def test_icon_estimate_size_and_options(icon):
         assert icon.run_options() == {"d": ["00"]}
     with mock.patch.object(IconParse, "get_forecast_hours", return_value=iter(["000"])) as g:
         assert list(icon.forecast_hours("d", "00")) == ["000"]
-        g.assert_called_once_with("00")
+        g.assert_called_once_with("00", run_date="d")
 
 
 def test_icon_catalog_is_consistent():

@@ -7,6 +7,7 @@ THEMES = {
     "Violet": {"bg": "#160f24", "surface": "#241832", "surface2": "#38254d", "border": "#59406f", "text": "#f5edff", "muted": "#c2add8", "accent": "#c084fc"},
     "Forest Green": {"bg": "#0b1711", "surface": "#14251a", "surface2": "#203a29", "border": "#365642", "text": "#eef8ef", "muted": "#a9c4ae", "accent": "#4ade80"},
     "Sunset": {"bg": "#21120f", "surface": "#321b16", "surface2": "#4c2820", "border": "#754438", "text": "#fff3e9", "muted": "#d8b4a6", "accent": "#fb923c"},
+    "Ombre": {"bg": "#111827", "bg_gradient": "linear-gradient(135deg, #111827 0%, #312e81 48%, #701a75 100%)", "surface": "#1e1b3a", "surface2": "#30264f", "border": "#51416f", "text": "#f5f3ff", "muted": "#c4b5fd", "accent": "#e879f9"},
 }
 
 
@@ -19,8 +20,8 @@ def theme_css(name: str | None) -> str:
     """Build theme overrides for application controls while leaving plotted data untouched."""
     t = THEMES[normalize_theme(name)]
     return f"""
-      :root {{ --mp-bg: {t['bg']}; --mp-surface: {t['surface']}; --mp-surface-2: {t['surface2']}; --mp-border: {t['border']}; --mp-text: {t['text']}; --mp-muted: {t['muted']}; --mp-accent: {t['accent']}; color-scheme: {'light' if normalize_theme(name) == 'Light' else 'dark'}; }}
-      html, body, .q-page {{ background: var(--mp-bg) !important; color: var(--mp-text) !important; }}
+      :root {{ --mp-bg: {t['bg']}; --mp-bg-gradient: {t.get('bg_gradient', t['bg'])}; --mp-surface: {t['surface']}; --mp-surface-2: {t['surface2']}; --mp-border: {t['border']}; --mp-text: {t['text']}; --mp-muted: {t['muted']}; --mp-accent: {t['accent']}; color-scheme: {'light' if normalize_theme(name) == 'Light' else 'dark'}; }}
+      html, body, .q-page {{ background: var(--mp-canvas-bg, var(--mp-bg-gradient)) !important; color: var(--mp-text) !important; }}
       .q-card, .q-dialog .q-card, .q-menu, .q-tooltip {{ background: var(--mp-surface) !important; color: var(--mp-text) !important; border-color: var(--mp-border) !important; }}
       .q-btn.mp-theme-preview {{ background: var(--mp-preview-surface) !important; color: var(--mp-preview-text) !important; border-color: var(--mp-preview-border) !important; text-align: left; }}
       .mp-theme-preview .q-btn__content {{ width: 100%; }}
@@ -36,7 +37,7 @@ def theme_css(name: str | None) -> str:
       .mp-nav-link:hover {{ background: color-mix(in srgb, var(--mp-accent) 16%, transparent) !important; color: var(--mp-text) !important; }}
       [style*="color: #f8fafc"], [style*="color: #f3f4f6"], [style*="color: #e2e8f0"], [style*="color: #cbd5e1"], [style*="color: #94a3b8"], [style*="color: #71717a"] {{ color: var(--mp-text) !important; }}
       [style*="background: #18181b"], [style*="background-color: #18181b"], [style*="background: #1f1f23"], [style*="background-color: #1f1f23"], [style*="background: #27272a"], [style*="background-color: #27272a"], [style*="background: #0b1120"], [style*="background-color: #0b1120"], [style*="background: #0f172a"], [style*="background-color: #0f172a"], [style*="background: #1e293b"], [style*="background-color: #1e293b"], [style*="background: #334155"], [style*="background-color: #334155"], [style*="background: #060b16"], [style*="background-color: #060b16"] {{ background: var(--mp-surface) !important; border-color: var(--mp-border) !important; }}
-      #map {{ background: var(--mp-bg) !important; }}
+      #map {{ background: var(--mp-bg-gradient) !important; }}
       #title-hud, #hover-hud, #colorbar-hud, #hint-hud, #panel-grid-overlay, #panel-grid-header, .plot-theme-panel {{ background: var(--mp-surface) !important; color: var(--mp-text) !important; border-color: var(--mp-border) !important; }}
       #title-hud .time-sub, #colorbar-title, #colorbar-ticks {{ color: var(--mp-muted) !important; }}
       #panel-grid-title {{ color: var(--mp-text) !important; }}

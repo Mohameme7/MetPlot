@@ -13,6 +13,7 @@ from nicegui import app, ui
 from figure_builder import FigureLayoutStore, LabelFormulaEngine
 from plotting_backend import DatasetManager, ExportSessionManager, GridWebSocketServer
 from presets_and_formulas import PresetStore
+from script_engine import ScriptLibrary, ScriptRunner
 
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 template_path = os.path.join(BASE_DIR, "templates", "CoordsMAP.html")
@@ -32,6 +33,8 @@ export_mgr = ExportSessionManager()
 preset_store = PresetStore()
 figure_layout_store = FigureLayoutStore(preset_store)
 label_formula_engine = LabelFormulaEngine()
+script_library = ScriptLibrary()
+script_runner = ScriptRunner()
 grid_ws_server = GridWebSocketServer(dataset_mgr)
 grid_ws_server.start()
 custom_colormaps: dict[str, dict] = dict(preset_store.custom_colormaps)

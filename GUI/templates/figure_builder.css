@@ -7,7 +7,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  background: #121216;
+  background: var(--mp-canvas-bg, #121216);
 }
 
 #figure-viewport.figure-active {

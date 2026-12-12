@@ -52,35 +52,37 @@ def _fetch_dwd_icon_global_latlon(n_points: int) -> tuple[np.ndarray, np.ndarray
         )
 
     def _download_coord(var_name: str) -> np.ndarray:
-        for run in ("00", "12", "06", "18"):
-            base = f"https://opendata.dwd.de/weather/nwp/icon/grib/{run}/{var_name}/"
-            resp = httpx.get(base, follow_redirects=True, timeout=30)
-            if not resp.is_success:
-                continue
-            matches = re.findall(
-                r'href="(icon_global_icosahedral_time-invariant_[^"]+\.grib2\.bz2)"',
+        runs_url = f"https://opendata.dwd.de/weather/nwp/v1/m/icon/p/{var_name.upper()}/r/"
+        resp = httpx.get(runs_url, follow_redirects=True, timeout=30)
+        if resp.is_success:
+            run_dirs = re.findall(
+                r'href="(\d{4}-\d{2}-\d{2}T\d{2}(?:%3A|:)00/)"',
                 resp.text,
             )
-            if not matches:
-                continue
-            file_resp = httpx.get(base + matches[-1], follow_redirects=True, timeout=120)
-            if not file_resp.is_success:
-                continue
-            raw_grib = bz2.decompress(file_resp.content)
-            with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
-                tf.write(raw_grib)
-                tmp_path = tf.name
-            try:
-                dsets = cfgrib.open_datasets(tmp_path, backend_kwargs={"indexpath": ""})
-                arr = np.asarray(next(iter(dsets[0].data_vars.values())).values, dtype=np.float32).ravel()
-                for d in dsets:
-                    d.close()
-                return arr
-            finally:
+            for run_dir in reversed(run_dirs):
+                file_url = f"{runs_url}{run_dir}s/PT000H00M.grib2"
+                file_resp = httpx.get(file_url, follow_redirects=True, timeout=120)
+                if not file_resp.is_success:
+                    continue
+                raw_grib = (
+                    bz2.decompress(file_resp.content)
+                    if file_resp.content.startswith(b"BZh")
+                    else file_resp.content
+                )
+                with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
+                    tf.write(raw_grib)
+                    tmp_path = tf.name
                 try:
-                    Path(tmp_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    dsets = cfgrib.open_datasets(tmp_path, backend_kwargs={"indexpath": ""})
+                    arr = np.asarray(next(iter(dsets[0].data_vars.values())).values, dtype=np.float32).ravel()
+                    for d in dsets:
+                        d.close()
+                    return arr
+                finally:
+                    try:
+                        Path(tmp_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
         raise RuntimeError(f"Could not download DWD ICON {var_name.upper()} grid coordinates.")
 
     lat = _download_coord("clat")
@@ -252,6 +254,9 @@ class GribInterpolator:
         self.datasets: list[xr.Dataset] = []
 
     def __enter__(self):
+        from MetPlot.utils.grib64 import patch_cfgrib_64bit_offsets
+
+        patch_cfgrib_64bit_offsets()
         # One dataset per incompatible group (surface / isobaric / heightAboveGround / ...)
         raw = cfgrib.open_datasets(
             str(self.file_path),

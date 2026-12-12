@@ -95,6 +95,10 @@
         "name": "Forecast index / pressure levels",
         "levels": ["100", "1000", "150", "200", "250", "30", "300", "400", "50", "500", "600", "70", "700", "800", "850", "900", "925", "950", "typeOfLevel : pressure-level"]
     },
+    "pmsl": {
+        "name": "Mean sea level pressure",
+        "levels": ["typeOfLevel : single-level"]
+    },
     "relhum": {
         "name": "Relative humidity",
         "levels": ["100", "1000", "150", "200", "250", "30", "300", "400", "50", "500", "600", "70", "700", "800", "850", "900", "925", "950", "typeOfLevel : pressure-level"]

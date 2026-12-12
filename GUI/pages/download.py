@@ -18,6 +18,7 @@ from MetPlot.Downloader.Parsers.NomadsUtils import GEFSUSE, GFSUSE
 from MetPlot.Downloader.Parsers.ukmo import UKMOUSE
 from MetPlot.Variables import catalog_path
 from modeldownloads import open_download_modal
+from pages.satellite_panel import build_satellite_download_panel
 from state import CoordsHTML, download_app_state, nomads_content, open_in_plotter, preset_store, state
 
 
@@ -604,14 +605,17 @@ def downloader_page() -> None:
         model_extras: dict[str, dict[str, Any]] = {m: {} for m in all_model_names}
 
         with ui.dialog() as mdlg, ui.card().style(
-            "padding: 20px; width: 760px; max-width: 96vw; max-height: 90vh; overflow-y: auto;"
+            "padding: 20px; width: 760px; max-width: 96vw; max-height: 90dvh; "
+            "display: flex; flex-flow: column nowrap; overflow: hidden;"
         ):
             ui.label("Manage Unified Parameter IDs & Download Bundles").style("font-size: 18px; font-weight: 700;")
             with ui.tabs().classes("w-full").props("dense active-color=red-5 indicator-color=red-5") as mtabs:
                 t_uid = ui.tab("Unified IDs")
                 t_bnd = ui.tab("Download Bundles")
 
-            with ui.tab_panels(mtabs, value=t_uid).classes("w-full").style("background: transparent;"):
+            with ui.tab_panels(mtabs, value=t_uid).classes("w-full").style(
+                "background: transparent; flex: 0 1 auto; min-height: 0; overflow-y: auto;"
+            ).props('tabindex="0" aria-label="Parameter preset editor"'):
                 with ui.tab_panel(t_uid).style("padding: 10px 2px;"):
                     ui.label(
                         "Pick each model's variable & level directly from its catalog. Use 'Extra' on any model "
@@ -915,135 +919,147 @@ def downloader_page() -> None:
     ):
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
             with ui.column().style("gap: 2px;"):
-                ui.label("Download NWP Model Data").style("font-size: 22px; font-weight: 700; color: #f8fafc;")
-                ui.label(
+                dl_page_title = ui.label("Download NWP Model Data").style("font-size: 22px; font-weight: 700; color: #f8fafc;")
+                dl_page_sub = ui.label(
                     "Choose a model, auto-loaded latest run cycle, optional region box, and variables or Unified Presets."
                 ).style("font-size: 13px; color: #94a3b8;")
 
-        with ui.row().classes("w-full gap-4 flex-wrap items-stretch"):
+            dl_mode_toggle = ui.toggle(
+                {"nwp": "NWP Forecast Models", "sat": "Satellite Imagery (NetCDF)"},
+                value="nwp",
+            ).props("dense no-caps toggle-color=red-5")
+
+        nwp_container = ui.column().classes("w-full gap-4")
+        with nwp_container:
+            with ui.row().classes("w-full gap-4 flex-wrap items-stretch"):
+                with ui.card().style(
+                    "flex: 1.15 1 480px; padding: 18px; background: #18181b; "
+                    "border: 1px solid #27272a; border-radius: 10px; gap: 12px;"
+                ):
+                    ui.label("1. MODEL, RUN CYCLE & UNIFIED PRESETS").style(
+                        "font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;"
+                    )
+
+                    async def _on_model_pick(e) -> None:
+                        if e.value != dl_state.model:
+                            await _load_model_async(e.value, preserve_selection=False)
+
+                    model_sel = ui.select(
+                        label="Weather Model",
+                        options=all_model_names,
+                        value=dl_state.model,
+                        with_input=True,
+                        on_change=_on_model_pick,
+                    ).props("dense outlined").classes("w-full")
+
+                    with ui.row().classes("w-full items-center gap-2") as runs_loading_row:
+                        ui.spinner("dots", size="sm", color="red-4")
+                        runs_loading_lbl = ui.label("Fetching available runs...").style("font-size: 12px; color: #fca5a5;")
+                    runs_loading_row.set_visibility(False)
+
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        run_date_sel = ui.select(
+                            label="Run Date",
+                            options=[],
+                            on_change=_on_run_date_change,
+                        ).props("dense outlined").style("flex: 1.1 1 135px;")
+                        cycle_sel = ui.select(
+                            label="Cycle (UTC)",
+                            options=[],
+                            on_change=lambda _: _update_summary_bar(),
+                        ).props("dense outlined").style("flex: 0.8 1 100px;")
+                        ui.button("+ Queue Run", on_click=_add_run_to_queue, color="#27272a").props(
+                            "dense no-caps size=sm"
+                        ).tooltip("Queue multiple dates/cycles to download together")
+                        ui.button("Clear Queue", on_click=_clear_run_queue, color="#27272a").props("dense no-caps size=sm")
+
+                    queue_row = ui.row().classes("w-full items-center gap-1 flex-wrap")
+
+                    ui.separator()
+                    ui.label("UNIFIED PARAMETER PRESETS (CROSS-MODEL)").style(
+                        "font-size: 10px; font-weight: 700; color: #94a3b8;"
+                    )
+
+                    def _on_bundle_pick(e) -> None:
+                        download_app_state.bundle = e.value
+                        if e.value and e.value in preset_store.download_bundles:
+                            uid_multi_sel.set_value(list(preset_store.download_bundles[e.value]))
+
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        bundle_sel = ui.select(
+                            label="Bundle",
+                            options=_bundle_options(),
+                            with_input=True,
+                            value=download_app_state.bundle if download_app_state.bundle in preset_store.download_bundles else None,
+                            on_change=_on_bundle_pick,
+                        ).props("dense outlined clearable").style("flex: 0.8 1 160px;")
+
+                        uid_multi_sel = ui.select(
+                            label="Unified IDs",
+                            options=_uid_options(),
+                            multiple=True,
+                            with_input=True,
+                            value=[u for u in download_app_state.uids if u in preset_store.unified_ids],
+                            on_change=lambda e: setattr(download_app_state, "uids", list(e.value or [])),
+                        ).props("dense outlined use-chips").style("flex: 1.4 1 220px;")
+
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        ui.button(
+                            "Apply to Model",
+                            icon="check",
+                            on_click=lambda: _apply_unified_ids(clear_existing=False),
+                            color="#ef4444",
+                        ).props("dense no-caps size=sm").tooltip("Check matching variables & levels for active model")
+                        ui.button(
+                            "Replace Selection",
+                            icon="published_with_changes",
+                            on_click=lambda: _apply_unified_ids(clear_existing=True),
+                            color="#27272a",
+                        ).props("dense no-caps size=sm").tooltip("Clear existing selections first, then apply")
+                        ui.button(
+                            "Manage IDs & Bundles",
+                            icon="tune",
+                            on_click=_open_manage_unified_dialog,
+                            color="#3f3f46",
+                        ).props("dense no-caps size=sm")
+
+                with ui.card().style(
+                    "flex: 1 1 440px; padding: 18px; background: #18181b; "
+                    "border: 1px solid #27272a; border-radius: 10px; gap: 10px;"
+                ):
+                    ui.label("2. SPATIAL SUBREGION (OPTIONAL)").style(
+                        "font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;"
+                    )
+
+                    def _on_coords_changed() -> None:
+                        _save_dl_coords()
+                        _update_summary_bar()
+
+                    dl_state.coord_inputs = initialize_coords(on_change_cb=_on_coords_changed)
+                    render_region_presets(dl_state.coord_inputs, on_change_cb=_on_coords_changed)
+                    ui.html('<div id="coords-map-slot" style="width: 100%; height: 235px; margin-top: 2px;"></div>').classes("w-full")
+
             with ui.card().style(
-                "flex: 1.15 1 480px; padding: 18px; background: #18181b; "
-                "border: 1px solid #27272a; border-radius: 10px; gap: 12px;"
+                "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
             ):
-                ui.label("1. MODEL, RUN CYCLE & UNIFIED PRESETS").style(
-                    "font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;"
-                )
-
-                async def _on_model_pick(e) -> None:
-                    if e.value != dl_state.model:
-                        await _load_model_async(e.value, preserve_selection=False)
-
-                model_sel = ui.select(
-                    label="Weather Model",
-                    options=all_model_names,
-                    value=dl_state.model,
-                    with_input=True,
-                    on_change=_on_model_pick,
-                ).props("dense outlined").classes("w-full")
-
-                with ui.row().classes("w-full items-center gap-2") as runs_loading_row:
-                    ui.spinner("dots", size="sm", color="red-4")
-                    runs_loading_lbl = ui.label("Fetching available runs...").style("font-size: 12px; color: #fca5a5;")
-                runs_loading_row.set_visibility(False)
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    run_date_sel = ui.select(
-                        label="Run Date",
-                        options=[],
-                        on_change=_on_run_date_change,
-                    ).props("dense outlined").style("flex: 1.1 1 135px;")
-                    cycle_sel = ui.select(
-                        label="Cycle (UTC)",
-                        options=[],
-                        on_change=lambda _: _update_summary_bar(),
-                    ).props("dense outlined").style("flex: 0.8 1 100px;")
-                    ui.button("+ Queue Run", on_click=_add_run_to_queue, color="#27272a").props(
-                        "dense no-caps size=sm"
-                    ).tooltip("Queue multiple dates/cycles to download together")
-                    ui.button("Clear Queue", on_click=_clear_run_queue, color="#27272a").props("dense no-caps size=sm")
-
-                queue_row = ui.row().classes("w-full items-center gap-1 flex-wrap")
-
-                ui.separator()
-                ui.label("UNIFIED PARAMETER PRESETS (CROSS-MODEL)").style(
-                    "font-size: 10px; font-weight: 700; color: #94a3b8;"
-                )
-
-                def _on_bundle_pick(e) -> None:
-                    download_app_state.bundle = e.value
-                    if e.value and e.value in preset_store.download_bundles:
-                        uid_multi_sel.set_value(list(preset_store.download_bundles[e.value]))
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    bundle_sel = ui.select(
-                        label="Bundle",
-                        options=_bundle_options(),
-                        value=download_app_state.bundle if download_app_state.bundle in preset_store.download_bundles else None,
-                        on_change=_on_bundle_pick,
-                    ).props("dense outlined clearable").style("flex: 0.8 1 160px;")
-
-                    uid_multi_sel = ui.select(
-                        label="Unified IDs",
-                        options=_uid_options(),
-                        multiple=True,
-                        value=[u for u in download_app_state.uids if u in preset_store.unified_ids],
-                        on_change=lambda e: setattr(download_app_state, "uids", list(e.value or [])),
-                    ).props("dense outlined use-chips").style("flex: 1.4 1 220px;")
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    ui.button(
-                        "Apply to Model",
-                        icon="check",
-                        on_click=lambda: _apply_unified_ids(clear_existing=False),
-                        color="#ef4444",
-                    ).props("dense no-caps size=sm").tooltip("Check matching variables & levels for active model")
-                    ui.button(
-                        "Replace Selection",
-                        icon="published_with_changes",
-                        on_click=lambda: _apply_unified_ids(clear_existing=True),
-                        color="#27272a",
-                    ).props("dense no-caps size=sm").tooltip("Clear existing selections first, then apply")
-                    ui.button(
-                        "Manage IDs & Bundles",
-                        icon="tune",
-                        on_click=_open_manage_unified_dialog,
-                        color="#3f3f46",
-                    ).props("dense no-caps size=sm")
+                ui.label("3. VARIABLES").style("font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;")
+                vars_card_body = ui.column().classes("w-full gap-1")
 
             with ui.card().style(
-                "flex: 1 1 440px; padding: 18px; background: #18181b; "
-                "border: 1px solid #27272a; border-radius: 10px; gap: 10px;"
+                "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
             ):
-                ui.label("2. SPATIAL SUBREGION (OPTIONAL)").style(
-                    "font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;"
-                )
+                ui.label("4. VERTICAL LEVELS").style("font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;")
+                lvls_card_body = ui.column().classes("w-full gap-1")
 
-                def _on_coords_changed() -> None:
-                    _save_dl_coords()
-                    _update_summary_bar()
-
-                dl_state.coord_inputs = initialize_coords(on_change_cb=_on_coords_changed)
-                render_region_presets(dl_state.coord_inputs, on_change_cb=_on_coords_changed)
-                ui.html('<div id="coords-map-slot" style="width: 100%; height: 235px; margin-top: 2px;"></div>').classes("w-full")
-
-        with ui.card().style(
-            "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
-        ):
-            ui.label("3. VARIABLES").style("font-size: 11px; font-weight: 700; color: #f87171; letter-spacing: 0.6px;")
-            vars_card_body = ui.column().classes("w-full gap-1")
-
-        with ui.card().style(
-            "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px; gap: 8px;"
-        ):
-            ui.label("4. VERTICAL LEVELS").style("font-size: 11px; font-weight: 700; color: #38bdf8; letter-spacing: 0.6px;")
-            lvls_card_body = ui.column().classes("w-full gap-1")
+        sat_container = build_satellite_download_panel()
+        sat_container.set_visibility(False)
 
     with ui.row().style(
         "position: fixed; bottom: 0; left: 0; right: 0; height: 58px; z-index: 900; "
         "background: rgba(20, 20, 24, 0.96); backdrop-filter: blur(8px); "
         "border-top: 1px solid #27272a; padding: 0 24px; "
         "align-items: center; justify-content: space-between; gap: 14px; flex-wrap: nowrap;"
-    ):
+    ) as sticky_nwp_bar:
         with ui.row().classes("items-center gap-4 flex-wrap").style("min-width: 0; overflow: hidden;"):
             sum_model_lbl = ui.label("No model selected").style(
                 "font-size: 13px; font-weight: 700; color: #f8fafc; white-space: nowrap;"
@@ -1062,6 +1078,24 @@ def downloader_page() -> None:
             color="#ef4444",
         ).props("no-caps").style("font-weight: 700; padding: 6px 18px;")
         state.download_button = sticky_dl_btn
+
+    def _on_dl_mode_switch(e) -> None:
+        is_sat = e.value == "sat"
+        nwp_container.set_visibility(not is_sat)
+        sticky_nwp_bar.set_visibility(not is_sat)
+        sat_container.set_visibility(is_sat)
+        if is_sat:
+            dl_page_title.set_text("Download Satellite Imagery (NetCDF)")
+            dl_page_sub.set_text(
+                "Zero-auth EUMETSAT MTG-I1 / Meteosat-9 IODC (RGBA) and NOAA GOES-19 / GOES-18 (quantitative °C & reflectance)."
+            )
+        else:
+            dl_page_title.set_text("Download NWP Model Data")
+            dl_page_sub.set_text(
+                "Choose a model, auto-loaded latest run cycle, optional region box, and variables or Unified Presets."
+            )
+
+    dl_mode_toggle.on_value_change(_on_dl_mode_switch)
 
     for _side in ("top", "bottom", "left", "right"):
         _inp = dl_state.coord_inputs.get(_side)

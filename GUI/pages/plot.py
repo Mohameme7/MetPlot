@@ -18,6 +18,8 @@ from nicegui import app, run as run_nc, ui
 
 from components.navbar import global_navbar
 from pages import plot_dialogs
+from pages.nd_plot_dialog import open_nd_plot_dialog
+from pages.script_dialog import open_script_studio_dialog
 from pages.studio_panel import build_studio_panel
 from pages.analysis_dialogs import (
     open_cross_section_dialog,
@@ -27,7 +29,9 @@ from pages.analysis_dialogs import (
 )
 from plotting_backend import (
     BUILTIN_COLORMAPS,
+    DEFAULT_PROJECTION_CONFIG,
     cmap_stops_to_css_gradient,
+    normalize_projection_config,
     parse_cpt_text,
     reverse_cmap_stops,
     stops_to_editor_points,
@@ -146,11 +150,28 @@ def api_plot_spaghetti(
 
 
 @app.get("/api/plot/grid")
-def api_plot_grid(var_key: str, time_idx: int = 0, level_idx: int = 0, dim_indices: str = ""):
+def api_plot_grid(
+    var_key: str,
+    time_idx: int = 0,
+    level_idx: int = 0,
+    dim_indices: str = "",
+    stride: int = 1,
+    crop: str = "",
+):
     try:
         parsed_dims = json.loads(dim_indices) if dim_indices else None
+        parsed_crop = None
+        if crop:
+            parts = [float(x) for x in crop.split(",")]
+            if len(parts) == 4:
+                parsed_crop = tuple(parts)
         raw_bytes, meta = dataset_mgr.get_frame(
-            var_key, time_idx=time_idx, level_idx=level_idx, dim_indices=parsed_dims
+            var_key,
+            time_idx=time_idx,
+            level_idx=level_idx,
+            dim_indices=parsed_dims,
+            stride=stride,
+            crop_bbox=parsed_crop,
         )
         return Response(
             content=raw_bytes,
@@ -463,6 +484,7 @@ async def plot_page():
 
     ps = SimpleNamespace(
         meta=None,
+        session_ready=False,
         loaded_files=[],    # list[str] of opened/merged file paths for .metplot project save
         layers=[],
         active_id=None,
@@ -522,7 +544,103 @@ async def plot_page():
             {"layer": "__all__", "proj": "mercator", "title": "", "subtitle": "", "watermark": "", "labels": []},
             {"layer": "__all__", "proj": "mercator", "title": "", "subtitle": "", "watermark": "", "labels": []},
         ],
+        proj_cfg=dict(DEFAULT_PROJECTION_CONFIG),
+        syncing_proj=False,
     )
+
+    proj_ui: dict[str, Any] = {}
+    mv_proj_selects: dict[int, Any] = {}
+
+    def _format_meridian_text(lon_deg: float) -> str:
+        """Format central meridian longitude into a readable compass label."""
+        val = int(round(float(lon_deg)))
+        if val == 0:
+            return "0°"
+        if abs(val) >= 180:
+            return "180°"
+        return f"{val}°E" if val > 0 else f"{-val}°W"
+
+    def _format_polar_cutoff_text(min_lat: float, mode: str) -> str:
+        """Format bounding latitude range for North or South Polar Stereographic."""
+        v = int(round(float(min_lat)))
+        if v <= 0:
+            return "0° (Full Hemisphere)"
+        hem = "S" if mode == "polar_south" else "N"
+        return f"{v}°{hem} – 90°{hem}"
+
+    def _proj_payload(mode_override: str | None = None, reset: bool = False) -> dict[str, Any]:
+        """Build a normalized JS setProjection payload from current projection settings."""
+        cfg = normalize_projection_config(ps.proj_cfg)
+        if mode_override:
+            cfg["mode"] = mode_override
+        if reset:
+            cfg["reset"] = True
+        return cfg
+
+    def _sync_proj_ui_widgets() -> None:
+        """Synchronize Tab 3, toolbar, and pane 0 projection widgets with ps.proj_cfg."""
+        cfg = normalize_projection_config(ps.proj_cfg)
+        ps.proj_cfg = cfg
+        mode = cfg["mode"]
+        is_non_merc = mode != "mercator"
+        is_polar = mode in ("polar_north", "polar_south")
+        ps.syncing_proj = True
+        try:
+            for key in ("proj_sel", "toolbar_proj_sel"):
+                widget = proj_ui.get(key)
+                if widget is not None and widget.value != mode:
+                    widget.set_value(mode)
+            pane0_sel = mv_proj_selects.get(0)
+            if pane0_sel is not None and pane0_sel.value != mode:
+                pane0_sel.set_value(mode)
+            if proj_ui.get("non_merc_box") is not None:
+                proj_ui["non_merc_box"].set_visibility(is_non_merc)
+            if proj_ui.get("polar_only_box") is not None:
+                proj_ui["polar_only_box"].set_visibility(is_polar)
+            if proj_ui.get("grat_lbl_sw") is not None:
+                proj_ui["grat_lbl_sw"].set_visibility(is_polar)
+                proj_ui["grat_lbl_sw"].set_value(bool(cfg["showGratLabels"]))
+            if proj_ui.get("clon_slider") is not None:
+                proj_ui["clon_slider"].set_value(float(cfg["centerLon"]))
+            if proj_ui.get("clon_lbl") is not None:
+                proj_ui["clon_lbl"].set_text(_format_meridian_text(cfg["centerLon"]))
+            if proj_ui.get("minlat_slider") is not None:
+                proj_ui["minlat_slider"].set_value(float(cfg["polarMinLat"]))
+            if proj_ui.get("minlat_lbl") is not None:
+                proj_ui["minlat_lbl"].set_text(_format_polar_cutoff_text(cfg["polarMinLat"], mode))
+            if proj_ui.get("grat_sw") is not None:
+                proj_ui["grat_sw"].set_value(bool(cfg["showGraticule"]))
+            if proj_ui.get("grat_sp_sel") is not None:
+                proj_ui["grat_sp_sel"].set_value(cfg["gratSpacing"])
+            if proj_ui.get("rim_sel") is not None:
+                proj_ui["rim_sel"].set_value(cfg["rimStyle"])
+            if proj_ui.get("backdrop_sel") is not None:
+                proj_ui["backdrop_sel"].set_value(cfg["discBackdrop"])
+        finally:
+            ps.syncing_proj = False
+
+    def _push_projection_cfg(view_idx: int | None = None, reset: bool = False) -> None:
+        """Push projection styling and orientation to one or all non-Mercator views."""
+        if view_idx is not None:
+            pr = ps.mv_views[view_idx].get("proj", ps.proj_cfg.get("mode", "mercator"))
+            payload = _proj_payload(mode_override=pr, reset=reset)
+            _run_js(f"window._metplotCallView({view_idx}, 'setProjection', {json.dumps(payload)})")
+            return
+        for vi in range(_mv_count()):
+            pr = ps.mv_views[vi].get("proj", "mercator")
+            if vi == 0 or pr != "mercator":
+                payload = _proj_payload(mode_override=pr, reset=reset)
+                _run_js(f"window._metplotCallView({vi}, 'setProjection', {json.dumps(payload)})")
+
+    def _set_primary_projection(mode: str, reset: bool = True, persist: bool = True) -> None:
+        """Update primary view projection mode, sync all UI selectors, and notify WebGL."""
+        norm = normalize_projection_config({**ps.proj_cfg, "mode": mode})
+        ps.proj_cfg = norm
+        ps.mv_views[0]["proj"] = norm["mode"]
+        _sync_proj_ui_widgets()
+        _push_projection_cfg(view_idx=0, reset=reset)
+        if persist:
+            _save_session_snapshot(persist_disk=False)
 
     busy_ui: dict = {"row": None, "lbl": None}
 
@@ -644,6 +762,7 @@ async def plot_page():
             m = await sync_view_to_gl(vi, fit_bounds=(fit_bounds and vi == 0))
             if vi == 0:
                 first_meta = m
+        _save_session_snapshot(persist_disk=False)
         return first_meta
 
     async def push_layer_style(layer: dict):
@@ -653,6 +772,7 @@ async def plot_page():
         _run_js(
             f"window._metplotCallAll({_mv_count()}, 'updateLayerStyle', {json.dumps(layer['id'])}, {json.dumps(patch)})"
         )
+        _save_session_snapshot(persist_disk=False)
 
     async def push_playback():
         max_idx = max(0, int(ps.num_times) - 1)
@@ -1071,11 +1191,19 @@ async def plot_page():
         vinfo = _get_var_info(var_key)
         lid = f"layer_{ps.next_layer_num}"
         ps.next_layer_num += 1
+        is_rgb = bool(vinfo.get("is_rgb")) if vinfo else False
+        vname_l = str(vinfo["var_name"]).lower() if vinfo else ""
+        default_cmap = "Turbo"
+        if vname_l in ("abi_c08", "abi_c09", "abi_c10"):
+            default_cmap = "Water Vapor (WV °C)"
+        elif vname_l.startswith("abi_c") and vinfo and "°c" in str(vinfo.get("units", "")).lower():
+            default_cmap = "IR Enhanced (Cloud Tops °C)"
         return {
             "id": lid,
             "type": "scalar",
             "visible": True,
             "varKey": var_key,
+            "isRgb": is_rgb,
             "levelIdx": 0,
             "dimIndices": _default_dim_indices(vinfo),
             "numTimes": len(vinfo["times"]) if vinfo else 1,
@@ -1083,10 +1211,10 @@ async def plot_page():
             "displayUnit": vinfo["units"] if vinfo else "",
             "scale": 1.0,
             "offset": 0.0,
-            "mode": mode,
+            "mode": 0 if is_rgb else mode,
             "opacity": opacity,
             "vmin": 0.0,
-            "vmax": 1.0,
+            "vmax": 255.0 if is_rgb else 1.0,
             "contourLevels": 14,
             "contourStep": 0.0,
             "showContourLabels": False,
@@ -1096,8 +1224,14 @@ async def plot_page():
             "clipOutOfRange": False,
             "maskBelow": False,
             "maskThreshold": 0.0,
-            "cmapName": "Turbo",
+            "cmapName": default_cmap,
             "cmapReverse": False,
+            "reliefEnabled": False,
+            "reliefStrength": 1.2,
+            "reliefAzimuth": 315,
+            "reliefElevation": 40,
+            "reliefStyle": "wispy",
+            "reliefVolumetric": False,
         }
 
     def _make_wind_layer(u_key: str, v_key: str) -> dict:
@@ -1221,6 +1355,9 @@ async def plot_page():
     async def open_formula_dialog():
         await plot_dialogs.open_formula_dialog(_dlg_ctx())
 
+    async def open_script_dialog():
+        await open_script_studio_dialog(_dlg_ctx())
+
     async def open_save_plot_preset_dialog():
         await plot_dialogs.open_save_plot_preset_dialog(_dlg_ctx())
 
@@ -1282,6 +1419,8 @@ async def plot_page():
                     "visible", "customName", "displayUnit", "scale", "offset", "mode", "opacity",
                     "vmin", "vmax", "contourLevels", "lineWidth", "lineColorName",
                     "clipOutOfRange", "maskBelow", "maskThreshold", "cmapName", "cmapReverse", "formulaExpr",
+                    "reliefEnabled", "reliefStrength", "reliefAzimuth", "reliefElevation",
+                    "reliefStyle", "reliefVolumetric",
                 ):
                     if k in spec:
                         sl[k] = spec[k]
@@ -1770,6 +1909,22 @@ async def plot_page():
                 sc_clip_switch.set_value(layer["clipOutOfRange"])
                 sc_mask_switch.set_value(layer.get("maskBelow", False))
                 sc_mask_thresh_input.set_value(layer.get("maskThreshold", 0.0))
+                rel_on = bool(layer.get("reliefEnabled", False))
+                rel_str = float(layer.get("reliefStrength", 1.2))
+                rel_az = int(round(float(layer.get("reliefAzimuth", 315))))
+                rel_el = int(round(float(layer.get("reliefElevation", 40))))
+                rel_style = str(layer.get("reliefStyle", "wispy"))
+                rel_vol = bool(layer.get("reliefVolumetric", False))
+                sc_relief_switch.set_value(rel_on)
+                sc_relief_style_select.set_value(rel_style if rel_style in ("wispy", "sculpted") else "wispy")
+                sc_relief_vol_switch.set_value(rel_vol)
+                sc_relief_strength_slider.set_value(rel_str)
+                sc_relief_strength_lbl.set_text(f"{rel_str:.2f}")
+                sc_relief_az_slider.set_value(rel_az)
+                sc_relief_az_lbl.set_text(f"{rel_az}°")
+                sc_relief_el_slider.set_value(rel_el)
+                sc_relief_el_lbl.set_text(f"{rel_el}°")
+                sc_relief_controls_col.set_visibility(rel_on)
                 cpt_bounds_btn.set_enabled(layer["cmapName"] in custom_colormaps)
             else:
                 scalar_editor_col.set_visibility(False)
@@ -2014,7 +2169,7 @@ async def plot_page():
 
                 pgdlg.close()
                 if pg_proj_sel.value:
-                    _run_js(f"window._metplotCall('setProjection', {json.dumps({'mode': pg_proj_sel.value, 'reset': True})})")
+                    _set_primary_projection(pg_proj_sel.value, reset=True, persist=False)
                 opts = {
                     "cols": grid_cols,
                     "minPanelWidth": int(minw_sel.value or 340),
@@ -2073,6 +2228,7 @@ async def plot_page():
             "blend_mode": ps.blend_mode,
             "mv_layout": ps.mv_layout,
             "mv_views": [dict(v) for v in ps.mv_views],
+            "proj_cfg": normalize_projection_config(ps.proj_cfg),
             "theme": mv_ui_state.theme,
             "clean_mode": mv_ui_state.clean_mode,
             "sync_camera": getattr(mv_ui_state, "sync_camera", False),
@@ -2093,14 +2249,17 @@ async def plot_page():
 
     _last_persisted_hash = SimpleNamespace(sig="")
 
-    def _save_session_snapshot(persist_disk: bool = True) -> None:
+    def _save_session_snapshot(persist_disk: bool = True, allow_empty: bool = False) -> None:
         """Persist current /plot state in memory and to disk for exit and recent-file restore."""
+        if not ps.session_ready:
+            return
         try:
             snap = _build_plot_snapshot()
-            plot_app_state.saved_session = snap
-            if not persist_disk:
+            has_content = bool(snap.get("loaded_files") or snap.get("layers"))
+            if not has_content and not allow_empty:
                 return
-            if not snap.get("loaded_files") and not snap.get("layers"):
+            plot_app_state.saved_session = snap
+            if not persist_disk or not has_content:
                 return
             sig = json.dumps(snap, sort_keys=True, default=str)
             if sig == _last_persisted_hash.sig:
@@ -2235,10 +2394,18 @@ async def plot_page():
                     "labels": list(v_in.get("labels") or []),
                 }
 
+        raw_proj_cfg = proj.get("proj_cfg") if isinstance(proj.get("proj_cfg"), dict) else {}
+        merged_proj_cfg = dict(raw_proj_cfg)
+        if "mode" not in merged_proj_cfg:
+            merged_proj_cfg["mode"] = ps.mv_views[0].get("proj", "mercator")
+        ps.proj_cfg = normalize_projection_config(merged_proj_cfg)
+        ps.mv_views[0]["proj"] = ps.proj_cfg["mode"]
+        _sync_proj_ui_widgets()
+
         mv_ui_state.theme = proj.get("theme", "dark")
         theme_sel.set_value(mv_ui_state.theme)
         bg = "#f8fafc" if mv_ui_state.theme == "light" else "#060b16"
-        views_grid.style(replace=f"background: {bg};")
+        views_grid.style(f"background: {bg};")
 
         mv_ui_state.clean_mode = bool(proj.get("clean_mode", False))
         clean_sw.set_value(mv_ui_state.clean_mode)
@@ -2261,8 +2428,8 @@ async def plot_page():
                 _run_js(f"window._metplotCallAll({_mv_count()}, 'loadTime', {float(ps.time_float)}, false)")
         for vi in range(_mv_count()):
             pr = ps.mv_views[vi].get("proj", "mercator")
-            if pr != "mercator":
-                _run_js(f"window._metplotCallView({vi}, 'setProjection', {json.dumps({'mode': pr, 'reset': True})})")
+            if vi == 0 or pr != "mercator":
+                _push_projection_cfg(view_idx=vi, reset=True)
         await push_global_map_settings()
         _run_js(f"window._metplotCallAll({_mv_count()}, 'setCanvasTheme', {json.dumps(mv_ui_state.theme)})")
         await push_hud_config()
@@ -2445,6 +2612,9 @@ async def plot_page():
             async def open_trajectory_dialog():
                 await plot_dialogs.open_trajectory_dialog(_dlg_ctx())
 
+            async def open_nd_plot_dialog_action():
+                await open_nd_plot_dialog(_dlg_ctx())
+
             with ui.row().classes("w-full gap-1"):
                 analysis_btns["meteogram"] = ui.button(
                     "Meteogram", icon="show_chart", on_click=lambda: _pick_analysis("meteogram"), color="#27272a"
@@ -2458,6 +2628,15 @@ async def plot_page():
                 ui.button(
                     "Traj", icon="near_me", on_click=open_trajectory_dialog, color="#27272a"
                 ).props("dense size=sm").classes("flex-1").tooltip("Forward / Backward Air Parcel Trajectory Follower (RK4)")
+
+            ui.button(
+                "N-D Plot Studio (Any Dims & Overlays)",
+                icon="auto_graph",
+                on_click=open_nd_plot_dialog_action,
+                color="#27272a",
+            ).props("dense size=sm no-caps").classes("w-full").tooltip(
+                "Plot any 1D/2D dimension combination (Hovmöller, Lat×Time, Time×Pressure, Line, Contourf + Contour overlays)"
+            )
 
             status_label = ui.label("No file loaded").style("font-size: 11px; color: #94a3b8;")
 
@@ -2489,6 +2668,12 @@ async def plot_page():
                             on_click=open_formula_dialog,
                             color="#3f3f46",
                         ).props("dense").classes("flex-1")
+                        ui.button(
+                            "+ Script",
+                            icon="terminal",
+                            on_click=open_script_dialog,
+                            color="#3f3f46",
+                        ).props("dense").classes("flex-1").tooltip("Python Script Studio (xarray / NumPy / SciPy in isolated worker)")
 
                     async def open_diff_dialog():
                         await plot_dialogs.open_diff_dialog(_dlg_ctx())
@@ -2929,6 +3114,70 @@ async def plot_page():
 
                                 sc_clip_switch = ui.switch("Hide out-of-range (< Min / > Max)", value=False, on_change=_sc_clip).props("dense")
 
+                                ui.separator().classes("my-1 bg-zinc-800")
+
+                                async def _sc_relief_change(e=None):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l["type"] == "scalar":
+                                        rel_on = bool(sc_relief_switch.value)
+                                        rel_str = float(sc_relief_strength_slider.value or 1.2)
+                                        rel_az = int(round(float(sc_relief_az_slider.value or 315)))
+                                        rel_el = int(round(float(sc_relief_el_slider.value or 40)))
+                                        rel_style = str(sc_relief_style_select.value or "wispy")
+                                        rel_vol = bool(sc_relief_vol_switch.value)
+                                        l["reliefEnabled"] = rel_on
+                                        l["reliefStrength"] = rel_str
+                                        l["reliefAzimuth"] = rel_az
+                                        l["reliefElevation"] = rel_el
+                                        l["reliefStyle"] = rel_style
+                                        l["reliefVolumetric"] = rel_vol
+                                        sc_relief_strength_lbl.set_text(f"{rel_str:.2f}")
+                                        sc_relief_az_lbl.set_text(f"{rel_az}°")
+                                        sc_relief_el_lbl.set_text(f"{rel_el}°")
+                                        sc_relief_controls_col.set_visibility(rel_on)
+                                        await push_layer_style(l)
+
+                                sc_relief_switch = ui.switch(
+                                    "Data Relief Shading (Atmospheric)", value=False, on_change=_sc_relief_change
+                                ).props("dense").tooltip(
+                                    "Illuminate fine-scale wisps, swirls, and ridges directly from the scalar data field"
+                                )
+                                with ui.column().classes("w-full gap-1 pl-2") as sc_relief_controls_col:
+                                    sc_relief_style_select = ui.select(
+                                        label="Shading Style",
+                                        options={"wispy": "Atmospheric Wispy (Filaments)", "sculpted": "Sculpted 3D Relief"},
+                                        value="wispy",
+                                        on_change=_sc_relief_change,
+                                    ).props("dense outlined").classes("w-full")
+                                    sc_relief_vol_switch = ui.switch(
+                                        "Volumetric Glow Fade (transparent lows)",
+                                        value=False,
+                                        on_change=_sc_relief_change,
+                                    ).props("dense").tooltip(
+                                        "Smoothly dissolve low values into transparency so shaded plumes glow over the map"
+                                    )
+                                    with ui.row().classes("w-full items-center gap-2"):
+                                        ui.label("Depth").classes("text-xs text-zinc-400").style("width: 48px;")
+                                        sc_relief_strength_slider = ui.slider(
+                                            min=0.1, max=3.0, step=0.05, value=1.2, on_change=_sc_relief_change
+                                        ).classes("flex-1")
+                                        sc_relief_strength_lbl = ui.label("1.20").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
+                                    with ui.row().classes("w-full items-center gap-2"):
+                                        ui.label("Sun Az").classes("text-xs text-zinc-400").style("width: 48px;")
+                                        sc_relief_az_slider = ui.slider(
+                                            min=0, max=360, step=5, value=315, on_change=_sc_relief_change
+                                        ).classes("flex-1")
+                                        sc_relief_az_lbl = ui.label("315°").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
+                                    with ui.row().classes("w-full items-center gap-2"):
+                                        ui.label("Sun El").classes("text-xs text-zinc-400").style("width: 48px;")
+                                        sc_relief_el_slider = ui.slider(
+                                            min=10, max=80, step=2, value=40, on_change=_sc_relief_change
+                                        ).classes("flex-1")
+                                        sc_relief_el_lbl = ui.label("40°").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
+                                sc_relief_controls_col.set_visibility(False)
+
                     with ui.column().classes("w-full gap-2") as wind_editor_col:
                         with ui.expansion("Wind Components & Style", icon="air", value=True).classes(
                             "w-full bg-zinc-900 rounded"
@@ -3104,16 +3353,41 @@ async def plot_page():
                     wind_editor_col.set_visibility(False)
                     traj_editor_col.set_visibility(False)
 
-                # -------- TAB 3: MAP BASEMAP, PROJECTION, TITLE & CUSTOM LABELS --------
                 with ui.tab_panel(tab_labels).style("padding: 8px 2px;"):
                     ui.label("MAP PROJECTION (60 FPS GPU)").style("font-size: 10px; font-weight: 700; color: #f87171;")
 
                     async def _on_proj_change(e):
-                        if not e.value:
+                        if ps.syncing_proj or not e.value:
                             return
-                        _run_js(f"window._metplotCall('setProjection', {json.dumps({'mode': e.value, 'reset': True})})")
+                        _set_primary_projection(e.value, reset=True)
 
-                    with ui.row().classes("w-full gap-1 items-center mb-2"):
+                    def _on_proj_opts_change(_=None):
+                        if ps.syncing_proj:
+                            return
+                        ps.proj_cfg = normalize_projection_config({
+                            "mode": ps.proj_cfg.get("mode", "mercator"),
+                            "centerLon": float(clon_slider.value or 0.0),
+                            "polarMinLat": float(minlat_slider.value or 0.0),
+                            "showGraticule": bool(grat_sw.value),
+                            "showGratLabels": bool(grat_lbl_sw.value),
+                            "gratSpacing": grat_sp_sel.value or "auto",
+                            "rimStyle": rim_sel.value or "crisp",
+                            "discBackdrop": backdrop_sel.value or "auto",
+                        })
+                        clon_lbl.set_text(_format_meridian_text(ps.proj_cfg["centerLon"]))
+                        minlat_lbl.set_text(_format_polar_cutoff_text(ps.proj_cfg["polarMinLat"], ps.proj_cfg["mode"]))
+                        _push_projection_cfg(view_idx=None, reset=False)
+                        _save_session_snapshot(persist_disk=False)
+
+                    def _set_meridian_preset(lon_val: float) -> None:
+                        clon_slider.set_value(float(lon_val))
+                        _on_proj_opts_change()
+
+                    def _set_cutoff_preset(lat_val: float) -> None:
+                        minlat_slider.set_value(float(lat_val))
+                        _on_proj_opts_change()
+
+                    with ui.row().classes("w-full gap-1 items-center mb-1"):
                         proj_sel = ui.select(
                             label="Projection",
                             options=PROJECTION_OPTIONS,
@@ -3122,9 +3396,118 @@ async def plot_page():
                         ).props("dense outlined").classes("flex-1")
                         ui.button(
                             icon="restart_alt",
-                            on_click=lambda: _run_js(f"window._metplotCall('setProjection', {json.dumps({'mode': proj_sel.value, 'reset': True})})"),
+                            on_click=lambda: _set_primary_projection(proj_sel.value or "mercator", reset=True),
                             color="#27272a",
-                        ).props("dense").tooltip("Reset Projection View (Drag to rotate, Wheel to zoom)")
+                        ).props("dense").tooltip("Reset Projection View (Left-drag: Rotate, Right-drag: Pan, Wheel: Zoom)")
+
+                    with ui.column().classes("w-full gap-1 mb-2").style(
+                        "background: rgba(15, 23, 42, 0.45); border: 1px solid #27272a; "
+                        "border-radius: 8px; padding: 8px;"
+                    ) as non_merc_box:
+                        with ui.row().classes("w-full justify-between items-center"):
+                            ui.label("Central Meridian").style("font-size: 11px; color: #cbd5e1; font-weight: 600;")
+                            clon_lbl = ui.label("0°").style("font-size: 11px; color: #38bdf8; font-weight: 700;")
+                        clon_slider = ui.slider(
+                            min=-180,
+                            max=180,
+                            step=5,
+                            value=0,
+                            on_change=_on_proj_opts_change,
+                        ).classes("w-full")
+                        with ui.row().classes("w-full gap-1 flex-wrap"):
+                            for m_lbl, m_val in (("0°", 0.0), ("45°E", 45.0), ("105°E", 105.0), ("180°", 180.0), ("90°W", -90.0)):
+                                ui.button(
+                                    m_lbl,
+                                    on_click=lambda v=m_val: _set_meridian_preset(v),
+                                    color="#27272a",
+                                ).props("dense no-caps size=xs outline").style("color: #cbd5e1; border-color: #3f3f46;")
+
+                        with ui.column().classes("w-full gap-1 mt-1") as polar_only_box:
+                            with ui.row().classes("w-full justify-between items-center"):
+                                ui.label("Bounding Latitude").style("font-size: 11px; color: #cbd5e1; font-weight: 600;")
+                                minlat_lbl = ui.label("0° (Full Hemisphere)").style("font-size: 11px; color: #38bdf8; font-weight: 700;")
+                            minlat_slider = ui.slider(
+                                min=0,
+                                max=70,
+                                step=5,
+                                value=0,
+                                on_change=_on_proj_opts_change,
+                            ).classes("w-full")
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for c_lbl, c_val in (
+                                    ("0° Hem", 0.0),
+                                    ("15°", 15.0),
+                                    ("20° Mid", 20.0),
+                                    ("30° Vortex", 30.0),
+                                    ("45° Polar", 45.0),
+                                ):
+                                    ui.button(
+                                        c_lbl,
+                                        on_click=lambda v=c_val: _set_cutoff_preset(v),
+                                        color="#27272a",
+                                    ).props("dense no-caps size=xs outline").style("color: #cbd5e1; border-color: #3f3f46;")
+
+                        with ui.row().classes("w-full justify-between items-center mt-1"):
+                            grat_sw = ui.switch("Graticule", value=True, on_change=_on_proj_opts_change).props("dense")
+                            grat_lbl_sw = ui.switch("Degree Labels", value=True, on_change=_on_proj_opts_change).props("dense")
+
+                        with ui.row().classes("w-full gap-1 mt-1"):
+                            grat_sp_sel = ui.select(
+                                label="Grid",
+                                options={
+                                    "auto": "Auto",
+                                    "10x30": "10°/30°",
+                                    "15x30": "15°/30°",
+                                    "20x30": "20°/30°",
+                                    "30x60": "30°/60°",
+                                },
+                                value="auto",
+                                on_change=_on_proj_opts_change,
+                            ).props("dense outlined").classes("flex-1")
+                            rim_sel = ui.select(
+                                label="Rim",
+                                options={
+                                    "crisp": "Crisp",
+                                    "cyan": "Cyan",
+                                    "subtle": "Subtle",
+                                    "none": "None",
+                                },
+                                value="crisp",
+                                on_change=_on_proj_opts_change,
+                            ).props("dense outlined").classes("flex-1")
+                            backdrop_sel = ui.select(
+                                label="Disc",
+                                options={
+                                    "auto": "Auto",
+                                    "black": "Black",
+                                    "navy": "Navy",
+                                    "white": "White",
+                                    "transparent": "None",
+                                },
+                                value="auto",
+                                on_change=_on_proj_opts_change,
+                            ).props("dense outlined").classes("flex-1")
+
+                        ui.label("Left-drag: Rotate • Right-drag: Pan • Wheel: Zoom • Dbl-click: Center").style(
+                            "font-size: 10px; color: #94a3b8; margin-top: 2px;"
+                        )
+
+                    non_merc_box.set_visibility(False)
+                    polar_only_box.set_visibility(False)
+                    proj_ui.update({
+                        "proj_sel": proj_sel,
+                        "non_merc_box": non_merc_box,
+                        "polar_only_box": polar_only_box,
+                        "clon_slider": clon_slider,
+                        "clon_lbl": clon_lbl,
+                        "minlat_slider": minlat_slider,
+                        "minlat_lbl": minlat_lbl,
+                        "grat_sw": grat_sw,
+                        "grat_lbl_sw": grat_lbl_sw,
+                        "grat_sp_sel": grat_sp_sel,
+                        "rim_sel": rim_sel,
+                        "backdrop_sel": backdrop_sel,
+                    })
 
                     ui.separator().classes("mb-2")
                     ui.label("BASEMAP & TILE OVERLAYS (MANAGE IN /settings)").style("font-size: 10px; font-weight: 700; color: #94a3b8;")
@@ -3408,7 +3791,7 @@ async def plot_page():
                             await sync_view_to_gl(vi, fit_bounds=False)
                             pr = ps.mv_views[vi].get("proj", "mercator")
                             if pr != "mercator":
-                                _run_js(f"window._metplotCallView({vi}, 'setProjection', {json.dumps({'mode': pr, 'reset': True})})")
+                                _push_projection_cfg(view_idx=vi, reset=True)
                         await push_global_map_settings()
                         _run_js(f"window._metplotCallAll({_mv_count()}, 'setCanvasTheme', {json.dumps(mv_ui_state.theme)})")
                         await push_hud_config()
@@ -3430,7 +3813,7 @@ async def plot_page():
                     def _on_theme_change(e):
                         mv_ui_state.theme = e.value or "dark"
                         bg = "#f8fafc" if mv_ui_state.theme == "light" else "#060b16"
-                        views_grid.style(replace=f"background: {bg};")
+                        views_grid.style(f"background: {bg};")
                         _run_js(f"window._metplotCallAll({_mv_count()}, 'setCanvasTheme', {json.dumps(mv_ui_state.theme)})")
 
                     theme_sel = ui.select(
@@ -3438,6 +3821,24 @@ async def plot_page():
                         value="dark",
                         on_change=_on_theme_change,
                     ).props("dense outlined").style("width: 122px;").tooltip("Background theme for Globe / Polar / Flat projections")
+
+                    def _on_toolbar_proj_change(e):
+                        if ps.syncing_proj or not e.value:
+                            return
+                        _set_primary_projection(e.value, reset=True)
+
+                    toolbar_proj_sel = ui.select(
+                        options={
+                            "mercator": "Map (Mercator)",
+                            "orthographic": "3D Globe",
+                            "polar_north": "North Polar",
+                            "polar_south": "South Polar",
+                            "equirectangular": "Global Flat",
+                        },
+                        value=ps.proj_cfg.get("mode", "mercator"),
+                        on_change=_on_toolbar_proj_change,
+                    ).props("dense outlined").style("width: 142px;").tooltip("Switch primary map projection (60 FPS WebGL2)")
+                    proj_ui["toolbar_proj_sel"] = toolbar_proj_sel
 
                     def _on_clean_toggle(e):
                         mv_ui_state.clean_mode = bool(e.value)
@@ -3577,9 +3978,14 @@ async def plot_page():
                         await sync_view_to_gl(idx, fit_bounds=False)
 
                     async def _on_v_proj(e, idx=vi):
+                        if ps.syncing_proj:
+                            return
                         pr = e.value or "mercator"
+                        if idx == 0:
+                            _set_primary_projection(pr, reset=True)
+                            return
                         ps.mv_views[idx]["proj"] = pr
-                        _run_js(f"window._metplotCallView({idx}, 'setProjection', {json.dumps({'mode': pr, 'reset': True})})")
+                        _push_projection_cfg(view_idx=idx, reset=True)
 
                     l_sel = ui.select(
                         options=_mv_layer_opts(),
@@ -3588,7 +3994,7 @@ async def plot_page():
                     ).props("dense borderless").style("flex: 1; min-width: 110px; font-size: 11px;")
                     mv_layer_selects[vi] = l_sel
 
-                    ui.select(
+                    p_sel = ui.select(
                         options={
                             "mercator": "Map (Mercator)",
                             "orthographic": "3D Globe",
@@ -3599,6 +4005,7 @@ async def plot_page():
                         value=ps.mv_views[vi]["proj"],
                         on_change=_on_v_proj,
                     ).props("dense borderless").style("width: 125px; font-size: 11px;")
+                    mv_proj_selects[vi] = p_sel
                 mv_pane_headers.append(hdr)
                 return hdr
 
@@ -3624,6 +4031,9 @@ async def plot_page():
                 for k in list(mv_layer_selects.keys()):
                     if k != 0:
                         mv_layer_selects.pop(k, None)
+                for k in list(mv_proj_selects.keys()):
+                    if k != 0:
+                        mv_proj_selects.pop(k, None)
 
                 layout = ps.mv_layout
                 show_hdr = (layout != "1") and (not mv_ui_state.clean_mode)
@@ -3793,7 +4203,8 @@ async def plot_page():
     plot_app_state.active_snapshot_fn = _build_plot_snapshot
 
     def _on_plot_disconnect() -> None:
-        _save_session_snapshot(persist_disk=True)
+        if ps.session_ready:
+            _save_session_snapshot(persist_disk=True)
         if plot_app_state.active_snapshot_fn is _build_plot_snapshot:
             plot_app_state.active_snapshot_fn = None
 
@@ -3812,67 +4223,73 @@ async def plot_page():
             await load_dataset_path(extra_f, append=True)
         await _apply_plot_snapshot(snap, is_session_restore=True)
         await push_playback()
+        ps.session_ready = True
         _save_session_snapshot(persist_disk=True)
 
     async def _startup_autoload():
-        await asyncio.sleep(0.35)
-        await push_hud_config()
-        if plot_app_state.pending_file:
-            target = plot_app_state.pending_file
-            want_restore = bool(plot_app_state.restore_recent_session)
-            plot_app_state.pending_file = None
-            plot_app_state.restore_recent_session = False
-            if want_restore:
-                rsnap = preset_store.get_recent_session(target)
-                if rsnap:
-                    await _load_files_and_apply_session(rsnap, fallback_file=target)
-                    ui.notify(f"Restored saved plot settings for {Path(target).name}.", type="positive")
+        try:
+            await asyncio.sleep(0.35)
+            await push_hud_config()
+            if plot_app_state.pending_file:
+                target = plot_app_state.pending_file
+                want_restore = bool(plot_app_state.restore_recent_session)
+                plot_app_state.pending_file = None
+                plot_app_state.restore_recent_session = False
+                if want_restore:
+                    rsnap = preset_store.get_recent_session(target)
+                    if rsnap:
+                        await _load_files_and_apply_session(rsnap, fallback_file=target)
+                        ui.notify(f"Restored saved plot settings for {Path(target).name}.", type="positive")
+                    else:
+                        await load_dataset_path(target, append=False)
+                        ps.session_ready = True
+                        _save_session_snapshot()
                 else:
                     await load_dataset_path(target, append=False)
+                    ps.session_ready = True
                     _save_session_snapshot()
-            else:
-                await load_dataset_path(target, append=False)
-                _save_session_snapshot()
-        elif dataset_mgr.file_path:
-            empty_state_overlay.set_visibility(False)
-            ps.meta = dataset_mgr.get_metadata()
-            ps.loaded_files = [ps.meta["file_path"]]
-            file_path_input.set_value(ps.meta["file_path"])
-            status_label.set_text(f"Loaded: {ps.meta['file_name']} ({len(ps.meta['variables'])} vars)")
-            var_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
-            sc_var_select.set_options(var_opts)
-            w_u_select.set_options(var_opts)
-            w_v_select.set_options(var_opts)
-            if plot_app_state.saved_session:
-                await _apply_plot_snapshot(plot_app_state.saved_session, is_session_restore=True)
-            else:
-                await add_scalar_layer_action(ps.meta["variables"][0]["key"], mode=0, opacity=1.0, fit=True)
-        elif plot_app_state.saved_session:
-            await _apply_plot_snapshot(plot_app_state.saved_session, is_session_restore=True)
-        else:
-            last_snap = preset_store.load_last_session()
-            last_files = (last_snap or {}).get("loaded_files") or []
-            if last_snap and last_files and Path(last_files[0]).exists():
-                await _load_files_and_apply_session(last_snap)
-                n_lyrs = len(last_snap.get("layers") or [])
-                ui.notify(
-                    f"Restored last session: {Path(last_files[0]).name} ({n_lyrs} layer(s)).",
-                    type="positive",
+            elif dataset_mgr.file_path:
+                empty_state_overlay.set_visibility(False)
+                ps.meta = dataset_mgr.get_metadata()
+                saved = plot_app_state.saved_session
+                if not (isinstance(saved, dict) and (saved.get("layers") or [])):
+                    saved = preset_store.get_recent_session(dataset_mgr.file_path)
+                saved_files = (saved or {}).get("loaded_files") if isinstance(saved, dict) else None
+                ps.loaded_files = (
+                    list(saved_files)
+                    if (isinstance(saved_files, list) and saved_files)
+                    else [ps.meta["file_path"]]
                 )
-        if plot_app_state.pending_project:
-            proj_path = plot_app_state.pending_project
-            plot_app_state.pending_project = None
-            if Path(proj_path).exists():
-                try:
-                    proj = json.loads(Path(proj_path).read_text(encoding="utf-8"))
-                    skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
-                    _save_session_snapshot()
-                    msg = f"Applied template {Path(proj_path).name}"
-                    if skipped:
-                        msg += f" (unmatched: {', '.join(skipped)})"
-                    ui.notify(msg, type="positive" if not skipped else "warning")
-                except Exception as exc:
-                    ui.notify(f"Failed to apply template: {exc}", type="negative")
+                file_path_input.set_value(ps.meta["file_path"])
+                status_label.set_text(f"Loaded: {ps.meta['file_name']} ({len(ps.meta['variables'])} vars)")
+                var_opts = {v["key"]: v["label"] for v in ps.meta["variables"]}
+                sc_var_select.set_options(var_opts)
+                w_u_select.set_options(var_opts)
+                w_v_select.set_options(var_opts)
+                if isinstance(saved, dict) and (saved.get("layers") or []):
+                    await _apply_plot_snapshot(saved, is_session_restore=True)
+                    await push_playback()
+                if not ps.layers and ps.meta.get("variables"):
+                    await add_scalar_layer_action(ps.meta["variables"][0]["key"], mode=0, opacity=1.0, fit=True)
+                ps.session_ready = True
+                _save_session_snapshot(persist_disk=False)
+            if plot_app_state.pending_project:
+                proj_path = plot_app_state.pending_project
+                plot_app_state.pending_project = None
+                if Path(proj_path).exists():
+                    try:
+                        proj = json.loads(Path(proj_path).read_text(encoding="utf-8"))
+                        skipped = await _apply_plot_snapshot(proj, is_session_restore=False)
+                        ps.session_ready = True
+                        _save_session_snapshot()
+                        msg = f"Applied template {Path(proj_path).name}"
+                        if skipped:
+                            msg += f" (unmatched: {', '.join(skipped)})"
+                        ui.notify(msg, type="positive" if not skipped else "warning")
+                    except Exception as exc:
+                        ui.notify(f"Failed to apply template: {exc}", type="negative")
+        finally:
+            ps.session_ready = True
 
     ui.timer(0.1, _startup_autoload, once=True)
 

@@ -4,14 +4,14 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MetPlot Multi-Layer Map</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
 <link rel="stylesheet" href="/static/figure_builder.css" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="/static/figure_builder.js"></script>
 <style>
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
-    overflow: hidden; background: #121216;
+    overflow: hidden; background: var(--mp-canvas-bg, #121216);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   #map {
@@ -144,8 +144,26 @@
   #drop-overlay.open {
     display: flex;
   }
-  .leaflet-control-attribution {
+  .maplibregl-ctrl-attrib,
+  .maplibregl-ctrl-logo {
     display: none !important;
+  }
+  .maplibregl-ctrl-top-left {
+    z-index: 820 !important;
+  }
+  .maplibregl-ctrl-group {
+    background: rgba(24, 24, 27, 0.88) !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4) !important;
+  }
+  .maplibregl-ctrl-group button + button {
+    border-top: 1px solid rgba(255, 255, 255, 0.14) !important;
+  }
+  .maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+    filter: invert(0.92);
+  }
+  .maplibregl-canvas {
+    outline: none !important;
   }
   .label-place-cursor {
     cursor: crosshair !important;
@@ -385,7 +403,7 @@
 
 <script>
 (() => {
-  // ---------------- 1. Leaflet OSM Map (Strictly NO CartoDB) ----------------
+  // ---------------- 1. MapLibre GL GPU Basemap & Fast Analytical Mercator Adapter ----------------
   const BASEMAPS = {
     osm: {
       url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
@@ -404,17 +422,179 @@
     },
   };
 
-  const map = L.map('map', {
-    center: [25, 20],
-    zoom: 3,
-    zoomControl: true,
-    attributionControl: false,
-    preferCanvas: true,
-    worldCopyJump: false,
-  });
+  function _expandTileUrls(url) {
+    const clean = String(url || '').replace(/\{r\}/g, '');
+    if (clean.includes('{s}')) {
+      return ['a', 'b', 'c'].map(s => clean.replace(/\{s\}/g, s));
+    }
+    return [clean];
+  }
 
-  let currentTileLayer = null;
-  let activeOverlayTiles = [];
+  function _mlMercY(lat) {
+    const clamped = Math.max(-85.05112878, Math.min(85.05112878, Number(lat)));
+    const rad = clamped * Math.PI / 180;
+    return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+  }
+
+  const glMap = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {},
+      layers: [
+        { id: 'mp-bg', type: 'background', paint: { 'background-color': '#1a1d24' } },
+      ],
+    },
+    center: [20, 25],
+    zoom: 2,
+    minZoom: 0,
+    maxZoom: 18,
+    dragRotate: false,
+    pitchWithRotate: false,
+    touchPitch: false,
+    attributionControl: false,
+    preserveDrawingBuffer: true,
+    renderWorldCopies: true,
+    fadeDuration: 80,
+  });
+  glMap.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-left');
+
+  let _mapStyleReady = false;
+  let _pendingBasemapCfg = null;
+  let _pendingOverlayCfgs = [];
+  let _activeOverlayLayerIds = [];
+
+  function _mlGetSize() {
+    const el = glMap.getContainer();
+    return { x: Math.max(1, el.clientWidth || 1), y: Math.max(1, el.clientHeight || 1) };
+  }
+
+  function _mlLatLngToContainerPoint(ll) {
+    const lat = Array.isArray(ll) ? Number(ll[0]) : Number(ll.lat);
+    const lon = Array.isArray(ll) ? Number(ll[1]) : Number(ll.lng !== undefined ? ll.lng : ll.lon);
+    const sz = _mlGetSize();
+    const worldSize = 512 * Math.pow(2, glMap.getZoom());
+    const c = glMap.getCenter();
+    const cx = ((c.lng + 180) / 360) * worldSize;
+    const cy = (0.5 - _mlMercY(c.lat) / (2 * Math.PI)) * worldSize;
+    const px = ((lon + 180) / 360) * worldSize - cx + sz.x * 0.5;
+    const py = (0.5 - _mlMercY(lat) / (2 * Math.PI)) * worldSize - cy + sz.y * 0.5;
+    return { x: px, y: py };
+  }
+
+  function _mlContainerPointToLatLng(pt) {
+    const x = Array.isArray(pt) ? Number(pt[0]) : Number(pt.x);
+    const y = Array.isArray(pt) ? Number(pt[1]) : Number(pt.y);
+    const sz = _mlGetSize();
+    const worldSize = 512 * Math.pow(2, glMap.getZoom());
+    const c = glMap.getCenter();
+    const cx = ((c.lng + 180) / 360) * worldSize;
+    const cy = (0.5 - _mlMercY(c.lat) / (2 * Math.PI)) * worldSize;
+    const lng = ((cx + (x - sz.x * 0.5)) / worldSize) * 360 - 180;
+    const normY = (cy + (y - sz.y * 0.5)) / worldSize;
+    const mercN = Math.PI * (1 - 2 * normY);
+    const lat = (Math.atan(Math.sinh(mercN)) * 180) / Math.PI;
+    return { lat, lng };
+  }
+
+  function _mlGetBounds() {
+    const sz = _mlGetSize();
+    const tl = _mlContainerPointToLatLng([0, 0]);
+    const br = _mlContainerPointToLatLng([sz.x, sz.y]);
+    const north = Math.max(tl.lat, br.lat);
+    const south = Math.min(tl.lat, br.lat);
+    const west = Math.min(tl.lng, br.lng);
+    const east = Math.max(tl.lng, br.lng);
+    return {
+      getNorth: () => north,
+      getSouth: () => south,
+      getWest: () => west,
+      getEast: () => east,
+    };
+  }
+
+  const map = {
+    glMap,
+    getSize: _mlGetSize,
+    getCenter: () => {
+      const c = glMap.getCenter();
+      return { lat: c.lat, lng: c.lng };
+    },
+    getZoom: () => glMap.getZoom() + 1,
+    getBounds: _mlGetBounds,
+    latLngToContainerPoint: _mlLatLngToContainerPoint,
+    containerPointToLatLng: _mlContainerPointToLatLng,
+    setView(center, zoom) {
+      const lat = Array.isArray(center) ? Number(center[0]) : Number(center.lat);
+      const lng = Array.isArray(center) ? Number(center[1]) : Number(center.lng);
+      const z = (zoom !== undefined && zoom !== null) ? Math.max(0, Number(zoom) - 1) : glMap.getZoom();
+      glMap.jumpTo({ center: [lng, Math.max(-85, Math.min(85, lat))], zoom: z });
+    },
+    fitBounds(bounds, opts = {}) {
+      let south, west, north, east;
+      if (bounds && typeof bounds.getSouth === 'function') {
+        south = bounds.getSouth();
+        north = bounds.getNorth();
+        west = bounds.getWest();
+        east = bounds.getEast();
+      } else if (Array.isArray(bounds) && bounds.length === 2) {
+        south = Math.min(Number(bounds[0][0]), Number(bounds[1][0]));
+        north = Math.max(Number(bounds[0][0]), Number(bounds[1][0]));
+        west = Math.min(Number(bounds[0][1]), Number(bounds[1][1]));
+        east = Math.max(Number(bounds[0][1]), Number(bounds[1][1]));
+      } else {
+        return;
+      }
+      south = Math.max(-85, Math.min(85, south));
+      north = Math.max(-85, Math.min(85, north));
+      if (north - south < 0.01 || east - west < 0.01) return;
+      const rawPad = opts && opts.padding !== undefined ? opts.padding : 0;
+      const pad = Array.isArray(rawPad) ? Math.max(0, Number(rawPad[0] || 0)) : Math.max(0, Number(rawPad || 0));
+      try {
+        glMap.fitBounds([[west, south], [east, north]], {
+          padding: pad,
+          animate: false,
+          maxZoom: 16,
+        });
+      } catch (e) {}
+    },
+    setMaxBounds(bounds) {
+      if (!bounds) {
+        glMap.setMaxBounds(null);
+        return;
+      }
+      if (Array.isArray(bounds) && bounds.length === 2) {
+        const south = Math.max(-85, Math.min(Number(bounds[0][0]), Number(bounds[1][0])));
+        const north = Math.min(85, Math.max(Number(bounds[0][0]), Number(bounds[1][0])));
+        const west = Math.min(Number(bounds[0][1]), Number(bounds[1][1]));
+        const east = Math.max(Number(bounds[0][1]), Number(bounds[1][1]));
+        try {
+          glMap.setMaxBounds([[west, south], [east, north]]);
+        } catch (e) {}
+      }
+    },
+    invalidateSize() {
+      glMap.resize();
+    },
+    dragging: {
+      enable: () => glMap.dragPan.enable(),
+      disable: () => glMap.dragPan.disable(),
+    },
+    on(eventsStr, handler) {
+      const names = String(eventsStr || '').trim().split(/\s+/);
+      for (const evName of names) {
+        if (!evName) continue;
+        if (evName === 'click' || evName === 'mousedown' || evName === 'mousemove' || evName === 'mouseup') {
+          glMap.on(evName, (e) => {
+            const ll = e.lngLat ? { lat: e.lngLat.lat, lng: e.lngLat.lng } : _mlContainerPointToLatLng([e.point.x, e.point.y]);
+            handler({ latlng: ll, originalEvent: e.originalEvent || {}, point: e.point });
+          });
+        } else {
+          glMap.on(evName, handler);
+        }
+      }
+    },
+  };
 
   // Crisp 60 FPS Vector Coastlines, Country Borders & Place Labels (Natural Earth 50m)
   const vectorBorders = {
@@ -510,7 +690,9 @@
   function drawSpaghettiOverlay(ctx, W, H) {
     if (!spaghettiState.enabled || !spaghettiState.data) return;
     const isMerc = projState.mode === 'mercator';
+    const isPolar = _isPolarMode();
     const shifts = isMerc ? [-360, 0, 360] : [0];
+    const maxJump = isPolar ? Math.max(W, H) * 0.45 * Math.max(1, projState.scale) : 120;
     const strokePoly = (pts) => {
       if (!pts || pts.length < 2) return;
       for (let si = 0; si < shifts.length; si++) {
@@ -519,9 +701,9 @@
         let prevX = 0, prevY = 0;
         ctx.beginPath();
         for (let i = 0; i < pts.length; i++) {
-          const p = projectLatLon(pts[i][1], pts[i][0] + sh, W, H);
+          const p = projectLatLon(pts[i][1], pts[i][0] + sh, W, H, !isMerc);
           if (!p) { started = false; continue; }
-          if (!started || Math.hypot(p[0] - prevX, p[1] - prevY) > 120) {
+          if (!started || Math.hypot(p[0] - prevX, p[1] - prevY) > maxJump) {
             ctx.moveTo(p[0], p[1]);
             started = true;
           } else {
@@ -699,12 +881,20 @@
     const allTr = getActiveTrajectories();
     if (!allTr.length) return;
     const isMerc = projState.mode === 'mercator';
+    const isPolar = _isPolarMode();
+    const disc = _getDiscGeometry(W, H);
     const shifts = isMerc ? [-360, 0, 360] : [0];
     const isLight = (projState.theme === 'light' && !isMerc);
-    const maxSegPx = Math.max(W, H) * 0.45;
+    const maxSegPx = Math.max(W, H) * 0.45 * (isPolar ? Math.max(1, projState.scale) : 1);
     let legendMode = null;
 
     ctx.save();
+    if (disc.isDisc) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(disc.cx, disc.cy, disc.rimR, 0, Math.PI * 2);
+      ctx.clip();
+    }
     for (const group of allTr) {
       ctx.globalAlpha = Number(group.opacity ?? 1.0);
       const tracks = group.tracks || [];
@@ -724,10 +914,10 @@
           const sh = shifts[si];
           // 1. Draw colored trajectory segments
           for (let i = 0; i < pts.length - 1; i++) {
-            const p0 = projectLatLon(pts[i].lat, pts[i].lon + sh, W, H);
-            const p1 = projectLatLon(pts[i + 1].lat, pts[i + 1].lon + sh, W, H);
+            const p0 = projectLatLon(pts[i].lat, pts[i].lon + sh, W, H, !isMerc);
+            const p1 = projectLatLon(pts[i + 1].lat, pts[i + 1].lon + sh, W, H, !isMerc);
             if (!p0 || !p1) continue;
-            if (Math.abs(pts[i + 1].lon - pts[i].lon) > 180) continue;
+            if (!isPolar && Math.abs(pts[i + 1].lon - pts[i].lon) > 180) continue;
             if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxSegPx) continue;
             const frac = i / Math.max(1, pts.length - 1);
             const segT = (pts[i].t + pts[i + 1].t) * 0.5;
@@ -846,6 +1036,10 @@
       }
     }
 
+    if (disc.isDisc) {
+      ctx.restore();
+    }
+
     if (legendMode) {
       ctx.globalAlpha = 1.0;
       const lw = 176, lh = 44;
@@ -905,6 +1099,65 @@
     if (!skipOverlay) renderOverlay();
   }
 
+  function _applyRasterLayers() {
+    if (!_mapStyleReady) return;
+
+    if (glMap.getLayer('mp-basemap')) glMap.removeLayer('mp-basemap');
+    if (glMap.getSource('mp-basemap')) glMap.removeSource('mp-basemap');
+    for (const lid of _activeOverlayLayerIds) {
+      if (glMap.getLayer(lid)) glMap.removeLayer(lid);
+      if (glMap.getSource(lid)) glMap.removeSource(lid);
+    }
+    _activeOverlayLayerIds = [];
+
+    if (_pendingBasemapCfg && _pendingBasemapCfg.url) {
+      const cfg = _pendingBasemapCfg;
+      glMap.addSource('mp-basemap', {
+        type: 'raster',
+        tiles: _expandTileUrls(cfg.url),
+        tileSize: 256,
+        maxzoom: Math.min(22, Number(cfg.maxZoom || 18)),
+      });
+      glMap.addLayer({
+        id: 'mp-basemap',
+        type: 'raster',
+        source: 'mp-basemap',
+        paint: {
+          'raster-opacity': Number(cfg.opacity ?? 1.0),
+          'raster-fade-duration': 80,
+        },
+      });
+    }
+
+    if (Array.isArray(_pendingOverlayCfgs)) {
+      _pendingOverlayCfgs.forEach((cfg, idx) => {
+        if (!cfg || !cfg.url) return;
+        const lid = `mp-overlay-${idx}`;
+        glMap.addSource(lid, {
+          type: 'raster',
+          tiles: _expandTileUrls(cfg.url),
+          tileSize: 256,
+          maxzoom: Math.min(22, Number(cfg.maxZoom || 18)),
+        });
+        glMap.addLayer({
+          id: lid,
+          type: 'raster',
+          source: lid,
+          paint: {
+            'raster-opacity': Number(cfg.opacity ?? 0.9),
+            'raster-fade-duration': 80,
+          },
+        });
+        _activeOverlayLayerIds.push(lid);
+      });
+    }
+  }
+
+  glMap.on('load', () => {
+    _mapStyleReady = true;
+    _applyRasterLayers();
+  });
+
   function setBasemap(key) {
     const cfg = BASEMAPS[key] || BASEMAPS.osm;
     setBasemapConfig(cfg);
@@ -912,29 +1165,13 @@
 
   function setBasemapConfig(cfg) {
     if (!cfg || !cfg.url) return;
-    if (currentTileLayer) map.removeLayer(currentTileLayer);
-    currentTileLayer = L.tileLayer(cfg.url, {
-      attribution: '',
-      maxZoom: Number(cfg.maxZoom || 18),
-      opacity: Number(cfg.opacity ?? 1.0),
-      crossOrigin: 'anonymous',
-    }).addTo(map);
+    _pendingBasemapCfg = cfg;
+    _applyRasterLayers();
   }
 
   function setTileOverlays(overlayCfgs) {
-    for (const tl of activeOverlayTiles) map.removeLayer(tl);
-    activeOverlayTiles = [];
-    if (!Array.isArray(overlayCfgs)) return;
-    for (const cfg of overlayCfgs) {
-      if (!cfg || !cfg.url) continue;
-      const tl = L.tileLayer(cfg.url, {
-        attribution: '',
-        maxZoom: Number(cfg.maxZoom || 18),
-        opacity: Number(cfg.opacity ?? 0.9),
-        crossOrigin: 'anonymous',
-      }).addTo(map);
-      activeOverlayTiles.push(tl);
-    }
+    _pendingOverlayCfgs = Array.isArray(overlayCfgs) ? overlayCfgs : [];
+    _applyRasterLayers();
   }
   setBasemap('osm');
 
@@ -967,7 +1204,6 @@
   }
 
   // ---------------- 2. Shift+Drag Box & Click-to-Place Label ----------------
-  let regionRect = null;
   let regionBounds = null;
   let isDrawingBox = false;
   let boxStartLatLng = null;
@@ -980,11 +1216,14 @@
   // Analysis pick modes: null | 'meteogram' | 'skewt' | 'xsec'
   let analysisPickMode = null;
   let xsecStartLatLng = null;
-  let analysisOverlayGroup = L.layerGroup().addTo(map);
+  let analysisMarkers = []; // [{ lat, lon, fillColor, label }]
+  let analysisLines = [];   // [{ lat1, lon1, lat2, lon2, color }]
 
   function clearAnalysisGraphics() {
-    analysisOverlayGroup.clearLayers();
+    analysisMarkers = [];
+    analysisLines = [];
     xsecStartLatLng = null;
+    renderOverlay();
   }
 
   function _showHintBanner(text, accentColor) {
@@ -1119,7 +1358,7 @@
       hoverEl.style.bottom = dockBottom ? '70px' : '14px';
     }
     if (dockBottom) {
-      document.body.style.background = _projBgColor();
+      document.documentElement.style.setProperty('--mp-canvas-bg', _projBgColor());
     }
     map.invalidateSize({ animate: false });
   }
@@ -1129,33 +1368,32 @@
     lon = Number(lon.toFixed(4));
     if (analysisPickMode === 'meteogram' || analysisPickMode === 'skewt' || analysisPickMode === 'trajectory') {
       const modeNow = analysisPickMode;
-      analysisOverlayGroup.clearLayers();
+      analysisMarkers = [];
+      analysisLines = [];
       if (modeNow !== 'trajectory') {
-        L.circleMarker([lat, lon], {
-          radius: 6, color: '#ffffff', weight: 2, fillColor: modeNow === 'skewt' ? '#facc15' : '#38bdf8', fillOpacity: 0.95,
-        }).addTo(analysisOverlayGroup);
+        analysisMarkers.push({
+          lat,
+          lon,
+          fillColor: modeNow === 'skewt' ? '#facc15' : '#38bdf8',
+          label: '',
+        });
       }
       setAnalysisPickMode(null);
+      renderOverlay();
       window.parent.postMessage({ type: 'metplot_point_picked', mode: modeNow, lat, lon }, '*');
       return;
     }
     if (analysisPickMode === 'xsec') {
       if (!xsecStartLatLng) {
         xsecStartLatLng = [lat, lon];
-        analysisOverlayGroup.clearLayers();
-        L.circleMarker([lat, lon], {
-          radius: 6, color: '#ffffff', weight: 2, fillColor: '#ef4444', fillOpacity: 1,
-        }).bindTooltip('A', { permanent: true, direction: 'top' }).addTo(analysisOverlayGroup);
+        analysisMarkers = [{ lat, lon, fillColor: '#ef4444', label: 'A' }];
+        analysisLines = [];
         _showHintBanner(`Cross-Section: Point A (${lat.toFixed(2)}, ${lon.toFixed(2)}) set — now click Point B`, '#f87171');
         renderOverlay();
       } else {
         const [lat1, lon1] = xsecStartLatLng;
-        L.circleMarker([lat, lon], {
-          radius: 6, color: '#ffffff', weight: 2, fillColor: '#ef4444', fillOpacity: 1,
-        }).bindTooltip('B', { permanent: true, direction: 'top' }).addTo(analysisOverlayGroup);
-        L.polyline([[lat1, lon1], [lat, lon]], {
-          color: '#ef4444', weight: 2.5, dashArray: '6,5',
-        }).addTo(analysisOverlayGroup);
+        analysisMarkers.push({ lat, lon, fillColor: '#ef4444', label: 'B' });
+        analysisLines.push({ lat1, lon1, lat2: lat, lon2: lon, color: '#ef4444' });
         setAnalysisPickMode(null);
         renderOverlay();
         window.parent.postMessage({ type: 'metplot_xsec_picked', lat1, lon1, lat2: lat, lon2: lon }, '*');
@@ -1185,34 +1423,34 @@
       map.dragging.disable();
       isDrawingBox = true;
       boxStartLatLng = e.latlng;
-      if (regionRect) { map.removeLayer(regionRect); regionRect = null; }
-      regionRect = L.rectangle([boxStartLatLng, boxStartLatLng], {
-        color: '#ef4444', weight: 2, dashArray: '6,4', fillOpacity: 0.08,
-      }).addTo(map);
+      regionBounds = [
+        Number(boxStartLatLng.lat.toFixed(3)),
+        Number(boxStartLatLng.lat.toFixed(3)),
+        Number(boxStartLatLng.lng.toFixed(3)),
+        Number(boxStartLatLng.lng.toFixed(3)),
+      ];
+      renderOverlay();
     }
   });
 
   map.on('mousemove', (e) => {
     updateHoverReadout(e.latlng);
-    if (isDrawingBox && regionRect) {
-      regionRect.setBounds([
-        [Math.min(boxStartLatLng.lat, e.latlng.lat), Math.min(boxStartLatLng.lng, e.latlng.lng)],
-        [Math.max(boxStartLatLng.lat, e.latlng.lat), Math.max(boxStartLatLng.lng, e.latlng.lng)],
-      ]);
+    if (isDrawingBox && boxStartLatLng) {
+      regionBounds = [
+        Number(Math.max(boxStartLatLng.lat, e.latlng.lat).toFixed(3)),
+        Number(Math.min(boxStartLatLng.lat, e.latlng.lat).toFixed(3)),
+        Number(Math.min(boxStartLatLng.lng, e.latlng.lng).toFixed(3)),
+        Number(Math.max(boxStartLatLng.lng, e.latlng.lng).toFixed(3)),
+      ];
+      renderOverlay();
     }
   });
 
   map.on('mouseup', () => {
-    if (isDrawingBox && regionRect) {
+    if (isDrawingBox) {
       isDrawingBox = false;
       map.dragging.enable();
-      const b = regionRect.getBounds();
-      regionBounds = [
-        Number(b.getNorth().toFixed(3)),
-        Number(b.getSouth().toFixed(3)),
-        Number(b.getWest().toFixed(3)),
-        Number(b.getEast().toFixed(3)),
-      ];
+      renderOverlay();
     }
   });
 
@@ -1254,6 +1492,9 @@
   uniform vec4 u_viewBounds;     // (lonMin, lonMax, mercTop, mercBot)
   uniform int u_projMode;        // 0=mercator, 1=orthographic, 2=polar_north, 3=polar_south, 4=equirectangular
   uniform vec4 u_projParams;     // (centerLonDeg, centerLatDeg, scale, aspect)
+  uniform vec3 u_projExtra;      // (panX, panY, polarRhoMax)
+  uniform int u_isBackdropPass;
+  uniform vec4 u_backdropColor;
   uniform float u_vmin;
   uniform float u_vmax;
   uniform float u_opacity;
@@ -1268,6 +1509,12 @@
   uniform vec2 u_qRangeA;
   uniform int u_isUint16B;
   uniform vec2 u_qRangeB;
+  uniform int u_reliefEnabled;
+  uniform float u_reliefStrength;
+  uniform float u_reliefAzimuth;
+  uniform float u_reliefElevation;
+  uniform int u_reliefStyle;
+  uniform int u_reliefVolumetric;
 
   const float PI = 3.141592653589793;
   const float SENTINEL = -1.0e20;
@@ -1286,32 +1533,104 @@
     return v;
   }
 
-  float sampleTex(sampler2D tex, vec2 normUV, int isU16, vec2 qRange, out bool valid) {
+  float sampleTex(sampler2D tex, vec2 normUV, int isU16, vec2 qRange, bool wrapPeriodic, out bool valid) {
     ivec2 maxC = ivec2(u_gridSize) - ivec2(1, 1);
-    vec2 fc = normUV * (u_gridSize - 1.0);
-    ivec2 i0 = clamp(ivec2(floor(fc)), ivec2(0, 0), maxC);
-    ivec2 i1 = min(i0 + ivec2(1, 1), maxC);
-    vec2 f = fract(fc);
+    int ix0, ix1;
+    float tx;
+    if (wrapPeriodic) {
+      float wF = max(u_gridSize.x, 1.0);
+      int wI = max(int(wF), 1);
+      float fx = fract(normUV.x) * wF;
+      ix0 = int(floor(fx)) % wI;
+      if (ix0 < 0) ix0 += wI;
+      ix1 = (ix0 + 1) % wI;
+      tx = fract(fx);
+    } else {
+      float fx = clamp(normUV.x, 0.0, 1.0) * (u_gridSize.x - 1.0);
+      ix0 = clamp(int(floor(fx)), 0, maxC.x);
+      ix1 = min(ix0 + 1, maxC.x);
+      tx = fract(fx);
+    }
+    float fy = clamp(normUV.y, 0.0, 1.0) * (u_gridSize.y - 1.0);
+    int iy0 = clamp(int(floor(fy)), 0, maxC.y);
+    int iy1 = min(iy0 + 1, maxC.y);
+    float ty = fract(fy);
 
     bool ok00, ok10, ok01, ok11;
-    float v00 = fetchRaw(tex, i0, isU16, qRange, ok00);
-    float v10 = fetchRaw(tex, ivec2(i1.x, i0.y), isU16, qRange, ok10);
-    float v01 = fetchRaw(tex, ivec2(i0.x, i1.y), isU16, qRange, ok01);
-    float v11 = fetchRaw(tex, i1, isU16, qRange, ok11);
+    float v00 = fetchRaw(tex, ivec2(ix0, iy0), isU16, qRange, ok00);
+    float v10 = fetchRaw(tex, ivec2(ix1, iy0), isU16, qRange, ok10);
+    float v01 = fetchRaw(tex, ivec2(ix0, iy1), isU16, qRange, ok01);
+    float v11 = fetchRaw(tex, ivec2(ix1, iy1), isU16, qRange, ok11);
 
     if (!ok00 || !ok10 || !ok01 || !ok11) {
       valid = false;
       return 0.0;
     }
     valid = true;
-    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+  }
+
+  float sampleBlended(vec2 normUV, bool wrapPeriodic, out bool ok) {
+    bool okA = false;
+    float a = sampleTex(u_dataTexA, normUV, u_isUint16A, u_qRangeA, wrapPeriodic, okA);
+    if (!okA) {
+      ok = false;
+      return 0.0;
+    }
+    float v = a;
+    if (u_blend > 0.0005) {
+      bool okB = false;
+      float b = sampleTex(u_dataTexB, normUV, u_isUint16B, u_qRangeB, wrapPeriodic, okB);
+      if (okB) v = mix(a, b, u_blend);
+    }
+    ok = true;
+    return v * u_scale + u_offset;
+  }
+
+  vec4 sampleRgbaTex(sampler2D tex, vec2 normUV, bool wrapPeriodic) {
+    ivec2 maxC = ivec2(u_gridSize) - ivec2(1, 1);
+    int ix0, ix1;
+    float tx;
+    if (wrapPeriodic) {
+      float wF = max(u_gridSize.x, 1.0);
+      int wI = max(int(wF), 1);
+      float fx = fract(normUV.x) * wF;
+      ix0 = int(floor(fx)) % wI;
+      if (ix0 < 0) ix0 += wI;
+      ix1 = (ix0 + 1) % wI;
+      tx = fract(fx);
+    } else {
+      float fx = clamp(normUV.x, 0.0, 1.0) * (u_gridSize.x - 1.0);
+      ix0 = clamp(int(floor(fx)), 0, maxC.x);
+      ix1 = min(ix0 + 1, maxC.x);
+      tx = fract(fx);
+    }
+    float fy = clamp(normUV.y, 0.0, 1.0) * (u_gridSize.y - 1.0);
+    int iy0 = clamp(int(floor(fy)), 0, maxC.y);
+    int iy1 = min(iy0 + 1, maxC.y);
+    float ty = fract(fy);
+
+    vec4 c00 = texelFetch(tex, ivec2(ix0, iy0), 0);
+    vec4 c10 = texelFetch(tex, ivec2(ix1, iy0), 0);
+    vec4 c01 = texelFetch(tex, ivec2(ix0, iy1), 0);
+    vec4 c11 = texelFetch(tex, ivec2(ix1, iy1), 0);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+  }
+
+  float sampleHeight(float uu, float vv, bool wrapLon, bool periodicOpen, float span, float fallbackH) {
+    vec2 uv = vec2(wrapLon ? fract(uu) : clamp(uu, 0.0, 1.0), clamp(vv, 0.0, 1.0));
+    bool ok = false;
+    float v = sampleBlended(uv, periodicOpen, ok);
+    return ok ? (v - u_vmin) / span : fallbackH;
   }
 
   void main() {
     float lon = 0.0;
     float lat = 0.0;
+    float edgeMask = 1.0;
 
     if (u_projMode == 0) {
+      if (u_isBackdropPass == 1) discard;
       lon = mix(u_viewBounds.x, u_viewBounds.y, v_uv.x);
       float mercY = mix(u_viewBounds.z, u_viewBounds.w, v_uv.y);
       lat = degrees(2.0 * atan(exp(mercY)) - 0.5 * PI);
@@ -1320,28 +1639,47 @@
       float cLat = u_projParams.y;
       float pScale = max(u_projParams.z, 0.05);
       float aspect = max(u_projParams.w, 0.1);
-      vec2 p = vec2((v_uv.x * 2.0 - 1.0) * aspect, 1.0 - v_uv.y * 2.0) / pScale;
+      vec2 s = vec2((v_uv.x * 2.0 - 1.0) * aspect, 1.0 - v_uv.y * 2.0);
+      vec2 p = (s - u_projExtra.xy) / pScale;
+      float rNorm = length(p);
+
+      if (u_isBackdropPass == 1) {
+        if (u_projMode == 1 || u_projMode == 2 || u_projMode == 3) {
+          float aa = max(fwidth(rNorm), 0.0015);
+          float mask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rNorm);
+          if (mask < 0.002) discard;
+          outColor = vec4(u_backdropColor.rgb, u_backdropColor.a * mask);
+          return;
+        }
+        discard;
+      }
 
       if (u_projMode == 1) {
         // Orthographic 3D Globe
-        float rho = length(p);
-        if (rho > 1.0) discard;
+        float aa = max(fwidth(rNorm), 0.0015);
+        if (rNorm > 1.0 + aa) discard;
+        edgeMask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rNorm);
+        float rho = min(rNorm, 1.0);
         float c = asin(clamp(rho, 0.0, 1.0));
         float lat0 = radians(cLat);
         float lon0 = radians(cLon);
         float sinC = sin(c), cosC = cos(c);
-        lat = degrees(asin(clamp(cosC * sin(lat0) + (rho > 1e-6 ? (p.y * sinC * cos(lat0)) / rho : 0.0), -1.0, 1.0)));
-        lon = degrees(lon0 + atan(p.x * sinC, rho * cos(lat0) * cosC - p.y * sin(lat0) * sinC));
+        lat = degrees(asin(clamp(cosC * sin(lat0) + (rNorm > 1e-6 ? (p.y * sinC * cos(lat0)) / rNorm : 0.0), -1.0, 1.0)));
+        lon = degrees(lon0 + atan(p.x * sinC, rNorm * cos(lat0) * cosC - p.y * sin(lat0) * sinC));
       } else if (u_projMode == 2) {
         // North Polar Stereographic
-        float rho = length(p);
-        if (rho > 1.15) discard;
+        float aa = max(fwidth(rNorm), 0.0015);
+        if (rNorm > 1.0 + aa) discard;
+        edgeMask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rNorm);
+        float rho = rNorm * max(u_projExtra.z, 0.05);
         lat = 90.0 - degrees(2.0 * atan(rho));
         lon = cLon + degrees(atan(p.x, -p.y));
       } else if (u_projMode == 3) {
         // South Polar Stereographic
-        float rho = length(p);
-        if (rho > 1.15) discard;
+        float aa = max(fwidth(rNorm), 0.0015);
+        if (rNorm > 1.0 + aa) discard;
+        edgeMask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rNorm);
+        float rho = rNorm * max(u_projExtra.z, 0.05);
         lat = -90.0 + degrees(2.0 * atan(rho));
         lon = cLon + degrees(atan(p.x, p.y));
       } else {
@@ -1358,33 +1696,43 @@
     float latMin = u_dataBounds.z;
     float latMax = u_dataBounds.w;
 
+    float latStepEst = (latMax - latMin) / max(u_gridSize.y - 1.0, 1.0);
+    if (latMax >= 90.0 - latStepEst * 1.25 && lat > latMax) lat = latMax;
+    if (latMin <= -90.0 + latStepEst * 1.25 && lat < latMin) lat = latMin;
     if (lat < latMin || lat > latMax) discard;
 
     float lonSpan = lonMax - lonMin;
-    if (lonSpan >= 358.5) {
-      lon = mod(lon - lonMin, 360.0) + lonMin;
+    float lonStepEst = lonSpan / max(u_gridSize.x - 1.0, 1.0);
+    bool wrapLon = (lonSpan + lonStepEst * 1.15 >= 359.5);
+    bool periodicOpen = wrapLon && (lonSpan < 359.95);
+    float u = 0.0;
+    if (wrapLon) {
+      float dLon = mod(lon - lonMin, 360.0);
+      u = periodicOpen ? (dLon / 360.0) : clamp(dLon / max(lonSpan, 1e-6), 0.0, 1.0);
     } else {
       if (lon < lonMin && (lon + 360.0) <= lonMax) lon += 360.0;
       else if (lon > lonMax && (lon - 360.0) >= lonMin) lon -= 360.0;
+      if (lon < lonMin || lon > lonMax) discard;
+      u = (lon - lonMin) / max(lonSpan, 1e-6);
     }
-    if (lon < lonMin || lon > lonMax) discard;
-
-    float u = (lon - lonMin) / max(lonSpan, 1e-6);
     float v = (latMax - lat) / max(latMax - latMin, 1e-6);
 
-    bool validA = false;
-    float valA = sampleTex(u_dataTexA, vec2(u, v), u_isUint16A, u_qRangeA, validA);
-    if (!validA) discard;
-
-    float val = valA;
-    if (u_blend > 0.0005) {
-      bool validB = false;
-      float valB = sampleTex(u_dataTexB, vec2(u, v), u_isUint16B, u_qRangeB, validB);
-      if (validB) val = mix(valA, valB, u_blend);
+    if (u_isUint16A == 2) {
+      vec4 colA = sampleRgbaTex(u_dataTexA, vec2(u, v), periodicOpen);
+      vec4 colOut = colA;
+      if (u_blend > 0.0005 && u_isUint16B == 2) {
+        vec4 colB = sampleRgbaTex(u_dataTexB, vec2(u, v), periodicOpen);
+        colOut = mix(colA, colB, u_blend);
+      }
+      float outA = colOut.a * u_opacity * edgeMask;
+      if (outA < 0.01) discard;
+      outColor = vec4(colOut.rgb, outA);
+      return;
     }
 
-    // Apply unit transform (scale * val + offset) directly on GPU
-    val = val * u_scale + u_offset;
+    bool validVal = false;
+    float val = sampleBlended(vec2(u, v), periodicOpen, validVal);
+    if (!validVal) discard;
 
     if (u_maskBelow == 1 && val <= u_maskThreshold) discard;
     if (u_clipOutOfRange == 1 && (val < u_vmin || val > u_vmax)) discard;
@@ -1402,6 +1750,69 @@
     vec4 col = texture(u_cmapTex, vec2(tDisplay, 0.5));
     float alpha = u_opacity;
 
+    if (u_reliefEnabled == 1 && u_reliefStrength > 0.001 && u_mode != 4) {
+      vec2 texel = 1.0 / max(u_gridSize - 1.0, vec2(1.0));
+      vec2 d1 = texel;
+      vec2 d2 = texel * 4.0;
+
+      float hTL = sampleHeight(u - d1.x, v - d1.y, wrapLon, periodicOpen, span, tRaw);
+      float hT  = sampleHeight(u,        v - d1.y, wrapLon, periodicOpen, span, tRaw);
+      float hTR = sampleHeight(u + d1.x, v - d1.y, wrapLon, periodicOpen, span, tRaw);
+      float hL  = sampleHeight(u - d1.x, v,        wrapLon, periodicOpen, span, tRaw);
+      float hR  = sampleHeight(u + d1.x, v,        wrapLon, periodicOpen, span, tRaw);
+      float hBL = sampleHeight(u - d1.x, v + d1.y, wrapLon, periodicOpen, span, tRaw);
+      float hB  = sampleHeight(u,        v + d1.y, wrapLon, periodicOpen, span, tRaw);
+      float hBR = sampleHeight(u + d1.x, v + d1.y, wrapLon, periodicOpen, span, tRaw);
+
+      float gxFine = ((hTR + 2.0 * hR + hBR) - (hTL + 2.0 * hL + hBL)) * 0.125;
+      float gyFine = ((hTL + 2.0 * hT + hTR) - (hBL + 2.0 * hB + hBR)) * 0.125;
+      float fineAvg = (hTL + hT + hTR + hL + hR + hBL + hB + hBR) * 0.125;
+      float microCrest = tRaw - fineAvg;
+
+      float bL = sampleHeight(u - d2.x, v, wrapLon, periodicOpen, span, tRaw);
+      float bR = sampleHeight(u + d2.x, v, wrapLon, periodicOpen, span, tRaw);
+      float bT = sampleHeight(u, v - d2.y, wrapLon, periodicOpen, span, tRaw);
+      float bB = sampleHeight(u, v + d2.y, wrapLon, periodicOpen, span, tRaw);
+      float gxBroad = (bR - bL) / 8.0;
+      float gyBroad = (bT - bB) / 8.0;
+
+      float resScale = sqrt(max(u_gridSize.x, 64.0) / 360.0);
+      vec2 g;
+      if (u_reliefStyle == 0) {
+        vec2 gDetail = vec2(gxFine - 0.80 * gxBroad, gyFine - 0.80 * gyBroad);
+        g = (gDetail * 1.65 + vec2(gxBroad, gyBroad) * 0.10) * (u_reliefStrength * 18.0 * resScale);
+      } else {
+        g = vec2(gxFine * 0.65 + gxBroad * 0.35, gyFine * 0.65 + gyBroad * 0.35) * (u_reliefStrength * 10.0 * resScale);
+      }
+
+      vec2 gSoft = g / (1.0 + length(g) * 0.75);
+      float az = radians(u_reliefAzimuth);
+      vec2 sunDir = vec2(sin(az), cos(az));
+      float dirLight = dot(-gSoft, sunDir);
+
+      float crest = clamp(microCrest * u_reliefStrength * 22.0 * resScale, -0.45, 0.45);
+      float elFactor = mix(1.30, 0.65, clamp((u_reliefElevation - 10.0) / 70.0, 0.0, 1.0));
+      float delta = clamp((dirLight * 0.85 + crest * (u_reliefStyle == 0 ? 0.50 : 0.20)) * elFactor, -1.0, 1.0);
+      float s = clamp(0.5 + delta * 0.5, 0.0, 1.0);
+
+      // Pegtop / LightSource Soft Light blend: preserves vibrant chroma, never turns bright colors muddy
+      vec3 c = col.rgb;
+      vec3 sl = (1.0 - 2.0 * s) * c * c + 2.0 * s * c;
+      float extra = clamp((u_reliefStrength - 1.0) * 0.45, 0.0, 0.65);
+      vec3 sl2 = (1.0 - 2.0 * s) * sl * sl + 2.0 * s * sl;
+      vec3 shaded = mix(sl, sl2, extra);
+      float peakMod = mix(0.84, 1.12, s);
+      col.rgb = clamp(shaded * mix(1.0, peakMod, 0.45), 0.0, 1.0);
+
+      if (u_reliefVolumetric == 1) {
+        float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+        float peak = max(col.r, max(col.g, col.b));
+        float glowMask = smoothstep(0.015, 0.48, max(luma * 1.15, peak * 0.85));
+        alpha *= pow(glowMask, 0.85);
+        if (alpha < 0.004) discard;
+      }
+    }
+
     if (u_mode == 2 || u_mode == 3 || u_mode == 4) {
       float scaled = tRaw * levels;
       float fw = max(fwidth(scaled), 1e-5);
@@ -1410,14 +1821,14 @@
 
       if (u_mode == 4) {
         if (lineMask < 0.02) discard;
-        outColor = vec4(u_lineColor, lineMask * max(u_opacity, 0.85));
+        outColor = vec4(u_lineColor, lineMask * max(u_opacity, 0.85) * edgeMask);
         return;
       } else {
         col.rgb = mix(col.rgb, u_lineColor, lineMask * 0.85);
       }
     }
 
-    outColor = vec4(col.rgb, alpha);
+    outColor = vec4(col.rgb, alpha * edgeMask);
   }`;
 
   function compileShader(type, src) {
@@ -1471,10 +1882,13 @@
     const uNames = [
       'u_dataTexA', 'u_dataTexB', 'u_cmapTex', 'u_blend', 'u_scale', 'u_offset',
       'u_gridSize', 'u_dataBounds', 'u_viewBounds', 'u_projMode', 'u_projParams',
+      'u_projExtra', 'u_isBackdropPass', 'u_backdropColor',
       'u_vmin', 'u_vmax', 'u_opacity', 'u_mode', 'u_contourLevels',
       'u_lineWidth', 'u_lineColor', 'u_clipOutOfRange',
       'u_maskBelow', 'u_maskThreshold',
       'u_isUint16A', 'u_qRangeA', 'u_isUint16B', 'u_qRangeB',
+      'u_reliefEnabled', 'u_reliefStrength', 'u_reliefAzimuth', 'u_reliefElevation',
+      'u_reliefStyle', 'u_reliefVolumetric',
     ];
     for (const n of uNames) uniforms[n] = gl.getUniformLocation(program, n);
     gl.uniform1i(uniforms.u_dataTexA, 0);
@@ -1501,21 +1915,77 @@
 
   // ---------------- Multi-Projection Engine (Mercator / Orthographic / Polar N & S / Equirectangular) ----------------
   const PROJ_MODES = { mercator: 0, orthographic: 1, polar_north: 2, polar_south: 3, equirectangular: 4 };
-  const projState = { mode: 'mercator', centerLon: 20, centerLat: 30, scale: 0.90, theme: 'dark' };
+  const projState = {
+    mode: 'mercator',
+    centerLon: 0,
+    centerLat: 30,
+    scale: 0.84,
+    panX: 0.0,
+    panY: 0.0,
+    polarMinLat: 0.0,
+    showGraticule: true,
+    showGratLabels: true,
+    gratSpacing: 'auto',
+    rimStyle: 'crisp',
+    discBackdrop: 'auto',
+    theme: 'dark',
+  };
   let projDragging = false;
   let projDragStart = null;
 
+  function _isPolarMode() {
+    return projState.mode === 'polar_north' || projState.mode === 'polar_south';
+  }
+
+  function _polarRhoMax() {
+    const bLat = Math.max(-15, Math.min(75, Number(projState.polarMinLat ?? 0)));
+    return Math.tan(((90.0 - bLat) * Math.PI) / 360.0);
+  }
+
+  function _getDiscGeometry(W, H) {
+    const isDisc = (projState.mode === 'orthographic' || projState.mode === 'polar_north' || projState.mode === 'polar_south');
+    if (!isDisc) return { isDisc: false, cx: W * 0.5, cy: H * 0.5, rimR: 0 };
+    const halfH = H * 0.5;
+    return {
+      isDisc: true,
+      cx: W * 0.5 + (projState.panX || 0) * halfH,
+      cy: H * 0.5 - (projState.panY || 0) * halfH,
+      rimR: Math.max(4, projState.scale * halfH),
+    };
+  }
+
   function _projBgColor() {
     if (projState.mode === 'mercator') return '#0f1117';
-    return projState.theme === 'light' ? '#f8fafc' : '#060b16';
+    return projState.theme === 'light' ? '#f8fafc' : '#081529';
+  }
+
+  function _discBackdropRGBA() {
+    const mode = projState.discBackdrop || 'auto';
+    if (mode === 'transparent') return null;
+    if (mode === 'black') return [0.0, 0.0, 0.0, 1.0];
+    if (mode === 'navy') return [0.027, 0.078, 0.149, 1.0];
+    if (mode === 'white') return [1.0, 1.0, 1.0, 1.0];
+    return projState.theme === 'light'
+      ? [0.902, 0.933, 0.969, 1.0]
+      : [0.008, 0.016, 0.035, 1.0];
+  }
+
+  function _clampProjPan(aspect) {
+    if (!_isPolarMode()) {
+      projState.panX = 0.0;
+      projState.panY = 0.0;
+      return;
+    }
+    const maxPan = Math.max(0.5, projState.scale * 1.15);
+    const maxPanX = maxPan * Math.max(1.0, aspect || 1.0);
+    projState.panX = Math.max(-maxPanX, Math.min(maxPanX, Number(projState.panX) || 0.0));
+    projState.panY = Math.max(-maxPan, Math.min(maxPan, Number(projState.panY) || 0.0));
   }
 
   function setCanvasTheme(theme) {
     projState.theme = (theme === 'light') ? 'light' : 'dark';
     const isLight = projState.theme === 'light';
-    if (projState.mode !== 'mercator') {
-      document.body.style.background = _projBgColor();
-    }
+    document.documentElement.style.setProperty('--mp-canvas-bg', _projBgColor());
     const titleHud = document.getElementById('title-hud');
     const cbHud = document.getElementById('colorbar-hud');
     if (titleHud) {
@@ -1539,47 +2009,138 @@
 
   function setProjection(cfg) {
     if (!cfg) return;
+    const prevMode = projState.mode;
     if (cfg.mode && cfg.mode in PROJ_MODES) projState.mode = cfg.mode;
-    if (cfg.centerLon !== undefined) projState.centerLon = Number(cfg.centerLon);
+    if (cfg.centerLon !== undefined) projState.centerLon = ((Number(cfg.centerLon) + 540) % 360) - 180;
     if (cfg.centerLat !== undefined) projState.centerLat = Math.max(-89, Math.min(89, Number(cfg.centerLat)));
     if (cfg.scale !== undefined) projState.scale = Math.max(0.25, Math.min(8.0, Number(cfg.scale)));
+    if (cfg.panX !== undefined) projState.panX = Number(cfg.panX) || 0.0;
+    if (cfg.panY !== undefined) projState.panY = Number(cfg.panY) || 0.0;
+    if (cfg.polarMinLat !== undefined) projState.polarMinLat = Math.max(0, Math.min(70, Number(cfg.polarMinLat)));
+    if (cfg.showGraticule !== undefined) projState.showGraticule = Boolean(cfg.showGraticule);
+    if (cfg.showGratLabels !== undefined) projState.showGratLabels = Boolean(cfg.showGratLabels);
+    if (cfg.gratSpacing !== undefined) projState.gratSpacing = String(cfg.gratSpacing || 'auto');
+    if (cfg.rimStyle !== undefined) projState.rimStyle = String(cfg.rimStyle || 'crisp');
+    if (cfg.discBackdrop !== undefined) projState.discBackdrop = String(cfg.discBackdrop || 'auto');
 
     const isMerc = projState.mode === 'mercator';
     const mapEl = document.getElementById('map');
     mapEl.style.visibility = isMerc ? 'visible' : 'hidden';
     const titleHud = document.getElementById('title-hud');
     if (titleHud) titleHud.style.left = (isMerc && hudConfig.showZoomControl) ? '56px' : '14px';
-    document.body.style.background = _projBgColor();
+    document.documentElement.style.setProperty('--mp-canvas-bg', _projBgColor());
     applyColorbarDock();
     canvas.style.pointerEvents = isMerc ? 'none' : 'auto';
-    canvas.style.cursor = isMerc ? '' : 'grab';
+    canvas.style.cursor = isMerc ? '' : ((analysisPickMode || labelPlaceMode) ? 'crosshair' : 'grab');
     if (cfg.reset) {
-      projState.centerLon = 20;
+      if (cfg.centerLon === undefined) {
+        projState.centerLon = _isPolarMode() ? 0 : 20;
+      }
       projState.centerLat = (projState.mode === 'polar_south') ? -90 : (projState.mode === 'polar_north' ? 90 : 30);
-      projState.scale = (projState.mode === 'equirectangular') ? 0.50 : 0.82;
+      projState.scale = (projState.mode === 'equirectangular') ? 0.50 : (_isPolarMode() ? 0.84 : 0.82);
+      projState.panX = 0.0;
+      projState.panY = 0.0;
+    } else if (prevMode !== projState.mode && (projState.mode === 'orthographic' || projState.mode === 'mercator')) {
+      projState.panX = 0.0;
+      projState.panY = 0.0;
     }
+    const size = map.getSize();
+    _clampProjPan((size.x || 1) / Math.max(1, size.y || 1));
     render();
+    scheduleLodRefresh();
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      window.MetPlotFigureBuilder.onMapMoved();
+    }
   }
 
-  // Interactive drag-to-rotate & wheel-to-zoom for non-Mercator projections
+  function getProjectionState() {
+    return {
+      mode: projState.mode,
+      centerLon: projState.centerLon,
+      centerLat: projState.centerLat,
+      scale: projState.scale,
+      panX: projState.panX,
+      panY: projState.panY,
+      polarMinLat: projState.polarMinLat,
+      showGraticule: projState.showGraticule,
+      showGratLabels: projState.showGratLabels,
+      gratSpacing: projState.gratSpacing,
+      rimStyle: projState.rimStyle,
+      discBackdrop: projState.discBackdrop,
+    };
+  }
+
+  // Interactive drag-to-rotate, right/shift-drag-to-pan & wheel zoom-to-cursor for non-Mercator projections
+  canvas.addEventListener('contextmenu', (e) => {
+    if (_isPolarMode()) e.preventDefault();
+  });
   canvas.addEventListener('mousedown', (e) => {
-    if (projState.mode === 'mercator' || e.button !== 0) return;
+    if (projState.mode === 'mercator') return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+    if (!_isPolarMode() && e.button !== 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const disc = _getDiscGeometry(rect.width, rect.height);
+    const isPan = _isPolarMode() && (e.button === 2 || e.button === 1 || e.shiftKey);
     projDragging = true;
-    projDragStart = { x: e.clientX, y: e.clientY, lon: projState.centerLon, lat: projState.centerLat };
-    canvas.style.cursor = 'grabbing';
+    projDragStart = {
+      x: e.clientX,
+      y: e.clientY,
+      lon: projState.centerLon,
+      lat: projState.centerLat,
+      panX: projState.panX || 0.0,
+      panY: projState.panY || 0.0,
+      isPan,
+      startAngle: Math.atan2(my - disc.cy, mx - disc.cx),
+      startRadius: Math.hypot(mx - disc.cx, my - disc.cy),
+      cx: disc.cx,
+      cy: disc.cy,
+      H: Math.max(1, rect.height),
+      aspect: rect.width / Math.max(1, rect.height),
+    };
+    canvas.style.cursor = isPan ? 'move' : 'grabbing';
   });
   window.addEventListener('mousemove', (e) => {
     if (projState.mode !== 'mercator') {
       const rect = canvas.getBoundingClientRect();
       const ll = unprojectXY(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
-      if (ll) updateHoverReadout({ lat: ll[0], lng: ll[1] });
+      if (ll) {
+        updateHoverReadout({ lat: ll[0], lng: ll[1] });
+      } else {
+        const hoverEl = document.getElementById('hover-hud');
+        if (hoverEl) hoverEl.textContent = 'Move cursor over projection disc to inspect values';
+      }
     }
     if (!projDragging || !projDragStart) return;
     const dx = e.clientX - projDragStart.x;
     const dy = e.clientY - projDragStart.y;
-    const sens = 0.35 / Math.max(0.3, projState.scale);
-    projState.centerLon = ((projDragStart.lon - dx * sens) + 540) % 360 - 180;
-    if (projState.mode !== 'polar_north' && projState.mode !== 'polar_south') {
+    if (projDragStart.isPan && _isPolarMode()) {
+      const halfH = projDragStart.H * 0.5;
+      projState.panX = projDragStart.panX + dx / halfH;
+      projState.panY = projDragStart.panY - dy / halfH;
+      _clampProjPan(projDragStart.aspect);
+    } else if (_isPolarMode()) {
+      if (projDragStart.startRadius > 24) {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const curAngle = Math.atan2(my - projDragStart.cy, mx - projDragStart.cx);
+        let da = curAngle - projDragStart.startAngle;
+        while (da > Math.PI) da -= Math.PI * 2;
+        while (da < -Math.PI) da += Math.PI * 2;
+        const deltaDeg = (da * 180) / Math.PI;
+        const rawLon = (projState.mode === 'polar_north')
+          ? (projDragStart.lon + deltaDeg)
+          : (projDragStart.lon - deltaDeg);
+        projState.centerLon = ((rawLon + 540) % 360) - 180;
+      } else {
+        const sens = 0.35 / Math.max(0.3, projState.scale);
+        projState.centerLon = ((projDragStart.lon - dx * sens) + 540) % 360 - 180;
+      }
+    } else {
+      const sens = 0.35 / Math.max(0.3, projState.scale);
+      projState.centerLon = ((projDragStart.lon - dx * sens) + 540) % 360 - 180;
       projState.centerLat = Math.max(-85, Math.min(85, projDragStart.lat + dy * sens));
     }
     render();
@@ -1587,27 +2148,77 @@
   });
   window.addEventListener('mouseup', (e) => {
     if (projDragging) {
+      const wasPan = Boolean(projDragStart && projDragStart.isPan);
       const moved = projDragStart ? Math.hypot(e.clientX - projDragStart.x, e.clientY - projDragStart.y) : 99;
       projDragging = false;
       projDragStart = null;
       if (projState.mode !== 'mercator') {
         canvas.style.cursor = (analysisPickMode || labelPlaceMode) ? 'crosshair' : 'grab';
-        // Treat stationary click (< 5px movement) as map click for Skew-T / Meteogram / Cross-Sec / Pins!
-        if (moved < 5 && (analysisPickMode || labelPlaceMode)) {
+        // Treat stationary left-click (< 5px movement) as map click for Skew-T / Meteogram / Cross-Sec / Pins!
+        if (!wasPan && moved < 5 && (analysisPickMode || labelPlaceMode)) {
           const rect = canvas.getBoundingClientRect();
           const ll = unprojectXY(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
           if (ll) handleMapClickLatLon(ll[0], ll[1]);
         }
+        if (moved >= 5 && window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+          window.MetPlotFigureBuilder.onMapMoved();
+        }
       }
+    }
+  });
+  canvas.addEventListener('dblclick', () => {
+    if (!_isPolarMode() || analysisPickMode || labelPlaceMode) return;
+    projState.panX = 0.0;
+    projState.panY = 0.0;
+    projState.scale = 0.84;
+    render();
+    notifyParentCamera();
+    scheduleLodRefresh();
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      window.MetPlotFigureBuilder.onMapMoved();
     }
   });
   canvas.addEventListener('wheel', (e) => {
     if (projState.mode === 'mercator') return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    projState.scale = Math.max(0.25, Math.min(8.0, projState.scale * factor));
+    const oldScale = projState.scale;
+    const minSc = _isPolarMode() ? 0.35 : 0.25;
+    const newScale = Math.max(minSc, Math.min(8.0, oldScale * factor));
+    if (_isPolarMode()) {
+      const rect = canvas.getBoundingClientRect();
+      const W = Math.max(1, rect.width);
+      const H = Math.max(1, rect.height);
+      const aspect = W / H;
+      const u = (e.clientX - rect.left) / W;
+      const v = (e.clientY - rect.top) / H;
+      const sx = (u * 2.0 - 1.0) * aspect;
+      const sy = 1.0 - v * 2.0;
+      const px = (sx - (projState.panX || 0.0)) / Math.max(0.05, oldScale);
+      const py = (sy - (projState.panY || 0.0)) / Math.max(0.05, oldScale);
+      projState.scale = newScale;
+      projState.panX = sx - px * newScale;
+      projState.panY = sy - py * newScale;
+      if (factor < 1.0 && newScale < 1.05) {
+        if (newScale <= 0.86) {
+          projState.panX = 0.0;
+          projState.panY = 0.0;
+        } else {
+          const ease = Math.max(0.0, Math.min(1.0, (newScale - 0.86) / (1.05 - 0.86)));
+          projState.panX *= ease;
+          projState.panY *= ease;
+        }
+      }
+      _clampProjPan(aspect);
+    } else {
+      projState.scale = newScale;
+    }
     render();
     notifyParentCamera();
+    scheduleLodRefresh();
+    if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
+      window.MetPlotFigureBuilder.onMapMoved();
+    }
   }, { passive: false });
 
   let syncingCamera = false;
@@ -1629,6 +2240,9 @@
         centerLon: projState.centerLon,
         centerLat: projState.centerLat,
         scale: projState.scale,
+        panX: projState.panX,
+        panY: projState.panY,
+        polarMinLat: projState.polarMinLat,
       }, '*');
     }
   }
@@ -1640,10 +2254,15 @@
         map.setView([cam.lat, cam.lng], cam.zoom, { animate: false });
       } else if (cam.mode !== 'mercator' && projState.mode !== 'mercator') {
         if (cam.centerLon !== undefined) projState.centerLon = Number(cam.centerLon);
-        if (projState.mode !== 'polar_north' && projState.mode !== 'polar_south' && cam.centerLat !== undefined) {
+        if (!_isPolarMode() && cam.centerLat !== undefined) {
           projState.centerLat = Number(cam.centerLat);
         }
         if (cam.scale !== undefined) projState.scale = Number(cam.scale);
+        if (_isPolarMode()) {
+          if (cam.panX !== undefined) projState.panX = Number(cam.panX) || 0.0;
+          if (cam.panY !== undefined) projState.panY = Number(cam.panY) || 0.0;
+          if (cam.polarMinLat !== undefined) projState.polarMinLat = Math.max(0, Math.min(70, Number(cam.polarMinLat)));
+        }
         render();
       }
     } finally {
@@ -1651,7 +2270,7 @@
     }
   }
 
-  function projectLatLon(lat, lon, W, H) {
+  function projectLatLon(lat, lon, W, H, allowOutsideRim = false) {
     if (projState.mode === 'mercator') {
       const pt = map.latLngToContainerPoint([lat, lon]);
       return [pt.x, pt.y];
@@ -1665,23 +2284,25 @@
       const phi = lat * DEG, lam = lon * DEG;
       const phi0 = projState.centerLat * DEG, lam0 = projState.centerLon * DEG;
       const cosC = Math.sin(phi0) * Math.sin(phi) + Math.cos(phi0) * Math.cos(phi) * Math.cos(lam - lam0);
-      if (cosC < 0) return null; // far side of globe
+      if (cosC < (allowOutsideRim ? -0.12 : 0)) return null; // far side of globe
       px = Math.cos(phi) * Math.sin(lam - lam0);
       py = Math.cos(phi0) * Math.sin(phi) - Math.sin(phi0) * Math.cos(phi) * Math.cos(lam - lam0);
     } else if (projState.mode === 'polar_north') {
-      if (lat < -15) return null;
-      const rho = Math.tan((90 - lat) * DEG * 0.5);
-      if (rho > 1.18) return null;
+      if (lat < -70) return null;
+      const rhoMax = _polarRhoMax();
+      const rNorm = Math.tan((90 - lat) * DEG * 0.5) / rhoMax;
+      if (rNorm > (allowOutsideRim ? 1.45 : 1.0005)) return null;
       const dlon = (lon - projState.centerLon) * DEG;
-      px = rho * Math.sin(dlon);
-      py = -rho * Math.cos(dlon);
+      px = rNorm * Math.sin(dlon);
+      py = -rNorm * Math.cos(dlon);
     } else if (projState.mode === 'polar_south') {
-      if (lat > 15) return null;
-      const rho = Math.tan((90 + lat) * DEG * 0.5);
-      if (rho > 1.18) return null;
+      if (lat > 70) return null;
+      const rhoMax = _polarRhoMax();
+      const rNorm = Math.tan((90 + lat) * DEG * 0.5) / rhoMax;
+      if (rNorm > (allowOutsideRim ? 1.45 : 1.0005)) return null;
       const dlon = (lon - projState.centerLon) * DEG;
-      px = rho * Math.sin(dlon);
-      py = rho * Math.cos(dlon);
+      px = rNorm * Math.sin(dlon);
+      py = rNorm * Math.cos(dlon);
     } else {
       // Equirectangular
       let dlon = ((lon - projState.centerLon) + 540) % 360 - 180;
@@ -1689,8 +2310,8 @@
       py = (lat - projState.centerLat) / 90.0;
     }
 
-    const u = ((px * sc) / aspect + 1.0) * 0.5;
-    const v = (1.0 - py * sc) * 0.5;
+    const u = ((px * sc + (projState.panX || 0.0)) / aspect + 1.0) * 0.5;
+    const v = (1.0 - (py * sc + (projState.panY || 0.0))) * 0.5;
     return [u * W, v * H];
   }
 
@@ -1703,8 +2324,8 @@
     const sc = Math.max(0.05, projState.scale);
     const u = screenX / Math.max(1, W);
     const v = screenY / Math.max(1, H);
-    const px = ((u * 2.0 - 1.0) * aspect) / sc;
-    const py = (1.0 - v * 2.0) / sc;
+    const px = (((u * 2.0 - 1.0) * aspect) - (projState.panX || 0.0)) / sc;
+    const py = ((1.0 - v * 2.0) - (projState.panY || 0.0)) / sc;
     const RAD2DEG = 180 / Math.PI;
     const DEG = Math.PI / 180;
 
@@ -1719,15 +2340,17 @@
       lon = ((lon + 180) % 360 + 360) % 360 - 180;
       return [lat, lon];
     } else if (projState.mode === 'polar_north') {
-      const rho = Math.hypot(px, py);
-      if (rho > 1.15) return null;
+      const rNorm = Math.hypot(px, py);
+      if (rNorm > 1.0) return null;
+      const rho = rNorm * _polarRhoMax();
       const lat = 90.0 - 2.0 * Math.atan(rho) * RAD2DEG;
       let lon = projState.centerLon + Math.atan2(px, -py) * RAD2DEG;
       lon = ((lon + 180) % 360 + 360) % 360 - 180;
       return [lat, lon];
     } else if (projState.mode === 'polar_south') {
-      const rho = Math.hypot(px, py);
-      if (rho > 1.15) return null;
+      const rNorm = Math.hypot(px, py);
+      if (rNorm > 1.0) return null;
+      const rho = rNorm * _polarRhoMax();
       const lat = -90.0 + 2.0 * Math.atan(rho) * RAD2DEG;
       let lon = projState.centerLon + Math.atan2(px, py) * RAD2DEG;
       lon = ((lon + 180) % 360 + 360) % 360 - 180;
@@ -1757,6 +2380,7 @@
   // Shared Byte-Capped LRU Frame Cache: key = `${varKey}|${levelIdx}|${idx}`
   const MAX_CACHE_ITEMS = 260;
   const MAX_CACHE_BYTES = 384 * 1024 * 1024;
+  const LARGE_GRID_PIXELS = 2000000;
   const frameCache = new Map();
   const inflightFetches = new Map();
   let cacheBytes = 0;
@@ -1813,11 +2437,11 @@
         if (!p) return;
         wsPending.delete(meta.reqId);
         const dataOffset = 4 + headerLen;
-        const isU16 = meta.dtype === 'uint16';
+        const isU16 = meta.dtype === 'rgba8' ? 2 : (meta.dtype === 'uint16' ? 1 : 0);
         // Zero-copy aligned TypedArray view directly over the WebSocket ArrayBuffer!
-        const arr = isU16
-          ? new Uint16Array(buf, dataOffset)
-          : new Float32Array(buf, dataOffset);
+        const arr = isU16 === 2
+          ? new Uint8Array(buf, dataOffset)
+          : (isU16 === 1 ? new Uint16Array(buf, dataOffset) : new Float32Array(buf, dataOffset));
         p.resolve({ arr, isU16, meta });
       };
       ws.onerror = () => {
@@ -1834,13 +2458,172 @@
   }
   ensureGridWs();
 
-  function frameKey(varKey, levelIdx, dimIndices, idx) {
-    const dk = dimIndices && Object.keys(dimIndices).length ? JSON.stringify(dimIndices) : '';
-    return `${varKey}|${levelIdx}|${dk}|${idx}`;
+  function computeDesiredStride(meta) {
+    if (!meta) return 1;
+    const origW = Number(meta.origWidth || meta.width || 0);
+    const origH = Number(meta.origHeight || meta.height || 0);
+    if (origW * origH <= LARGE_GRID_PIXELS) return 1;
+
+    const size = map.getSize();
+    const cssW = Math.max(200, size.x || canvas.clientWidth || 1000);
+    const oLonMin = meta.origLonMin !== undefined ? Number(meta.origLonMin) : Number(meta.lonMin);
+    const oLonMax = meta.origLonMax !== undefined ? Number(meta.origLonMax) : Number(meta.lonMax);
+    const dataLonSpan = Math.max(1.0, Math.abs(oLonMax - oLonMin));
+
+    let visLon = dataLonSpan;
+    if (projState.mode === 'mercator') {
+      const tl = map.containerPointToLatLng([0, 0]);
+      const br = map.containerPointToLatLng([size.x, size.y]);
+      visLon = Math.min(360.0, Math.max(1.0, Math.abs(br.lng - tl.lng)));
+    } else {
+      visLon = Math.min(360.0, Math.max(10.0, 180.0 / Math.max(0.25, projState.scale)));
+    }
+    const visibleCells = (Math.min(visLon, dataLonSpan) / dataLonSpan) * origW;
+    const cellsPerPx = visibleCells / cssW;
+    if (cellsPerPx >= 2.4) return 3;
+    if (cellsPerPx >= 1.35) return 2;
+    return 1;
   }
 
-  function fetchFrameCached(varKey, levelIdx, idx, dimIndices = null) {
-    const k = frameKey(varKey, levelIdx, dimIndices, idx);
+  function computeDesiredCrop(meta, stride) {
+    if (!meta || stride !== 1 || projState.mode !== 'mercator') return null;
+    const origW = Number(meta.origWidth || meta.width || 0);
+    const origH = Number(meta.origHeight || meta.height || 0);
+    if (origW * origH <= LARGE_GRID_PIXELS) return null;
+
+    const oLatMin = meta.origLatMin !== undefined ? Number(meta.origLatMin) : Number(meta.latMin);
+    const oLatMax = meta.origLatMax !== undefined ? Number(meta.origLatMax) : Number(meta.latMax);
+    const oLonMin = meta.origLonMin !== undefined ? Number(meta.origLonMin) : Number(meta.lonMin);
+    const oLonMax = meta.origLonMax !== undefined ? Number(meta.origLonMax) : Number(meta.lonMax);
+    const dataLatSpan = Math.max(1.0, oLatMax - oLatMin);
+    const dataLonSpan = Math.max(1.0, oLonMax - oLonMin);
+
+    const size = map.getSize();
+    const tl = map.containerPointToLatLng([0, 0]);
+    const br = map.containerPointToLatLng([size.x, size.y]);
+    const vN = Math.min(oLatMax, Math.max(oLatMin, tl.lat));
+    const vS = Math.min(oLatMax, Math.max(oLatMin, br.lat));
+    const vW = tl.lng;
+    const vE = br.lng;
+    if (vN <= vS || vE <= vW) return null;
+    if (vW < oLonMin - 0.5 || vE > oLonMax + 0.5) return null;
+    if ((vE - vW) > 150 || (vN - vS) > 100) return null;
+
+    const cur = Array.isArray(meta.crop) && meta.crop.length === 4 ? meta.crop : null;
+    if (cur) {
+      const [curS, curN, curW, curE] = cur;
+      const inLat = (vS >= curS + 1.5 || curS <= oLatMin + 0.5) && (vN <= curN - 1.5 || curN >= oLatMax - 0.5);
+      const inLon = (vW >= curW + 1.5 || curW <= oLonMin + 0.5) && (vE <= curE - 1.5 || curE >= oLonMax - 0.5);
+      const notTooBig = (curN - curS) <= Math.max(30, (vN - vS) * 3.8) && (curE - curW) <= Math.max(40, (vE - vW) * 3.8);
+      if (inLat && inLon && notTooBig) return cur;
+    }
+
+    const padLat = Math.max(8, (vN - vS) * 0.45);
+    const padLon = Math.max(8, (vE - vW) * 0.45);
+    const cS = Math.max(oLatMin, Math.floor((vS - padLat) / 10) * 10);
+    const cN = Math.min(oLatMax, Math.ceil((vN + padLat) / 10) * 10);
+    const cW = Math.max(oLonMin, Math.floor((vW - padLon) / 10) * 10);
+    const cE = Math.min(oLonMax, Math.ceil((vE + padLon) / 10) * 10);
+
+    const areaFrac = ((cN - cS) * (cE - cW)) / (dataLatSpan * dataLonSpan);
+    if (areaFrac >= 0.58) return null;
+    return [cS, cN, cW, cE];
+  }
+
+  function cropTag(crop) {
+    if (!Array.isArray(crop) || crop.length !== 4) return 'c0';
+    return `c${crop[0]},${crop[1]},${crop[2]},${crop[3]}`;
+  }
+
+  function computeDesiredLod(meta) {
+    const stride = computeDesiredStride(meta);
+    const crop = computeDesiredCrop(meta, stride);
+    return { stride, crop };
+  }
+
+  function findCachedGlobalFallback(varKey, levelIdx, dimIndices, idx) {
+    for (const s of [3, 2, 1]) {
+      const fk = frameKey(varKey, levelIdx, dimIndices, idx, s, null);
+      if (frameCache.has(fk)) return frameCache.get(fk);
+    }
+    return null;
+  }
+
+  function applyInstantFallbackIfClipped() {
+    if (projState.mode !== 'mercator' || !layers.length) return;
+    const size = map.getSize();
+    const tl = map.containerPointToLatLng([0, 0]);
+    const br = map.containerPointToLatLng([size.x, size.y]);
+    const vN = tl.lat, vS = br.lat, vW = tl.lng, vE = br.lng;
+    const idxA = Math.floor(currentT);
+
+    for (const layer of layers) {
+      if (!layer.visible || !layer.meta || !Array.isArray(layer.meta.crop)) continue;
+      const clipped = (vS < layer.meta.latMin - 0.5) || (vN > layer.meta.latMax + 0.5)
+        || (vW < layer.meta.lonMin - 0.5) || (vE > layer.meta.lonMax + 0.5);
+      if (!clipped) continue;
+
+      const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
+      const a = Math.min(idxA, lMax);
+      if (layer.type === 'scalar' && layer.varKey) {
+        const fb = findCachedGlobalFallback(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a);
+        if (fb) {
+          layer.gridA = fb.arr;
+          layer.gridB = fb.arr;
+          layer.blend = 0.0;
+          layer.meta = fb.meta;
+          uploadLayerTex(layer, 'A', fb);
+        }
+      } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
+        const fbU = findCachedGlobalFallback(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a);
+        const fbV = findCachedGlobalFallback(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a);
+        if (fbU && fbV && fbU.meta.stride === fbV.meta.stride) {
+          layer.uA = fbU.arr; layer.uB = fbU.arr;
+          layer.vA = fbV.arr; layer.vB = fbV.arr;
+          layer.blend = 0.0;
+          layer.meta = fbU.meta;
+        }
+      }
+    }
+  }
+
+  let _lodRefreshTimer = null;
+  function scheduleLodRefresh() {
+    if (!layers.length) return;
+    let needsRefresh = false;
+    for (const layer of layers) {
+      if (!layer.visible || !layer.meta) continue;
+      const origPx = Number(layer.meta.origWidth || layer.meta.width || 0) * Number(layer.meta.origHeight || layer.meta.height || 0);
+      if (origPx <= LARGE_GRID_PIXELS) continue;
+      const want = computeDesiredLod(layer.meta);
+      const curStride = Number(layer.meta.stride || 1);
+      const curCropTag = cropTag(layer.meta.crop);
+      if (want.stride !== curStride || cropTag(want.crop) !== curCropTag) {
+        needsRefresh = true;
+        break;
+      }
+    }
+    if (!needsRefresh) return;
+    if (_lodRefreshTimer) clearTimeout(_lodRefreshTimer);
+    _lodRefreshTimer = setTimeout(() => {
+      _lodRefreshTimer = null;
+      lastPrefetchedIdx = -1;
+      if (!playback.playing) {
+        loadAllLayersAtTime(currentT, false).catch(() => {});
+      }
+    }, 160);
+  }
+
+  function frameKey(varKey, levelIdx, dimIndices, idx, stride = 1, crop = null) {
+    const dk = dimIndices && Object.keys(dimIndices).length ? JSON.stringify(dimIndices) : '';
+    const s = Math.max(1, Number(stride || 1));
+    return `${varKey}|${levelIdx}|${dk}|${idx}|s${s}|${cropTag(crop)}`;
+  }
+
+  function fetchFrameCached(varKey, levelIdx, idx, dimIndices = null, stride = 1, crop = null) {
+    const reqStride = Math.max(1, Number(stride || 1));
+    const reqCrop = (reqStride === 1 && Array.isArray(crop) && crop.length === 4) ? crop : null;
+    const k = frameKey(varKey, levelIdx, dimIndices, idx, reqStride, reqCrop);
     if (frameCache.has(k)) {
       const hit = frameCache.get(k);
       frameCache.delete(k);
@@ -1854,23 +2637,27 @@
       let arr, isU16, meta;
       if (ws && ws.readyState === WebSocket.OPEN) {
         const reqId = wsReqCounter++;
+        const payload = { reqId, varKey, timeIdx: idx, levelIdx, dimIndices: dimIndices || {}, stride: reqStride };
+        if (reqCrop) payload.crop = reqCrop;
         const res = await new Promise((resolve, reject) => {
           wsPending.set(reqId, { resolve, reject });
-          ws.send(JSON.stringify({ reqId, varKey, timeIdx: idx, levelIdx, dimIndices: dimIndices || {} }));
+          ws.send(JSON.stringify(payload));
         });
         ({ arr, isU16, meta } = res);
       } else {
-        // Fallback to HTTP only if WebSocket is unavailable
         const diParam = dimIndices && Object.keys(dimIndices).length
           ? `&dim_indices=${encodeURIComponent(JSON.stringify(dimIndices))}`
           : '';
-        const url = `/api/plot/grid?var_key=${encodeURIComponent(varKey)}&time_idx=${idx}&level_idx=${levelIdx}${diParam}`;
+        const cropParam = reqCrop ? `&crop=${encodeURIComponent(reqCrop.join(','))}` : '';
+        const url = `/api/plot/grid?var_key=${encodeURIComponent(varKey)}&time_idx=${idx}&level_idx=${levelIdx}${diParam}&stride=${reqStride}${cropParam}`;
         const resp = await fetch(url);
         if (!resp.ok) throw new Error(`Grid fetch failed: ${resp.status}`);
         meta = JSON.parse(resp.headers.get('X-Grid-Meta'));
         const buf = await resp.arrayBuffer();
-        isU16 = meta.dtype === 'uint16';
-        arr = isU16 ? new Uint16Array(buf) : new Float32Array(buf);
+        isU16 = meta.dtype === 'rgba8' ? 2 : (meta.dtype === 'uint16' ? 1 : 0);
+        arr = isU16 === 2
+          ? new Uint8Array(buf)
+          : (isU16 === 1 ? new Uint16Array(buf) : new Float32Array(buf));
       }
 
       lastFrameBytes = arr.byteLength;
@@ -1917,41 +2704,74 @@
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, layer.cmapLUT);
   }
 
-  function _swapLayerTexSlots(layer, s1, s2) {
-    const t1 = layer[`tex${s1}`]; layer[`tex${s1}`] = layer[`tex${s2}`]; layer[`tex${s2}`] = t1;
-    const k1 = layer[`uploadedKey${s1}`]; layer[`uploadedKey${s1}`] = layer[`uploadedKey${s2}`]; layer[`uploadedKey${s2}`] = k1;
-    const u1 = layer[`isU16${s1}`]; layer[`isU16${s1}`] = layer[`isU16${s2}`]; layer[`isU16${s2}`] = u1;
-    const q1 = layer[`qRange${s1}`]; layer[`qRange${s1}`] = layer[`qRange${s2}`]; layer[`qRange${s2}`] = q1;
+  // Bounded GPU Texture LRU Ring: eliminates repeated texSubImage2D uploads during cached playback
+  const MAX_GPU_TEX_BYTES = 192 * 1024 * 1024;
+  const MAX_GPU_TEX_ITEMS = 128;
+  const gpuTexCache = new Map(); // entry.key -> { tex, bytes, spec, isU16, qRange }
+  let gpuTexBytes = 0;
+
+  function _collectPinnedGpuKeys() {
+    const pinned = new Set();
+    for (const l of layers) {
+      if (l.uploadedKeyA) pinned.add(l.uploadedKeyA);
+      if (l.uploadedKeyB) pinned.add(l.uploadedKeyB);
+      if (l.uploadedKeyC) pinned.add(l.uploadedKeyC);
+    }
+    return pinned;
   }
 
-  function uploadLayerTex(layer, slot, entry) {
-    if (!gl || !entry) return;
-    const curKey = layer[`uploadedKey${slot}`];
-    if (curKey === entry.key) return;
+  function clearGpuTexCache() {
+    if (gl) {
+      for (const item of gpuTexCache.values()) {
+        if (item && item.tex) gl.deleteTexture(item.tex);
+      }
+    }
+    gpuTexCache.clear();
+    gpuTexBytes = 0;
+  }
 
-    if (slot === 'A') {
-      if (layer.uploadedKeyB === entry.key) { _swapLayerTexSlots(layer, 'A', 'B'); return; }
-      if (layer.uploadedKeyC === entry.key) { _swapLayerTexSlots(layer, 'A', 'C'); return; }
-    } else if (slot === 'B') {
-      if (layer.uploadedKeyC === entry.key) { _swapLayerTexSlots(layer, 'B', 'C'); return; }
-      if (layer.uploadedKeyA === entry.key) { _swapLayerTexSlots(layer, 'B', 'A'); return; }
-    } else if (slot === 'C') {
-      if (layer.uploadedKeyA === entry.key || layer.uploadedKeyB === entry.key) return;
+  function _acquireGpuTex(entry, unit) {
+    if (gpuTexCache.has(entry.key)) {
+      const hit = gpuTexCache.get(entry.key);
+      gpuTexCache.delete(entry.key);
+      gpuTexCache.set(entry.key, hit);
+      return hit;
     }
 
-    const unit = slot === 'A' ? gl.TEXTURE0 : (slot === 'B' ? gl.TEXTURE2 : gl.TEXTURE3);
-    let tex = layer[`tex${slot}`];
-    if (!tex) {
-      tex = makeDataTex();
-      layer[`tex${slot}`] = tex;
-    }
     const w = entry.meta.width;
     const h = entry.meta.height;
-    const spec = `${w}x${h}:${entry.isU16 ? 1 : 0}`;
+    const texKind = entry.isU16 === 2 ? 2 : (entry.isU16 ? 1 : 0);
+    const spec = `${w}x${h}:${texKind}`;
+    const needBytes = entry.arr.byteLength;
+    let recycledTex = null;
+
+    if (gpuTexBytes + needBytes > MAX_GPU_TEX_BYTES || gpuTexCache.size >= MAX_GPU_TEX_ITEMS) {
+      const pinned = _collectPinnedGpuKeys();
+      for (const [oldKey, oldItem] of [...gpuTexCache.entries()]) {
+        if (gpuTexBytes + needBytes <= MAX_GPU_TEX_BYTES && gpuTexCache.size < MAX_GPU_TEX_ITEMS) break;
+        if (pinned.has(oldKey)) continue;
+        gpuTexCache.delete(oldKey);
+        gpuTexBytes -= oldItem.bytes;
+        if (!recycledTex && oldItem.spec === spec) {
+          recycledTex = oldItem.tex;
+        } else {
+          gl.deleteTexture(oldItem.tex);
+        }
+      }
+    }
+
+    const tex = recycledTex || makeDataTex();
     gl.activeTexture(unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (entry.isU16) {
+    if (texKind === 2) {
+      if (tex._allocSpec === spec) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, entry.arr);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, entry.arr);
+        tex._allocSpec = spec;
+      }
+    } else if (texKind === 1) {
       const bytes = new Uint8Array(entry.arr.buffer, entry.arr.byteOffset, entry.arr.byteLength);
       if (tex._allocSpec === spec) {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RG, gl.UNSIGNED_BYTE, bytes);
@@ -1967,9 +2787,29 @@
         tex._allocSpec = spec;
       }
     }
+
+    const item = {
+      tex,
+      bytes: needBytes,
+      spec,
+      isU16: texKind,
+      qRange: [entry.meta.frameMin, entry.meta.frameMax],
+    };
+    gpuTexCache.set(entry.key, item);
+    gpuTexBytes += needBytes;
+    return item;
+  }
+
+  function uploadLayerTex(layer, slot, entry) {
+    if (!gl || !entry) return;
+    if (layer[`uploadedKey${slot}`] === entry.key && layer[`tex${slot}`]) return;
+
+    const unit = slot === 'A' ? gl.TEXTURE0 : (slot === 'B' ? gl.TEXTURE2 : gl.TEXTURE3);
+    const item = _acquireGpuTex(entry, unit);
+    layer[`tex${slot}`] = item.tex;
     layer[`uploadedKey${slot}`] = entry.key;
-    layer[`isU16${slot}`] = entry.isU16 ? 1 : 0;
-    layer[`qRange${slot}`] = [entry.meta.frameMin, entry.meta.frameMax];
+    layer[`isU16${slot}`] = item.isU16;
+    layer[`qRange${slot}`] = item.qRange;
   }
 
   function parseUtcMs(label) {
@@ -2006,9 +2846,9 @@
   }
 
   function getPrimaryScalarLayer() {
-    const active = layers.find(l => l.id === activeLayerId && l.type === 'scalar' && l.visible && l.hasData);
+    const active = layers.find(l => l.id === activeLayerId && l.type === 'scalar' && l.visible && l.hasData && !(l.meta && l.meta.isRgb));
     if (active) return active;
-    return layers.find(l => l.type === 'scalar' && l.visible && l.hasData) || null;
+    return layers.find(l => l.type === 'scalar' && l.visible && l.hasData && !(l.meta && l.meta.isRgb)) || null;
   }
 
   let _lastCbKey = '';
@@ -2115,26 +2955,51 @@
   // ---------------- 5. CPU Grid Sampler (for Wind Vectors & Hover) ----------------
   function sampleLayerCPU(gridA, gridB, blend, meta, lat, lon, metaB = null) {
     if (!gridA || !meta) return null;
-    if (lat < meta.latMin || lat > meta.latMax) return null;
-    let adjLon = lon;
+    if (gridA instanceof Uint8Array) return null;
+
+    let adjLat = lat;
+    const latStepEst = (meta.latMax - meta.latMin) / Math.max(meta.height - 1, 1);
+    if (meta.latMax >= 90.0 - latStepEst * 1.25 && adjLat > meta.latMax) adjLat = meta.latMax;
+    if (meta.latMin <= -90.0 + latStepEst * 1.25 && adjLat < meta.latMin) adjLat = meta.latMin;
+    if (adjLat < meta.latMin || adjLat > meta.latMax) return null;
+
     const lonSpan = meta.lonMax - meta.lonMin;
-    if (lonSpan >= 358.5) {
-      adjLon = (((adjLon - meta.lonMin) % 360) + 360) % 360 + meta.lonMin;
+    const lonStepEst = lonSpan / Math.max(meta.width - 1, 1);
+    const wrapLon = (lonSpan + lonStepEst * 1.15) >= 359.5;
+    const periodicOpen = wrapLon && lonSpan < 359.95;
+
+    let x0, x1, tx;
+    if (wrapLon) {
+      const dLon = (((lon - meta.lonMin) % 360) + 360) % 360;
+      if (periodicOpen) {
+        const fx = (dLon / 360.0) * meta.width;
+        x0 = ((Math.floor(fx) % meta.width) + meta.width) % meta.width;
+        x1 = (x0 + 1) % meta.width;
+        tx = fx - Math.floor(fx);
+      } else {
+        const u = Math.max(0, Math.min(1, dLon / Math.max(lonSpan, 1e-6)));
+        const fx = u * (meta.width - 1);
+        x0 = Math.max(0, Math.min(meta.width - 1, Math.floor(fx)));
+        x1 = Math.min(meta.width - 1, x0 + 1);
+        tx = fx - x0;
+      }
     } else {
+      let adjLon = lon;
       if (adjLon < meta.lonMin && adjLon + 360 <= meta.lonMax) adjLon += 360;
       else if (adjLon > meta.lonMax && adjLon - 360 >= meta.lonMin) adjLon -= 360;
+      if (adjLon < meta.lonMin || adjLon > meta.lonMax) return null;
+      const u = (adjLon - meta.lonMin) / Math.max(lonSpan, 1e-6);
+      const fx = u * (meta.width - 1);
+      x0 = Math.max(0, Math.min(meta.width - 1, Math.floor(fx)));
+      x1 = Math.min(meta.width - 1, x0 + 1);
+      tx = fx - x0;
     }
-    if (adjLon < meta.lonMin || adjLon > meta.lonMax) return null;
 
-    const u = (adjLon - meta.lonMin) / Math.max(lonSpan, 1e-6);
-    const v = (meta.latMax - lat) / Math.max(meta.latMax - meta.latMin, 1e-6);
-    const fx = u * (meta.width - 1);
-    const fy = v * (meta.height - 1);
-    const x0 = Math.max(0, Math.min(meta.width - 1, Math.floor(fx)));
+    const v = (meta.latMax - adjLat) / Math.max(meta.latMax - meta.latMin, 1e-6);
+    const fy = Math.max(0, Math.min(1, v)) * (meta.height - 1);
     const y0 = Math.max(0, Math.min(meta.height - 1, Math.floor(fy)));
-    const x1 = Math.min(meta.width - 1, x0 + 1);
     const y1 = Math.min(meta.height - 1, y0 + 1);
-    const tx = fx - x0, ty = fy - y0;
+    const ty = fy - y0;
 
     function bilerp(arr, m) {
       const isU16 = arr instanceof Uint16Array;
@@ -2164,6 +3029,39 @@
   }
 
   // ---------------- 6. Wind Vector & Map Label 2D Overlay Renderer ----------------
+  function projectWindUV(u, v, lat, lon) {
+    if (projState.mode === 'mercator' || projState.mode === 'equirectangular') {
+      return [u, v];
+    }
+    const DEG = Math.PI / 180;
+    if (projState.mode === 'polar_north') {
+      const dlon = (lon - projState.centerLon) * DEG;
+      const c = Math.cos(dlon), s = Math.sin(dlon);
+      return [u * c - v * s, u * s + v * c];
+    }
+    if (projState.mode === 'polar_south') {
+      const dlon = (lon - projState.centerLon) * DEG;
+      const c = Math.cos(dlon), s = Math.sin(dlon);
+      return [u * c + v * s, -u * s + v * c];
+    }
+    if (projState.mode === 'orthographic') {
+      const phi = lat * DEG;
+      const phi0 = projState.centerLat * DEG;
+      const dlam = (lon - projState.centerLon) * DEG;
+      const sinP = Math.sin(phi), cosP = Math.cos(phi);
+      const sinP0 = Math.sin(phi0), cosP0 = Math.cos(phi0);
+      const sinL = Math.sin(dlam), cosL = Math.cos(dlam);
+      let exX = cosL, exY = sinP0 * sinL;
+      const exLen = Math.hypot(exX, exY);
+      if (exLen > 1e-6) { exX /= exLen; exY /= exLen; } else { exX = 1; exY = 0; }
+      let eyX = -sinP * sinL, eyY = cosP0 * cosP + sinP0 * sinP * cosL;
+      const eyLen = Math.hypot(eyX, eyY);
+      if (eyLen > 1e-6) { eyX /= eyLen; eyY /= eyLen; } else { eyX = 0; eyY = 1; }
+      return [u * exX + v * eyX, u * exY + v * eyY];
+    }
+    return [u, v];
+  }
+
   function speedToColor(spd) {
     // Smooth meteorological wind color scale (m/s or scaled)
     const t = Math.max(0, Math.min(1, spd / 35.0));
@@ -2200,7 +3098,7 @@
     ctx.restore();
   }
 
-  function drawWindBarb(ctx, x, y, u, v, speedKt, scaleFactor, color) {
+  function drawWindBarb(ctx, x, y, u, v, speedKt, scaleFactor, color, isSouthHem = false) {
     ctx.save();
     ctx.translate(x, y);
     ctx.strokeStyle = color;
@@ -2221,6 +3119,7 @@
     const fromAngle = Math.atan2(v, -u);
     ctx.rotate(fromAngle);
 
+    const side = isSouthHem ? 1 : -1;
     const staffLen = 22 * scaleFactor;
     const barbLen = 8.5 * scaleFactor;
     const step = 3.8 * scaleFactor;
@@ -2237,7 +3136,7 @@
     while (rem >= 50 && pos > 4) {
       ctx.beginPath();
       ctx.moveTo(pos, 0);
-      ctx.lineTo(pos - step * 0.7, -barbLen);
+      ctx.lineTo(pos - step * 0.7, side * barbLen);
       ctx.lineTo(pos - step * 1.5, 0);
       ctx.closePath();
       ctx.fill();
@@ -2248,7 +3147,7 @@
     while (rem >= 10 && pos > 2) {
       ctx.beginPath();
       ctx.moveTo(pos, 0);
-      ctx.lineTo(pos + 2.2 * scaleFactor, -barbLen);
+      ctx.lineTo(pos + 2.2 * scaleFactor, side * barbLen);
       ctx.stroke();
       pos -= step;
       rem -= 10;
@@ -2258,7 +3157,7 @@
       if (pos === staffLen) pos -= step;
       ctx.beginPath();
       ctx.moveTo(pos, 0);
-      ctx.lineTo(pos + 1.1 * scaleFactor, -barbLen * 0.55);
+      ctx.lineTo(pos + 1.1 * scaleFactor, side * barbLen * 0.55);
       ctx.stroke();
     }
 
@@ -2276,12 +3175,15 @@
       const c = map.getCenter();
       camKey = `m:${c.lat.toFixed(4)},${c.lng.toFixed(4)},${map.getZoom().toFixed(3)}`;
     } else {
-      camKey = `${projState.mode}:${projState.centerLat.toFixed(3)},${projState.centerLon.toFixed(3)},${projState.scale.toFixed(4)}`;
+      camKey = `${projState.mode}:${projState.centerLat.toFixed(3)},${projState.centerLon.toFixed(3)},${projState.scale.toFixed(4)}:` +
+        `${(projState.panX || 0).toFixed(4)},${(projState.panY || 0).toFixed(4)},${(projState.polarMinLat || 0).toFixed(1)}:` +
+        `${projState.showGraticule ? 1 : 0},${projState.showGratLabels ? 1 : 0},${projState.gratSpacing},${projState.rimStyle},${projState.discBackdrop}`;
     }
     const vbKey = `${vectorBorders.enabled ? 1 : 0}:${vectorBorders.showLabels ? 1 : 0}:${vectorBorders.color}:${vectorBorders.width}:${vectorBorders.coasts.length}:${vectorBorders.borders.length}`;
     const lblKey = mapLabels.length ? mapLabels.map(l => `${l.id}:${l.lat}:${l.lon}:${l.text}:${l.color}`).join('|') : '0';
     const rbKey = regionBounds ? regionBounds.join(',') : '';
-    return `${W}x${H}@${dpr}|${camKey}|${vbKey}|${lblKey}|${dataBoxOnly ? 1 : 0}|${rbKey}`;
+    const agKey = `${analysisMarkers.length}:${analysisLines.length}`;
+    return `${W}x${H}@${dpr}|${camKey}|${projState.theme}|${vbKey}|${lblKey}|${dataBoxOnly ? 1 : 0}|${rbKey}|${agKey}`;
   }
 
   function _hasDynamicOverlays() {
@@ -2296,8 +3198,22 @@
   }
 
   function _drawStaticOverlayContent(ctx, W, H, isExportTarget) {
+    const disc = _getDiscGeometry(W, H);
+    if (disc.isDisc) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(disc.cx, disc.cy, disc.rimR, 0, Math.PI * 2);
+      ctx.clip();
+    }
+    if (projState.mode !== 'mercator') {
+      drawNonMercatorGraticule(ctx, W, H);
+    }
     if (vectorBorders.enabled && (vectorBorders.coasts.length || vectorBorders.borders.length)) {
       drawVectorBorders(ctx, W, H);
+    }
+    if (disc.isDisc) {
+      ctx.restore();
+      drawDiscRimAndLabels(ctx, W, H);
     }
     for (const lbl of mapLabels) {
       const pArr = projectLatLon(lbl.lat, lbl.lon, W, H);
@@ -2361,6 +3277,54 @@
         ctx.fillRect(rx, ry, rw, rh);
       }
     }
+    if (!isExportTarget && (analysisLines.length || analysisMarkers.length)) {
+      for (const ln of analysisLines) {
+        const segs = projState.mode === 'mercator' ? 1 : 32;
+        ctx.save();
+        ctx.strokeStyle = ln.color || '#ef4444';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 5]);
+        ctx.beginPath();
+        let started = false;
+        let dlon = ln.lon2 - ln.lon1;
+        if (dlon > 180) dlon -= 360;
+        if (dlon < -180) dlon += 360;
+        for (let k = 0; k <= segs; k++) {
+          const f = k / segs;
+          const la = ln.lat1 + (ln.lat2 - ln.lat1) * f;
+          const lo = ((ln.lon1 + dlon * f + 540) % 360) - 180;
+          const p = projectLatLon(la, lo, W, H);
+          if (!p) { started = false; continue; }
+          if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+          else ctx.lineTo(p[0], p[1]);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+      for (const mk of analysisMarkers) {
+        const pt = projectLatLon(mk.lat, mk.lon, W, H);
+        if (!pt) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(pt[0], pt[1], 6, 0, Math.PI * 2);
+        ctx.fillStyle = mk.fillColor || '#38bdf8';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        if (mk.label) {
+          ctx.font = '700 12px "Segoe UI", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+          ctx.lineWidth = 3;
+          ctx.strokeText(mk.label, pt[0], pt[1] - 9);
+          ctx.fillText(mk.label, pt[0], pt[1] - 9);
+        }
+        ctx.restore();
+      }
+    }
   }
 
   function renderOverlay(targetCtx = null, cssW = null, cssH = null, mode = 'all') {
@@ -2409,6 +3373,13 @@
     }
 
     if (mode !== 'static') {
+      const discDyn = _getDiscGeometry(W, H);
+      if (discDyn.isDisc) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(discDyn.cx, discDyn.cy, discDyn.rimR, 0, Math.PI * 2);
+        ctx.clip();
+      }
       // 1. Draw all visible Wind Vector layers
     for (const layer of layers) {
       if (layer.type !== 'wind' || !layer.visible || !layer.hasData) continue;
@@ -2447,14 +3418,15 @@
           const v = vRaw * uScale;
           const spd = Math.hypot(u, v);
           const col = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
+          const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);
 
           if (style === 'barbs') {
             // Convert raw m/s to knots if user left scale=1, otherwise use scaled value
             const spdKt = (uScale === 1.0 && (layer.displayUnit === 'm/s' || !layer.displayUnit))
               ? spd * 1.94384 : spd;
-            drawWindBarb(ctx, px, py, u, v, spdKt, vScale, col);
+            drawWindBarb(ctx, px, py, pu, pv, spdKt, vScale, col, ll[0] < 0);
           } else {
-            drawArrow(ctx, px, py, u, v, spd, vScale, col);
+            drawArrow(ctx, px, py, pu, pv, spd, vScale, col);
           }
         }
       }
@@ -2475,7 +3447,11 @@
     // 1c. Draw Ensemble Spaghetti Contours (all members + bold mean)
     drawSpaghettiOverlay(ctx, W, H);
 
-    // 1d. Draw Air Parcel Trajectories (Forward / Backward RK4 + Day markers + live dot)
+    if (discDyn.isDisc) {
+      ctx.restore();
+    }
+
+    // 1d. Draw Air Parcel Trajectories (Forward / Backward RK4 + Day markers + live dot; tracks self-clipped inside disc)
     drawTrajectories(ctx, W, H);
     } // end dynamic overlays
 
@@ -2493,12 +3469,215 @@
     ctx.restore();
   }
 
-  // ---------------- 6b. Vector Coastlines/Borders, Contour Labels, Auto H/L & Streamlines ----------------
+  // ---------------- 6b. Graticules, Polar Rim, Vector Coastlines/Borders, Contour Labels, Auto H/L & Streamlines ----------------
+  function _formatLonLabel(lon) {
+    let l = ((Math.round(lon) + 180) % 360 + 360) % 360 - 180;
+    if (l === 0) return '0°';
+    if (l === -180 || l === 180) return '180°';
+    return l > 0 ? `${l}°E` : `${-l}°W`;
+  }
+
+  function _formatLatLabel(lat) {
+    const v = Math.round(lat);
+    if (v === 0) return '0°';
+    return v > 0 ? `${v}°N` : `${-v}°S`;
+  }
+
+  function _resolvePolarGratStep() {
+    const sp = projState.gratSpacing || 'auto';
+    if (sp === '10x30') return [10, 30];
+    if (sp === '15x30') return [15, 30];
+    if (sp === '20x30') return [20, 30];
+    if (sp === '30x60') return [30, 60];
+    const minL = Number(projState.polarMinLat || 0);
+    const latStep = minL >= 45 ? 10 : (minL >= 25 ? 15 : 20);
+    return [latStep, 30];
+  }
+
+  function drawNonMercatorGraticule(ctx, W, H) {
+    if (projState.mode === 'mercator' || !projState.showGraticule) return;
+    const isLight = projState.theme === 'light';
+    const isPolar = _isPolarMode();
+    const DEG = Math.PI / 180;
+
+    ctx.save();
+    ctx.strokeStyle = isLight ? 'rgba(51, 65, 85, 0.24)' : 'rgba(203, 213, 225, 0.24)';
+    ctx.lineWidth = 0.85;
+
+    if (isPolar) {
+      const disc = _getDiscGeometry(W, H);
+      const rhoMax = _polarRhoMax();
+      const minLat = Math.max(0, Number(projState.polarMinLat || 0));
+      const [latStep, lonStep] = _resolvePolarGratStep();
+      const isNorth = projState.mode === 'polar_north';
+
+      const rings = [];
+      const firstRing = Math.ceil((minLat + 0.5) / latStep) * latStep;
+      for (let latAbs = firstRing; latAbs <= 88; latAbs += latStep) {
+        const rNorm = Math.tan(((90.0 - latAbs) * DEG) * 0.5) / rhoMax;
+        if (rNorm <= 0.02 || rNorm >= 0.995) continue;
+        rings.push({ latAbs, rPx: rNorm * disc.rimR });
+      }
+
+      ctx.beginPath();
+      for (const rg of rings) {
+        ctx.moveTo(disc.cx + rg.rPx, disc.cy);
+        ctx.arc(disc.cx, disc.cy, rg.rPx, 0, Math.PI * 2);
+      }
+      ctx.stroke();
+
+      const innerR = rings.length ? rings[rings.length - 1].rPx : 0;
+      ctx.beginPath();
+      for (let lon = -180; lon < 180; lon += lonStep) {
+        const dlon = (lon - projState.centerLon) * DEG;
+        const ux = Math.sin(dlon);
+        const uy = isNorth ? Math.cos(dlon) : -Math.cos(dlon);
+        const isCardinal = (((lon % 90) + 90) % 90) === 0;
+        const rStart = isCardinal ? Math.min(innerR, 5) : innerR;
+        ctx.moveTo(disc.cx + ux * rStart, disc.cy + uy * rStart);
+        ctx.lineTo(disc.cx + ux * disc.rimR, disc.cy + uy * disc.rimR);
+      }
+      ctx.stroke();
+
+      // Tiny clean pole crosshair at 90N / 90S
+      ctx.strokeStyle = isLight ? 'rgba(51, 65, 85, 0.45)' : 'rgba(226, 232, 240, 0.45)';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(disc.cx - 4, disc.cy);
+      ctx.lineTo(disc.cx + 4, disc.cy);
+      ctx.moveTo(disc.cx, disc.cy - 4);
+      ctx.lineTo(disc.cx, disc.cy + 4);
+      ctx.stroke();
+
+      if (projState.showGratLabels && rings.length) {
+        const spokeLon = projState.centerLon + lonStep * 0.5;
+        const dlon = (spokeLon - projState.centerLon) * DEG;
+        const ux = Math.sin(dlon);
+        const uy = isNorth ? Math.cos(dlon) : -Math.cos(dlon);
+        ctx.font = '600 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 3.0;
+        ctx.strokeStyle = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(2, 6, 23, 0.85)';
+        ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+        for (const rg of rings) {
+          if (rg.rPx < 24 || rg.rPx > disc.rimR - 18) continue;
+          const lx = disc.cx + ux * rg.rPx;
+          const ly = disc.cy + uy * rg.rPx;
+          if (lx < 16 || lx > W - 16 || ly < 12 || ly > H - 12) continue;
+          const txt = _formatLatLabel(isNorth ? rg.latAbs : -rg.latAbs);
+          ctx.strokeText(txt, lx, ly);
+          ctx.fillText(txt, lx, ly);
+        }
+      }
+    } else {
+      ctx.beginPath();
+      for (let lat = -75; lat <= 75; lat += 15) {
+        let prev = null;
+        for (let lon = -180; lon <= 180; lon += 4) {
+          const p = projectLatLon(lat, lon, W, H, true);
+          if (!p) { prev = null; continue; }
+          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.25) ctx.lineTo(p[0], p[1]);
+          else ctx.moveTo(p[0], p[1]);
+          prev = p;
+        }
+      }
+      for (let lon = -180; lon < 180; lon += 30) {
+        let prev = null;
+        for (let lat = -85; lat <= 85; lat += 4) {
+          const p = projectLatLon(lat, lon, W, H, true);
+          if (!p) { prev = null; continue; }
+          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.25) ctx.lineTo(p[0], p[1]);
+          else ctx.moveTo(p[0], p[1]);
+          prev = p;
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawDiscRimAndLabels(ctx, W, H) {
+    const disc = _getDiscGeometry(W, H);
+    if (!disc.isDisc) return;
+    const isLight = projState.theme === 'light';
+    const rimStyle = projState.rimStyle || 'crisp';
+
+    ctx.save();
+    if (rimStyle !== 'none') {
+      if (rimStyle === 'crisp') {
+        if (!isLight) {
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+          ctx.lineWidth = 3.4;
+          ctx.beginPath();
+          ctx.arc(disc.cx, disc.cy, disc.rimR, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.86)' : 'rgba(241, 245, 249, 0.90)';
+        ctx.lineWidth = 1.8;
+      } else if (rimStyle === 'cyan') {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+        ctx.lineWidth = 1.8;
+      } else {
+        ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.50)' : 'rgba(148, 163, 184, 0.45)';
+        ctx.lineWidth = 1.2;
+      }
+      ctx.beginPath();
+      ctx.arc(disc.cx, disc.cy, disc.rimR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (_isPolarMode() && projState.showGratLabels) {
+      const DEG = Math.PI / 180;
+      const isNorth = projState.mode === 'polar_north';
+      const [, lonStep] = _resolvePolarGratStep();
+      const tickOut = 4.5;
+      const lblR = disc.rimR + 15;
+
+      ctx.strokeStyle = isLight ? 'rgba(51, 65, 85, 0.65)' : 'rgba(226, 232, 240, 0.68)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let lon = -180; lon < 180; lon += lonStep) {
+        const dlon = (lon - projState.centerLon) * DEG;
+        const ux = Math.sin(dlon);
+        const uy = isNorth ? Math.cos(dlon) : -Math.cos(dlon);
+        const tx0 = disc.cx + ux * disc.rimR;
+        const ty0 = disc.cy + uy * disc.rimR;
+        if (tx0 < -10 || tx0 > W + 10 || ty0 < -10 || ty0 > H + 10) continue;
+        ctx.moveTo(tx0, ty0);
+        ctx.lineTo(disc.cx + ux * (disc.rimR + tickOut), disc.cy + uy * (disc.rimR + tickOut));
+      }
+      ctx.stroke();
+
+      ctx.font = '600 10.5px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3.0;
+      ctx.strokeStyle = isLight ? 'rgba(248, 250, 252, 0.92)' : 'rgba(8, 21, 41, 0.92)';
+      ctx.fillStyle = isLight ? '#1e293b' : '#cbd5e1';
+
+      for (let lon = -180; lon < 180; lon += lonStep) {
+        const dlon = (lon - projState.centerLon) * DEG;
+        const ux = Math.sin(dlon);
+        const uy = isNorth ? Math.cos(dlon) : -Math.cos(dlon);
+        const lx = disc.cx + ux * lblR;
+        const ly = disc.cy + uy * lblR;
+        if (lx < 20 || lx > W - 20 || ly < 12 || ly > H - 12) continue;
+        const lbl = _formatLonLabel(lon);
+        ctx.strokeText(lbl, lx, ly);
+        ctx.fillText(lbl, lx, ly);
+      }
+    }
+    ctx.restore();
+  }
+
   function drawVectorBorders(ctx, W, H) {
     const isMerc = projState.mode === 'mercator';
+    const isPolar = _isPolarMode();
+    const disc = _getDiscGeometry(W, H);
     let minLat = -90, maxLat = 90, minLon = -180, maxLon = 180;
     let shifts = [0];
-    let projPt;
+    let projLinePt, projLabelPt;
 
     if (isMerc) {
       const b = map.getBounds();
@@ -2513,10 +3692,14 @@
       if (!(Math.abs(lonSpan) > 1e-6) || !(Math.abs(mSpan) > 1e-6)) return;
       if (minLon < -180) shifts.push(-360);
       if (maxLon > 180) shifts.push(360);
-      projPt = (lon, lat) => [((lon - tl.lng) / lonSpan) * W, ((mTop - mercY(lat)) / mSpan) * H];
+      projLinePt = (lon, lat) => [((lon - tl.lng) / lonSpan) * W, ((mTop - mercY(lat)) / mSpan) * H];
+      projLabelPt = projLinePt;
     } else {
-      projPt = (lon, lat) => projectLatLon(lat, lon, W, H);
+      projLinePt = (lon, lat) => projectLatLon(lat, lon, W, H, true);
+      projLabelPt = (lon, lat) => projectLatLon(lat, lon, W, H, false);
     }
+
+    const maxSegJump = isPolar ? Math.max(W, H) * 0.45 * Math.max(1, projState.scale) : W * 0.25;
 
     const traceSet = (items) => {
       ctx.beginPath();
@@ -2529,9 +3712,9 @@
           const pts = it.pts;
           let prev = null;
           for (let i = 0; i < pts.length; i++) {
-            const p = projPt(pts[i][0] + sh, pts[i][1]);
+            const p = projLinePt(pts[i][0] + sh, pts[i][1]);
             if (!p) { prev = null; continue; }
-            if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.25) {
+            if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < maxSegJump) {
               ctx.lineTo(p[0], p[1]);
             } else {
               ctx.moveTo(p[0], p[1]);
@@ -2546,43 +3729,6 @@
     ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-
-    // In non-Mercator projections, draw subtle graticule & globe/polar outer rim
-    if (!isMerc) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      for (let lat = -75; lat <= 75; lat += 15) {
-        let prev = null;
-        for (let lon = -180; lon <= 180; lon += 4) {
-          const p = projPt(lon, lat);
-          if (!p) { prev = null; continue; }
-          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.2) ctx.lineTo(p[0], p[1]);
-          else ctx.moveTo(p[0], p[1]);
-          prev = p;
-        }
-      }
-      for (let lon = -180; lon < 180; lon += 30) {
-        let prev = null;
-        for (let lat = -85; lat <= 85; lat += 4) {
-          const p = projPt(lon, lat);
-          if (!p) { prev = null; continue; }
-          if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < W * 0.2) ctx.lineTo(p[0], p[1]);
-          else ctx.moveTo(p[0], p[1]);
-          prev = p;
-        }
-      }
-      ctx.stroke();
-
-      if (projState.mode === 'orthographic' || projState.mode === 'polar_north' || projState.mode === 'polar_south') {
-        const rimR = (projState.mode === 'orthographic' ? 1.0 : 1.15) * projState.scale * (H * 0.5);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(W * 0.5, H * 0.5, rimR, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
 
     const baseW = Number(vectorBorders.width || 1.4);
     const isLight = (vectorBorders.color === '#ffffff' || vectorBorders.color === '#fde047');
@@ -2604,8 +3750,14 @@
     if (vectorBorders.showLabels) {
       const z = isMerc ? map.getZoom() : Math.round(3 + Math.log2(Math.max(0.5, projState.scale)) * 2);
       const placedBoxes = [];
+      const maxLblR = disc.isDisc ? Math.max(0, disc.rimR - 10) : Infinity;
       const fits = (x1, y1, x2, y2) => {
         if (x1 < 6 || x2 > W - 6 || y1 < 6 || y2 > H - 6) return false;
+        if (disc.isDisc) {
+          const cxL = (x1 + x2) * 0.5;
+          const cyL = (y1 + y2) * 0.5;
+          if (Math.hypot(cxL - disc.cx, cyL - disc.cy) > maxLblR) return false;
+        }
         for (let i = 0; i < placedBoxes.length; i++) {
           const pb = placedBoxes[i];
           if (!(x2 < pb[0] || x1 > pb[2] || y2 < pb[1] || y1 > pb[3])) return false;
@@ -2631,7 +3783,7 @@
           for (let si = 0; si < shifts.length; si++) {
             const lonS = lon + shifts[si];
             if (isMerc && (lonS < minLon || lonS > maxLon)) continue;
-            const p = projPt(lonS, lat);
+            const p = projLabelPt(lonS, lat);
             if (!p) continue;
             const label = cname.toUpperCase();
             const tw = ctx.measureText(label).width + 10;
@@ -2655,7 +3807,7 @@
           for (let si = 0; si < shifts.length; si++) {
             const lonS = lon + shifts[si];
             if (isMerc && (lonS < minLon || lonS > maxLon)) continue;
-            const p = projPt(lonS, lat);
+            const p = projLabelPt(lonS, lat);
             if (!p) continue;
             const tw = ctx.measureText(name).width + 10;
             if (fits(p[0] - tw / 2, p[1] - 15, p[0] + tw / 2, p[1] + 4)) {
@@ -2806,10 +3958,20 @@
 
   function drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor) {
     const count = 420;
+    const disc = _getDiscGeometry(W, H);
+    const spawnPt = () => {
+      if (disc.isDisc) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = Math.sqrt(Math.random()) * disc.rimR;
+        return [disc.cx + Math.cos(ang) * rad, disc.cy + Math.sin(ang) * rad];
+      }
+      return [Math.random() * W, Math.random() * H];
+    };
     if (streamParticles.length !== count) {
-      streamParticles = Array.from({ length: count }, () => ({
-        x: Math.random() * W, y: Math.random() * H, age: Math.floor(Math.random() * 45),
-      }));
+      streamParticles = Array.from({ length: count }, () => {
+        const [sx, sy] = spawnPt();
+        return { x: sx, y: sy, age: Math.floor(Math.random() * 45) };
+      });
     }
     const speedFactor = 0.22 * Number(layer.vectorScale ?? 1.0);
     ctx.lineWidth = 1.6;
@@ -2819,15 +3981,17 @@
       const uRaw = ll ? sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
       const vRaw = ll ? sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
       if (uRaw === null || vRaw === null || p.age > 48 || p.x < 0 || p.x > W || p.y < 0 || p.y > H) {
-        p.x = Math.random() * W;
-        p.y = Math.random() * H;
+        const [sx, sy] = spawnPt();
+        p.x = sx;
+        p.y = sy;
         p.age = 0;
         continue;
       }
       const u = uRaw * uScale, v = vRaw * uScale;
       const spd = Math.hypot(u, v);
-      const nx = p.x + u * speedFactor;
-      const ny = p.y - v * speedFactor;
+      const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);
+      const nx = p.x + pu * speedFactor;
+      const ny = p.y - pv * speedFactor;
       ctx.strokeStyle = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
       ctx.beginPath();
       ctx.moveTo(p.x, p.y);
@@ -2840,9 +4004,23 @@
   }
 
   // ---------------- 7. Main WebGL + Overlay Render ----------------
-  function render(skipOverlay = false) {
+  function render(skipOverlay = false, overrideW = null, overrideH = null) {
     if (!gl) return;
-    resizeCanvases();
+    let viewW, viewH;
+    if (overrideW && overrideH) {
+      viewW = Math.max(1, Math.round(overrideW));
+      viewH = Math.max(1, Math.round(overrideH));
+      if (canvas.width !== viewW || canvas.height !== viewH) {
+        canvas.width = viewW;
+        canvas.height = viewH;
+      }
+      gl.viewport(0, 0, viewW, viewH);
+    } else {
+      resizeCanvases();
+      const sizeNow = map.getSize();
+      viewW = Math.max(1, sizeNow.x);
+      viewH = Math.max(1, sizeNow.y);
+    }
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -2852,10 +4030,23 @@
     const viewMercTop = mercY(tl.lat);
     const viewMercBot = mercY(br.lat);
 
+    const projModeInt = PROJ_MODES[projState.mode] || 0;
     gl.useProgram(program);
     gl.uniform4f(uniforms.u_viewBounds, tl.lng, br.lng, viewMercTop, viewMercBot);
-    gl.uniform1i(uniforms.u_projMode, PROJ_MODES[projState.mode] || 0);
-    gl.uniform4f(uniforms.u_projParams, projState.centerLon, projState.centerLat, projState.scale, size.x / Math.max(1, size.y));
+    gl.uniform1i(uniforms.u_projMode, projModeInt);
+    gl.uniform4f(uniforms.u_projParams, projState.centerLon, projState.centerLat, projState.scale, viewW / Math.max(1, viewH));
+    gl.uniform3f(uniforms.u_projExtra, projState.panX || 0.0, projState.panY || 0.0, _polarRhoMax());
+
+    // Pass 0: Anti-aliased circular disc backdrop fill for Globe / Polar Stereographic
+    if (projModeInt === 1 || projModeInt === 2 || projModeInt === 3) {
+      const bgRgba = _discBackdropRGBA();
+      if (bgRgba) {
+        gl.uniform1i(uniforms.u_isBackdropPass, 1);
+        gl.uniform4f(uniforms.u_backdropColor, bgRgba[0], bgRgba[1], bgRgba[2], bgRgba[3]);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    }
+    gl.uniform1i(uniforms.u_isBackdropPass, 0);
 
     function drawScalarLayer(layer) {
       gl.activeTexture(gl.TEXTURE0);
@@ -2890,6 +4081,12 @@
       gl.uniform1i(uniforms.u_isUint16B, layer.isU16B || 0);
       const qB = layer.qRangeB || qA;
       gl.uniform2f(uniforms.u_qRangeB, qB[0], qB[1]);
+      gl.uniform1i(uniforms.u_reliefEnabled, layer.reliefEnabled ? 1 : 0);
+      gl.uniform1f(uniforms.u_reliefStrength, Number(layer.reliefStrength ?? 1.2));
+      gl.uniform1f(uniforms.u_reliefAzimuth, Number(layer.reliefAzimuth ?? 315.0));
+      gl.uniform1f(uniforms.u_reliefElevation, Number(layer.reliefElevation ?? 40.0));
+      gl.uniform1i(uniforms.u_reliefStyle, layer.reliefStyle === 'sculpted' ? 1 : 0);
+      gl.uniform1i(uniforms.u_reliefVolumetric, layer.reliefVolumetric ? 1 : 0);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
@@ -2934,9 +4131,21 @@
     if (!skipOverlay) renderOverlay();
   }
 
-  map.on('move zoom resize moveend zoomend', () => {
-    render();
+  map.on('render', () => {
+    if (projState.mode === 'mercator') {
+      applyInstantFallbackIfClipped();
+      render();
+    }
+  });
+  map.on('move zoom', () => {
     if (projState.mode === 'mercator' && !syncingCamera) notifyParentCamera();
+  });
+  map.on('resize', () => {
+    resizeCanvases();
+    render();
+  });
+  map.on('zoomend moveend resize', () => {
+    if (projState.mode === 'mercator') scheduleLodRefresh();
   });
   window.addEventListener('resize', () => { map.invalidateSize(); render(); });
 
@@ -2980,8 +4189,8 @@
     if (!force && fromIdx === lastPrefetchedIdx) return;
 
     const isLargeGrid = lastFrameBytes > 4 * 1024 * 1024;
-    const ahead = isLargeGrid ? 4 : count;
-    const maxInflight = isLargeGrid ? 6 : 8;
+    const ahead = isLargeGrid ? 6 : Math.max(count, 8);
+    const maxInflight = isLargeGrid ? 6 : 10;
     let throttled = false;
 
     for (let k = 1; k <= ahead; k++) {
@@ -2989,21 +4198,22 @@
         if (!layer.visible) continue;
         const lMax = Math.max(1, layer.numTimes || numTimes);
         const idx = (fromIdx + k) % lMax;
+        const { stride, crop } = computeDesiredLod(layer.meta);
         if (layer.type === 'scalar' && layer.varKey) {
-          const fk = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          const fk = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
           if (frameCache.has(fk) || inflightFetches.has(fk)) continue;
           if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-          fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+          fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
         } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-          const fku = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          const fku = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
           if (!frameCache.has(fku) && !inflightFetches.has(fku)) {
             if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-            fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+            fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
           }
-          const fkv = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, idx);
+          const fkv = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
           if (!frameCache.has(fkv) && !inflightFetches.has(fkv)) {
             if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-            fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx, layer.dimIndices).catch(() => {});
+            fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
           }
         }
       }
@@ -3031,9 +4241,10 @@
       const b = Math.min(idxB, lMax);
       const blend = (a === b) ? 0.0 : frac;
 
+      const { stride, crop } = computeDesiredLod(layer.meta);
       if (layer.type === 'scalar' && layer.varKey) {
-        const eA = await fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices);
-        const eB = (b !== a) ? await fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices) : eA;
+        const eA = await fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop);
+        const eB = (b !== a) ? await fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop) : eA;
         layer.gridA = eA.arr;
         layer.gridB = eB.arr;
         layer.blend = blend;
@@ -3045,13 +4256,13 @@
         if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
         const [uA, vA] = await Promise.all([
-          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices),
-          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices),
+          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop),
+          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop),
         ]);
         const [uB, vB] = (b !== a)
           ? await Promise.all([
-              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices),
-              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices),
+              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop),
+              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop),
             ])
           : [uA, vA];
         layer.uA = uA.arr; layer.uB = uB.arr;
@@ -3069,9 +4280,13 @@
     if (spaghettiState.enabled) refreshSpaghetti(false);
 
     if (fitBounds && firstMeta) {
-      const spanLon = firstMeta.lonMax - firstMeta.lonMin;
+      const oLonMin = firstMeta.origLonMin !== undefined ? firstMeta.origLonMin : firstMeta.lonMin;
+      const oLonMax = firstMeta.origLonMax !== undefined ? firstMeta.origLonMax : firstMeta.lonMax;
+      const oLatMin = firstMeta.origLatMin !== undefined ? firstMeta.origLatMin : firstMeta.latMin;
+      const oLatMax = firstMeta.origLatMax !== undefined ? firstMeta.origLatMax : firstMeta.latMax;
+      const spanLon = oLonMax - oLonMin;
       if (spanLon >= 350) map.setView([20, 0], 2, { animate: false });
-      else map.fitBounds([[firstMeta.latMin, firstMeta.lonMin], [firstMeta.latMax, firstMeta.lonMax]], {
+      else map.fitBounds([[oLatMin, oLonMin], [oLatMax, oLonMax]], {
         padding: [24, 24], animate: false,
       });
     }
@@ -3146,28 +4361,32 @@
     const idxB = Math.min(maxIdx, idxA + 1);
     const frac = playback.smooth ? (nextT - idxA) : 0.0;
 
-    // Check if all visible layers have cached A & B
+    // Check if all visible layers have cached A & B (allowing cached global fallback if a new crop is still loading)
     let allReady = true;
+    const stepLods = new Map();
     for (const layer of layers) {
       if (!layer.visible) continue;
       const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
       const a = Math.min(idxA, lMax);
       const b = Math.min(idxB, lMax);
       const needB = (frac > 0.0005 && b !== a);
+      const { stride, crop } = computeDesiredLod(layer.meta);
+      stepLods.set(layer.id, { stride, crop });
+
       if (layer.type === 'scalar' && layer.varKey) {
-        const kA = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a);
-        const kB = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b);
-        if (!frameCache.has(kA)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kB)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
+        const kA = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
+        const kB = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
+        if (!frameCache.has(kA)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kB)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const kuA = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a);
-        const kvA = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a);
-        const kuB = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b);
-        const kvB = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b);
-        if (!frameCache.has(kuA)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
-        if (!frameCache.has(kvA)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kuB)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kvB)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices).catch(() => {}); allReady = false; }
+        const kuA = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
+        const kvA = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
+        const kuB = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
+        const kvB = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
+        if (!frameCache.has(kuA)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
+        if (!frameCache.has(kvA)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kuB)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
+        if (needB && !frameCache.has(kvB)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
       }
     }
 
@@ -3183,27 +4402,28 @@
       const a = Math.min(idxA, lMax);
       const b = Math.min(idxB, lMax);
       const blend = (a === b) ? 0.0 : frac;
+      const { stride, crop } = stepLods.get(layer.id) || computeDesiredLod(layer.meta);
 
       if (layer.type === 'scalar' && layer.varKey) {
-        const eA = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a));
-        const eB = (b !== a) ? frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b)) : eA;
+        const eA = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
+        const eB = (b !== a) ? frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : eA;
         layer.gridA = eA.arr; layer.gridB = eB.arr;
         layer.blend = blend; layer.meta = eA.meta; layer.hasData = true;
         uploadLayerTex(layer, 'A', eA);
         if (blend > 0.0005) uploadLayerTex(layer, 'B', eB);
-        if (blend >= 0.35 && lMax > 0) {
+        if (lMax > 0) {
           const nextIdx = (b + 1) <= lMax ? (b + 1) : 0;
-          const eC = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, nextIdx));
+          const eC = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, nextIdx, stride, crop));
           if (eC && layer.uploadedKeyC !== eC.key && layer.uploadedKeyA !== eC.key && layer.uploadedKeyB !== eC.key) {
             uploadLayerTex(layer, 'C', eC);
           }
         }
         if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const uA = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a));
-        const vA = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a));
-        const uB = (b !== a) ? frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b)) : uA;
-        const vB = (b !== a) ? frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b)) : vA;
+        const uA = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
+        const vA = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
+        const uB = (b !== a) ? frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : uA;
+        const vB = (b !== a) ? frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : vA;
         layer.uA = uA.arr; layer.uB = uB.arr;
         layer.vA = vA.arr; layer.vB = vB.arr;
         layer.blend = blend; layer.meta = uA.meta; layer.hasData = true;
@@ -3274,8 +4494,18 @@
     return new Promise((resolve) => {
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
-      if (!currentTileLayer || !currentTileLayer._loading) { setTimeout(finish, 180); return; }
-      currentTileLayer.once('load', () => setTimeout(finish, 120));
+      if (projState.mode !== 'mercator') { setTimeout(finish, 60); return; }
+      try {
+        if (glMap.loaded() && glMap.areTilesLoaded()) {
+          glMap.triggerRepaint();
+          setTimeout(finish, 80);
+          return;
+        }
+        glMap.once('idle', () => setTimeout(finish, 80));
+      } catch (e) {
+        setTimeout(finish, 120);
+        return;
+      }
       setTimeout(finish, timeoutMs);
     });
   }
@@ -3412,26 +4642,19 @@
     ctx.fillStyle = _projBgColor();
     ctx.fillRect(0, 0, W, H);
 
-    // 1. OSM tiles (Mercator mode only)
+    // 1. MapLibre GL GPU basemap + overlays (Mercator mode only)
     if (projState.mode === 'mercator') {
-      const tiles = mapEl.querySelectorAll('.leaflet-tile-pane img.leaflet-tile');
-      for (const img of tiles) {
-        if (!img.complete || img.naturalWidth === 0) continue;
-        const r = img.getBoundingClientRect();
-        if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
-        try {
-          ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
-        } catch (e) {}
-      }
+      try {
+        glMap.triggerRepaint();
+        const mlCanvas = glMap.getCanvas();
+        if (mlCanvas && mlCanvas.width > 0 && mlCanvas.height > 0) {
+          ctx.drawImage(mlCanvas, 0, 0, W, H);
+        }
+      } catch (e) {}
     }
 
     // 2. All scalar/contour layers (rendered at exact target W x H!)
-    if (exportViewportSaved && (canvas.width !== W || canvas.height !== H)) {
-      canvas.width = W;
-      canvas.height = H;
-      if (gl) gl.viewport(0, 0, W, H);
-    }
-    render(true);
+    render(true, exportViewportSaved ? W : null, exportViewportSaved ? H : null);
     ctx.save();
     if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
       ctx.globalCompositeOperation = renderQuality.blendMode;
@@ -3571,7 +4794,7 @@
 
   async function runExport(opts) {
     setPlayback({ playing: false });
-    if (regionRect) { map.removeLayer(regionRect); regionRect = null; }
+    regionBounds = null;
 
     if (opts.exportWidth && opts.exportHeight) {
       setExportViewport(opts.exportWidth, opts.exportHeight);
@@ -3845,60 +5068,37 @@
     return frameNum;
   }
 
-  function snapshotTilePaneCanvas(tileW, tileH, selector, fillBg) {
-    const mapEl = document.getElementById('map');
-    const mapRect = mapEl.getBoundingClientRect();
-    const W = Math.max(2, Math.round(mapRect.width));
-    const H = Math.max(2, Math.round(mapRect.height));
-    const sx = tileW / W;
-    const sy = tileH / H;
-
+  function snapshotBasemapCanvas(tileW, tileH) {
     const snap = document.createElement('canvas');
     snap.width = tileW;
     snap.height = tileH;
     const ctx = snap.getContext('2d');
-    if (fillBg) {
-      ctx.fillStyle = '#1a1d24';
-      ctx.fillRect(0, 0, tileW, tileH);
-    }
-
-    const tiles = document.querySelectorAll(selector);
-    for (const img of tiles) {
-      if (!img.complete || img.naturalWidth === 0) continue;
-      const r = img.getBoundingClientRect();
-      if (r.right < mapRect.left || r.left > mapRect.right || r.bottom < mapRect.top || r.top > mapRect.bottom) continue;
-      try {
-        ctx.drawImage(
-          img,
-          (r.left - mapRect.left) * sx,
-          (r.top - mapRect.top) * sy,
-          r.width * sx,
-          r.height * sy
-        );
-      } catch (e) {}
-    }
-    return snap;
-  }
-
-  function snapshotBasemapCanvas(tileW, tileH) {
     if (projState.mode !== 'mercator') {
-      const snap = document.createElement('canvas');
-      snap.width = tileW;
-      snap.height = tileH;
-      const ctx = snap.getContext('2d');
       ctx.fillStyle = _projBgColor();
       ctx.fillRect(0, 0, tileW, tileH);
       return snap;
     }
-    return snapshotTilePaneCanvas(tileW, tileH, '#map .leaflet-tile-pane img.leaflet-tile', true);
+    ctx.fillStyle = '#1a1d24';
+    ctx.fillRect(0, 0, tileW, tileH);
+    try {
+      glMap.triggerRepaint();
+      const mlCanvas = glMap.getCanvas();
+      if (mlCanvas && mlCanvas.width > 0 && mlCanvas.height > 0) {
+        ctx.drawImage(mlCanvas, 0, 0, tileW, tileH);
+      }
+    } catch (e) {}
+    return snap;
   }
 
   function snapshotTopOverlaysCanvas(tileW, tileH) {
-    return snapshotTilePaneCanvas(tileW, tileH, '#top-borders-map .leaflet-tile-pane img.leaflet-tile', false);
+    const snap = document.createElement('canvas');
+    snap.width = tileW;
+    snap.height = tileH;
+    return snap;
   }
 
   function snapshotStaticOverlayCanvas(W, H) {
-    if (!vectorBorders.enabled && !mapLabels.length) return null;
+    if (!vectorBorders.enabled && !mapLabels.length && projState.mode === 'mercator') return null;
     const off = document.createElement('canvas');
     off.width = W;
     off.height = H;
@@ -4192,15 +5392,15 @@
         }
         nextLayers.push(merged);
       }
-      // Clean up GPU textures of removed layers
+      // Clean up colormap textures of removed layers (data textures are owned by gpuTexCache)
       const keptIds = new Set(nextLayers.map(l => l.id));
       for (const old of layers) {
         if (!keptIds.has(old.id) && gl) {
-          if (old.texA) gl.deleteTexture(old.texA);
-          if (old.texB) gl.deleteTexture(old.texB);
-          if (old.texC) gl.deleteTexture(old.texC);
           if (old.cmapTex) gl.deleteTexture(old.cmapTex);
         }
+      }
+      if (!nextLayers.length) {
+        clearGpuTexCache();
       }
       layers = nextLayers;
       activeLayerId = activeId;
@@ -4263,6 +5463,7 @@
     setTrajectories,
     setTrajFollowCam,
     setProjection,
+    getProjectionState,
     setCanvasTheme,
     applyCameraSync,
     setSwipeCompare,
@@ -4295,7 +5496,7 @@
         wm.style.display = 'none';
       }
       if (cfg.showZoomControl !== undefined) {
-        const zc = document.querySelector('.leaflet-control-zoom');
+        const zc = document.querySelector('.maplibregl-ctrl-top-left');
         if (zc) zc.style.display = hudConfig.showZoomControl ? '' : 'none';
         const titleHud = document.getElementById('title-hud');
         if (titleHud) titleHud.style.left = (hudConfig.showZoomControl && projState.mode === 'mercator') ? '56px' : '14px';
@@ -4339,14 +5540,81 @@
       ];
     },
     clearRegionBox() {
-      if (regionRect) { map.removeLayer(regionRect); regionRect = null; }
       regionBounds = null;
+      renderOverlay();
     },
     fitDataBounds() {
       const first = layers.find(l => l.hasData && l.meta);
       if (!first) return;
       const m = first.meta;
-      map.fitBounds([[m.latMin, m.lonMin], [m.latMax, m.lonMax]], { padding: [24, 24] });
+      const latMin = m.origLatMin !== undefined ? m.origLatMin : m.latMin;
+      const latMax = m.origLatMax !== undefined ? m.origLatMax : m.latMax;
+      const lonMin = m.origLonMin !== undefined ? m.origLonMin : m.lonMin;
+      const lonMax = m.origLonMax !== undefined ? m.origLonMax : m.lonMax;
+      if (projState.mode === 'mercator') {
+        map.fitBounds([[latMin, lonMin], [latMax, lonMax]], { padding: [24, 24] });
+        return;
+      }
+      const lonSpan = lonMax - lonMin;
+      if (lonSpan >= 350) {
+        projState.panX = 0.0;
+        projState.panY = 0.0;
+        projState.scale = projState.mode === 'equirectangular' ? 0.50 : (_isPolarMode() ? 0.84 : 0.82);
+        render();
+        notifyParentCamera();
+        scheduleLodRefresh();
+        return;
+      }
+      const midLon = (((lonMin + lonMax) * 0.5 + 540) % 360) - 180;
+      const midLat = (latMin + latMax) * 0.5;
+      projState.centerLon = midLon;
+      if (_isPolarMode()) {
+        const size = map.getSize();
+        const aspect = Math.max(0.2, (size.x || 1) / Math.max(1, size.y || 1));
+        const DEG = Math.PI / 180;
+        const rhoMax = _polarRhoMax();
+        const isNorth = projState.mode === 'polar_north';
+        let minPx = Infinity, maxPx = -Infinity, minPy = Infinity, maxPy = -Infinity;
+        for (let i = 0; i <= 8; i++) {
+          const la = latMin + (latMax - latMin) * (i / 8);
+          if ((isNorth && la < -50) || (!isNorth && la > 50)) continue;
+          const rNorm = Math.tan(((isNorth ? (90 - la) : (90 + la)) * DEG) * 0.5) / rhoMax;
+          if (rNorm > 1.05) continue;
+          for (let j = 0; j <= 8; j++) {
+            const lo = lonMin + (lonMax - lonMin) * (j / 8);
+            const dlon = (lo - midLon) * DEG;
+            const px = rNorm * Math.sin(dlon);
+            const py = (isNorth ? -1 : 1) * rNorm * Math.cos(dlon);
+            if (px < minPx) minPx = px;
+            if (px > maxPx) maxPx = px;
+            if (py < minPy) minPy = py;
+            if (py > maxPy) maxPy = py;
+          }
+        }
+        if (Number.isFinite(minPx) && maxPx > minPx && maxPy > minPy) {
+          const spanX = Math.max(0.08, maxPx - minPx);
+          const spanY = Math.max(0.08, maxPy - minPy);
+          const scX = (aspect * 1.72) / spanX;
+          const scY = 1.72 / spanY;
+          projState.scale = Math.max(0.5, Math.min(6.0, Math.min(scX, scY)));
+          projState.panX = -0.5 * (minPx + maxPx) * projState.scale;
+          projState.panY = -0.5 * (minPy + maxPy) * projState.scale;
+          _clampProjPan(aspect);
+        } else {
+          projState.panX = 0.0;
+          projState.panY = 0.0;
+          projState.scale = 0.84;
+        }
+      } else {
+        projState.centerLat = Math.max(-85, Math.min(85, midLat));
+        projState.panX = 0.0;
+        projState.panY = 0.0;
+        const maxSpan = Math.max(15, Math.max(lonSpan, latMax - latMin));
+        projState.scale = Math.max(0.5, Math.min(6.0, 140.0 / maxSpan));
+      }
+      render();
+      notifyParentCamera();
+      scheduleLodRefresh();
     },
     setDataBoxOnly,
     runExport,
@@ -4402,13 +5670,41 @@
             Number(b.getEast().toFixed(4)),
           ];
         }
+        if (projState.mode === 'polar_north') {
+          const bLat = Math.max(0, Math.min(70, Number(projState.polarMinLat || 0)));
+          return [90, bLat, -180, 180];
+        }
+        if (projState.mode === 'polar_south') {
+          const bLat = Math.max(0, Math.min(70, Number(projState.polarMinLat || 0)));
+          return [-bLat, -90, -180, 180];
+        }
         return [90, -90, -180, 180];
       },
       getMetersPerPixel: () => {
-        if (projState.mode !== 'mercator') return 10000;
-        const c = map.getCenter();
-        const z = map.getZoom();
-        return 156543.03392 * Math.cos((c.lat * Math.PI) / 180) / Math.pow(2, z);
+        const size = map.getSize();
+        const H = Math.max(1, size.y);
+        const W = Math.max(1, size.x);
+        if (projState.mode === 'mercator') {
+          const c = map.getCenter();
+          const z = map.getZoom();
+          return 156543.03392 * Math.cos((c.lat * Math.PI) / 180) / Math.pow(2, z);
+        }
+        const R_EARTH = 6371000.0;
+        const rimR = Math.max(4, projState.scale * (H * 0.5));
+        if (_isPolarMode()) {
+          const rhoMax = _polarRhoMax();
+          const cLL = unprojectXY(W * 0.5, H * 0.5, W, H);
+          let rhoCenter = 0.0;
+          if (cLL) {
+            const absLat = Math.abs(cLL[0]);
+            rhoCenter = Math.tan(((90.0 - absLat) * Math.PI) / 360.0);
+          }
+          return (2.0 * R_EARTH * rhoMax) / (rimR * (1.0 + rhoCenter * rhoCenter));
+        }
+        if (projState.mode === 'orthographic') {
+          return R_EARTH / rimR;
+        }
+        return (Math.PI * R_EARTH) / Math.max(1, projState.scale * H);
       },
       projectGeoToAxesXY: (lat, lon, W, H) => {
         const size = map.getSize();

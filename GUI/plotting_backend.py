@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import concurrent.futures
 import json
 import logging
@@ -11,6 +12,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -22,6 +24,11 @@ from typing import Any
 import numpy as np
 import xarray as xr
 from PIL import Image
+
+try:
+    from frame_worker import decode_grib_frame, decode_netcdf_frame, pack_frame_fast
+except ImportError:
+    from GUI.frame_worker import decode_grib_frame, decode_netcdf_frame, pack_frame_fast
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +89,103 @@ BUILTIN_COLORMAPS: dict[str, list[list[float]]] = {
         [0.68, 253, 248, 2], [0.76, 229, 188, 0], [0.84, 253, 149, 0],
         [0.90, 253, 0, 0], [0.95, 212, 0, 0], [1.00, 248, 0, 253],
     ],
+    "Ember & Ice (Glow)": [
+        [0.00, 232, 249, 255], [0.12, 118, 212, 255], [0.26, 24, 134, 230],
+        [0.40, 4, 42, 92], [0.50, 0, 0, 0],
+        [0.60, 74, 28, 3], [0.74, 204, 102, 14], [0.88, 251, 186, 58],
+        [1.00, 255, 249, 224],
+    ],
+    "Solar Ember (Glow)": [
+        [0.00, 0, 0, 0], [0.18, 56, 18, 2], [0.40, 168, 66, 8],
+        [0.62, 238, 138, 22], [0.82, 254, 206, 86], [1.00, 255, 250, 228],
+    ],
+    "Arctic Glow": [
+        [0.00, 0, 0, 0], [0.18, 4, 34, 78], [0.42, 12, 108, 198],
+        [0.68, 56, 186, 248], [0.86, 166, 232, 255], [1.00, 240, 251, 255],
+    ],
+    "IR Enhanced (Cloud Tops °C)": [
+        [0.00, 15, 15, 20], [0.06, 245, 245, 255], [0.12, 165, 20, 190],
+        [0.20, 220, 20, 45], [0.28, 250, 125, 15], [0.36, 250, 235, 30],
+        [0.44, 40, 200, 65], [0.52, 20, 195, 235], [0.60, 25, 85, 220],
+        [0.68, 230, 230, 235], [0.84, 115, 115, 120], [1.00, 18, 18, 22],
+    ],
+    "Water Vapor (WV °C)": [
+        [0.00, 245, 252, 255], [0.18, 130, 225, 250], [0.36, 45, 135, 225],
+        [0.52, 155, 175, 195], [0.68, 135, 110, 75], [0.84, 92, 58, 24],
+        [1.00, 38, 18, 8],
+    ],
 }
+
+DEFAULT_PROJECTION_CONFIG: dict[str, Any] = {
+    "mode": "mercator",
+    "centerLon": 0.0,
+    "polarMinLat": 0.0,
+    "showGraticule": True,
+    "showGratLabels": True,
+    "gratSpacing": "auto",
+    "rimStyle": "crisp",
+    "discBackdrop": "auto",
+}
+
+_VALID_PROJECTION_MODES = frozenset({
+    "mercator",
+    "orthographic",
+    "polar_north",
+    "polar_south",
+    "equirectangular",
+})
+_VALID_GRAT_SPACINGS = frozenset({"auto", "10x30", "15x30", "20x30", "30x60"})
+_VALID_RIM_STYLES = frozenset({"crisp", "cyan", "subtle", "none"})
+_VALID_DISC_BACKDROPS = frozenset({"auto", "black", "navy", "white", "transparent"})
+
+
+def normalize_projection_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate, clamp, and fill defaults for a WebGL2 map projection config."""
+    out = dict(DEFAULT_PROJECTION_CONFIG)
+    if not isinstance(cfg, dict):
+        return out
+
+    mode = str(cfg.get("mode", out["mode"]) or out["mode"]).strip()
+    if mode in _VALID_PROJECTION_MODES:
+        out["mode"] = mode
+
+    raw_lon = cfg.get("centerLon", out["centerLon"])
+    try:
+        lon_val = float(raw_lon)
+        if np.isfinite(lon_val):
+            wrapped = ((lon_val + 180.0) % 360.0) - 180.0
+            if lon_val > 0.0 and wrapped == -180.0:
+                wrapped = 180.0
+            out["centerLon"] = float(round(wrapped, 4))
+    except (TypeError, ValueError):
+        pass
+
+    raw_min_lat = cfg.get("polarMinLat", out["polarMinLat"])
+    try:
+        lat_val = float(raw_min_lat)
+        if np.isfinite(lat_val):
+            out["polarMinLat"] = float(max(0.0, min(70.0, round(lat_val, 3))))
+    except (TypeError, ValueError):
+        pass
+
+    if "showGraticule" in cfg:
+        out["showGraticule"] = bool(cfg["showGraticule"])
+    if "showGratLabels" in cfg:
+        out["showGratLabels"] = bool(cfg["showGratLabels"])
+
+    spacing = str(cfg.get("gratSpacing", out["gratSpacing"]) or out["gratSpacing"]).strip()
+    if spacing in _VALID_GRAT_SPACINGS:
+        out["gratSpacing"] = spacing
+
+    rim = str(cfg.get("rimStyle", out["rimStyle"]) or out["rimStyle"]).strip()
+    if rim in _VALID_RIM_STYLES:
+        out["rimStyle"] = rim
+
+    backdrop = str(cfg.get("discBackdrop", out["discBackdrop"]) or out["discBackdrop"]).strip()
+    if backdrop in _VALID_DISC_BACKDROPS:
+        out["discBackdrop"] = backdrop
+
+    return out
 
 
 def reverse_cmap_stops(stops: list[list[float]]) -> list[list[float]]:
@@ -478,6 +581,8 @@ class VariableEntry:
     levels: list[str]
     level_units: str
     extra_dims: list[dict[str, Any]] = field(default_factory=list)
+    is_rgb: bool = False
+    channel_dim: str | None = None
 
 
 class DatasetManager:
@@ -489,10 +594,61 @@ class DatasetManager:
         self.datasets: list[xr.Dataset] = []
         self.variables: dict[str, VariableEntry] = {}
         self._global_minmax_cache: dict[tuple, tuple[float, float]] = {}
-        self._grid_geom_cache: dict[str, tuple[float, float, float, float, bool, np.ndarray | None, bool]] = {}
+        self._grid_geom_cache: dict[str, tuple[Any, ...]] = {}
         self._frame_cache: OrderedDict[tuple, tuple[bytes, dict[str, Any]]] = OrderedDict()
         self._frame_cache_bytes: int = 0
-        self._frame_cache_max_bytes: int = 192 * 1024 * 1024  # 192 MB LRU cap
+        self._frame_cache_max_bytes: int = 192 * 1024 * 1024
+        self._nc_sources: dict[int, tuple[str, str | None]] = {}
+        self._ds_sources: dict[int, dict[str, Any]] = {}
+        self._inflight_frames: dict[tuple, threading.Event] = {}
+        self._decode_pool: concurrent.futures.ProcessPoolExecutor | None = None
+        self._decode_pool_disabled: bool = False
+        self._decode_pool_lock = threading.Lock()
+        atexit.register(self._shutdown_decode_pool)
+
+    def _get_decode_pool(self) -> concurrent.futures.ProcessPoolExecutor | None:
+        """Lazily start a multi-core ProcessPoolExecutor for parallel GRIB/NetCDF decoding."""
+        if self._decode_pool_disabled:
+            return None
+        if self._decode_pool is not None:
+            return self._decode_pool
+        with self._decode_pool_lock:
+            if self._decode_pool is not None:
+                return self._decode_pool
+            if self._decode_pool_disabled:
+                return None
+            main_mod = sys.modules.get("__main__")
+            main_file = getattr(main_mod, "__file__", None)
+            if not main_file or str(main_file).startswith("<"):
+                self._decode_pool_disabled = True
+                return None
+            try:
+                gui_dir = str(Path(__file__).resolve().parent)
+                repo_root = str(Path(__file__).resolve().parent.parent)
+                cur_pp = os.environ.get("PYTHONPATH", "")
+                pp_parts = [p for p in cur_pp.split(os.pathsep) if p]
+                for extra_dir in (repo_root, gui_dir):
+                    if extra_dir not in pp_parts:
+                        pp_parts.insert(0, extra_dir)
+                os.environ["PYTHONPATH"] = os.pathsep.join(pp_parts)
+                workers = min(6, max(2, (os.cpu_count() or 4) // 2))
+                self._decode_pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers)
+                logger.info("Started multi-core frame decoder pool with %d worker processes", workers)
+            except Exception as exc:
+                logger.warning("Multi-core frame decoder pool unavailable (%s); using in-process fallback", exc)
+                self._decode_pool_disabled = True
+                return None
+            return self._decode_pool
+
+    def _shutdown_decode_pool(self) -> None:
+        """Cleanly terminate worker processes on application exit."""
+        pool = self._decode_pool
+        self._decode_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -507,6 +663,8 @@ class DatasetManager:
             self._grid_geom_cache = {}
             self._frame_cache.clear()
             self._frame_cache_bytes = 0
+            self._nc_sources.clear()
+            self._ds_sources.clear()
             self.file_path = None
 
     def _register_dataarray(
@@ -526,10 +684,21 @@ class DatasetManager:
         if da.sizes[lat_dim] < 2 or da.sizes[lon_dim] < 2:
             return None
 
-        # If both 'time' (init run) and 'step' (forecast hour) are dims, use 'step'
-        # as the timeline slider so 'time' (model runs) becomes a dynamic extra_dim!
         time_dim = _find_coord_name(da, ("valid_time", "step", "time", "forecast_time"))
-        other_dims = [str(d) for d in da.dims if d not in (lat_dim, lon_dim, time_dim)]
+        channel_dim: str | None = None
+        is_rgb = False
+        for d in da.dims:
+            dstr = str(d)
+            if dstr in (lat_dim, lon_dim, time_dim):
+                continue
+            if da.sizes[d] in (3, 4) and (
+                bool(da.attrs.get("metplot_rgb"))
+                or (dstr.lower() in ("channel", "band", "rgb", "rgba") and da.dtype == np.uint8)
+            ):
+                channel_dim = dstr
+                is_rgb = True
+                break
+        other_dims = [str(d) for d in da.dims if d not in (lat_dim, lon_dim, time_dim, channel_dim)]
 
         times: list[str] = _resolve_time_labels(da, time_dim)
 
@@ -588,6 +757,8 @@ class DatasetManager:
             levels=levels,
             level_units=level_units,
             extra_dims=extra_dims,
+            is_rgb=is_rgb,
+            channel_dim=channel_dim,
         )
         return key
 
@@ -601,20 +772,26 @@ class DatasetManager:
 
         ext = path.suffix.lower()
         loaded: list[tuple[str, xr.Dataset]] = []
+        grib_idx_path: str | None = None
+        grib_consolidated = False
 
         if ext in (".grib", ".grib2", ".grb", ".grb2"):
             import hashlib
             import cfgrib
             from MetPlot.Interpolation import consolidate_grib_datasets
+            from MetPlot.utils.grib64 import patch_cfgrib_64bit_offsets
+
+            patch_cfgrib_64bit_offsets()
 
             # Cache the cfgrib index in ~/.metplot_cache/grib_idx so multi-hypercube
             # files (like ensembles with cf+pf) scan the GRIB once instead of N times
             # and never leave .idx files next to the user's GRIB file.
             st = path.stat()
-            sig = hashlib.md5(f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
+            sig = hashlib.md5(f"v2|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
             idx_dir = Path.home() / ".metplot_cache" / "grib_idx"
             idx_dir.mkdir(parents=True, exist_ok=True)
             idx_path = str(idx_dir / f"{sig}.idx")
+            grib_idx_path = idx_path
 
             raw_dsets = cfgrib.open_datasets(
                 str(path),
@@ -628,6 +805,7 @@ class DatasetManager:
                     for vn in ds.data_vars:
                         single_step_counts[str(vn)] = single_step_counts.get(str(vn), 0) + 1
             needs_consolidation = any(c > 1 for c in single_step_counts.values())
+            grib_consolidated = needs_consolidation
             dsets = consolidate_grib_datasets(raw_dsets) if needs_consolidation else raw_dsets
             for i, ds in enumerate(dsets):
                 gname = self._infer_group_name(ds, i)
@@ -668,6 +846,19 @@ class DatasetManager:
 
             for local_idx, (gname, ds) in enumerate(loaded):
                 ds_idx = base_idx + local_idx
+                if ext not in (".grib", ".grib2", ".grb", ".grb2"):
+                    grp = None if gname == "root" else gname
+                    self._nc_sources[ds_idx] = (str(path.resolve()), grp)
+                    self._ds_sources[ds_idx] = {"kind": "netcdf", "path": str(path.resolve()), "group": grp}
+                elif not grib_consolidated:
+                    self._ds_sources[ds_idx] = {
+                        "kind": "grib",
+                        "path": str(path.resolve()),
+                        "idx_path": grib_idx_path or "",
+                        "local_idx": local_idx,
+                    }
+                else:
+                    self._ds_sources[ds_idx] = {"kind": "memory"}
                 for vname, da in ds.data_vars.items():
                     self._register_dataarray(
                         ds_idx=ds_idx,
@@ -912,6 +1103,135 @@ class DatasetManager:
             old_payload, _ = self._frame_cache.pop(ck)
             self._frame_cache_bytes -= len(old_payload)
         return key, self.get_metadata()
+
+    def build_script_job_inputs(
+        self,
+        job_dir: Path,
+        preset_store: Any = None,
+        need_netcdf_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Build a serializable source/variable/UID manifest for the isolated script worker."""
+        with self._lock:
+            if not self.variables:
+                raise ValueError("Load a NetCDF or GRIB file before running a script.")
+
+            datasets_snap = list(self.datasets)
+            sources_snap = dict(self._ds_sources)
+            nc_snap = dict(self._nc_sources)
+            var_records = [
+                {
+                    "key": e.key,
+                    "var_name": e.var_name,
+                    "ds_index": e.ds_index,
+                    "units": e.units,
+                    "label": e.label,
+                }
+                for e in self.variables.values()
+            ]
+            uid_map: dict[str, dict[str, Any]] = {}
+            if preset_store is not None:
+                for uid in preset_store.unified_ids:
+                    vk, didx = self.resolve_var_for_preset(uid, preset_store)
+                    if vk is not None and vk in self.variables:
+                        entry = self.variables[vk]
+                        extras = self.resolve_uid_extras(uid, preset_store, entry.var_name)
+                        uid_map[uid] = {
+                            "var_key": vk,
+                            "dim_indices": didx,
+                            "scale": extras.get("scale"),
+                            "offset": extras.get("offset"),
+                        }
+            file_path_snap = self.file_path
+
+        out_sources: list[dict[str, Any]] = []
+        for ds_idx, ds in enumerate(datasets_snap):
+            src = sources_snap.get(ds_idx)
+            if src is None and ds_idx in nc_snap:
+                nc_p, grp = nc_snap[ds_idx]
+                src = {"kind": "netcdf", "path": nc_p, "group": grp}
+
+            use_disk = False
+            if src is not None:
+                kind = src.get("kind")
+                if kind == "netcdf" and Path(str(src.get("path", ""))).is_file():
+                    use_disk = True
+                elif kind == "grib" and not need_netcdf_fallback and Path(str(src.get("path", ""))).is_file():
+                    use_disk = True
+
+            if use_disk and src is not None:
+                out_sources.append(dict(src))
+            else:
+                mat_path = Path(job_dir) / f"input_ds_{ds_idx}.nc"
+                clean_ds = ds.copy()
+                for vn in list(clean_ds.data_vars) + list(clean_ds.coords):
+                    clean_ds[vn].attrs = {
+                        str(ak): av
+                        for ak, av in clean_ds[vn].attrs.items()
+                        if isinstance(av, (str, int, float, np.integer, np.floating))
+                    }
+                clean_ds.attrs = {
+                    str(ak): av
+                    for ak, av in clean_ds.attrs.items()
+                    if isinstance(av, (str, int, float, np.integer, np.floating))
+                }
+                clean_ds.to_netcdf(str(mat_path))
+                out_sources.append({"kind": "netcdf", "path": str(mat_path), "group": None})
+
+        return {
+            "file_path": file_path_snap,
+            "sources": out_sources,
+            "variables": var_records,
+            "uid_map": uid_map,
+        }
+
+    def register_script_outputs(
+        self,
+        output_nc_path: str | Path,
+        vars_meta: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Lazily open a script worker's output NetCDF and register all gridded variables."""
+        out_path = Path(output_nc_path).resolve()
+        if not out_path.is_file():
+            raise FileNotFoundError(f"Script output NetCDF not found: {out_path}")
+
+        ds = xr.open_dataset(str(out_path))
+        meta_by_name = {str(m.get("name")): m for m in (vars_meta or []) if isinstance(m, dict)}
+        registered_keys: list[str] = []
+
+        with self._lock:
+            ds_idx = len(self.datasets)
+            self.datasets.append(ds)
+            self._nc_sources[ds_idx] = (str(out_path), None)
+            self._ds_sources[ds_idx] = {"kind": "netcdf", "path": str(out_path), "group": None}
+
+            for vname, da in ds.data_vars.items():
+                vstr = str(vname)
+                safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", vstr).strip("_") or "script_var"
+                key_override = f"script:{safe_name}"
+                key = self._register_dataarray(
+                    ds_idx=ds_idx,
+                    gname="script",
+                    vname=vstr,
+                    da=da,
+                    multi_group=True,
+                    key_override=key_override,
+                )
+                if not key:
+                    continue
+                m = meta_by_name.get(vstr)
+                if m and m.get("units") and not self.variables[key].units:
+                    self.variables[key].units = str(m["units"])
+                self._grid_geom_cache.pop(key, None)
+                self._global_minmax_cache = {k: v for k, v in self._global_minmax_cache.items() if k[0] != key}
+                for ck in [k for k in self._frame_cache if k[0] == key]:
+                    old_payload, _ = self._frame_cache.pop(ck)
+                    self._frame_cache_bytes -= len(old_payload)
+                registered_keys.append(key)
+
+            if not registered_keys:
+                raise ValueError("Script output NetCDF contained no valid 2D lat/lon variables.")
+
+            return registered_keys, self.get_metadata()
 
     @staticmethod
     def _detect_ensemble_dim(da: xr.DataArray, entry: VariableEntry, ens_dim: str | None = None) -> str:
@@ -1877,6 +2197,7 @@ class DatasetManager:
                         "level_dim": e.level_dim,
                         "level_units": e.level_units,
                         "extra_dims": e.extra_dims,
+                        "is_rgb": e.is_rgb,
                     }
                 )
             return {
@@ -1885,161 +2206,419 @@ class DatasetManager:
                 "variables": var_list,
             }
 
+    @staticmethod
+    def _extract_grib_locator(
+        da: xr.DataArray,
+        isel_dict: dict[str, int],
+        lat_dim: str,
+        lon_dim: str,
+    ) -> tuple[str, int | tuple[int, int], tuple[int, int], float | None, bool] | None:
+        """Resolve exact GRIB file path and message byte offset for lock-free multi-core decoding."""
+        try:
+            node = da._variable._data
+            lazy_tuples: list[tuple[Any, ...]] = []
+            while hasattr(node, "array"):
+                if type(node).__name__ == "LazilyIndexedArray":
+                    key = getattr(node, "key", None)
+                    tup = getattr(key, "tuple", None)
+                    if not isinstance(tup, tuple):
+                        return None
+                    for elem in tup:
+                        if isinstance(elem, (int, np.integer)):
+                            continue
+                        if isinstance(elem, slice) and elem == slice(None):
+                            continue
+                        return None
+                    lazy_tuples.append(tup)
+                node = node.array
+
+            if type(node).__name__ != "OnDiskArray" or getattr(node, "geo_ndim", 0) != 2:
+                return None
+            fieldset = getattr(getattr(node, "index", None), "fieldset", None)
+            grib_path = getattr(fieldset, "path", None)
+            if not isinstance(grib_path, str) or not os.path.isfile(grib_path):
+                return None
+
+            cur: list[Any] = [
+                slice(None) if d in (lat_dim, lon_dim) else int(isel_dict[d])
+                for d in da.dims
+            ]
+            for tup in reversed(lazy_tuples):
+                expanded: list[Any] = []
+                pos = 0
+                for elem in tup:
+                    if isinstance(elem, (int, np.integer)):
+                        expanded.append(int(elem))
+                    else:
+                        if pos >= len(cur):
+                            return None
+                        expanded.append(cur[pos])
+                        pos += 1
+                if pos != len(cur):
+                    return None
+                cur = expanded
+
+            if len(cur) != len(node.shape) or len(cur) < 2:
+                return None
+            if not (isinstance(cur[-2], slice) and isinstance(cur[-1], slice)):
+                return None
+
+            header_key = tuple(int(x) for x in cur[:-2])
+            msg_ids = node.field_id_index.get(header_key)
+            if not msg_ids:
+                return None
+
+            shape_hw = (int(node.shape[-2]), int(node.shape[-1]))
+            mv = getattr(node, "missing_value", None)
+            missing_val = float(mv) if mv is not None else None
+            transpose_hw = da.dims.index(lat_dim) > da.dims.index(lon_dim)
+            return grib_path, msg_ids[0], shape_hw, missing_val, transpose_hw
+        except Exception:
+            return None
+
+    def _ensure_grid_geom(
+        self,
+        var_key: str,
+        da: xr.DataArray,
+        entry: VariableEntry,
+        ds_lock: threading.Lock,
+    ) -> tuple[float, float, float, float, bool, int | None, np.ndarray | None, bool, np.ndarray, np.ndarray]:
+        """Compute and cache normalized lat/lon bounds, orientation params, and sorted 1D axes."""
+        with self._lock:
+            geom = self._grid_geom_cache.get(var_key)
+        if geom is not None:
+            return geom
+        with ds_lock:
+            lats = np.asarray(da.coords[entry.lat_dim].values, dtype=np.float64)
+            lons = np.asarray(da.coords[entry.lon_dim].values, dtype=np.float64)
+        lon_split: int | None = None
+        lon_order: np.ndarray | None = None
+        flip_lon = False
+        if lons.size > 0 and float(np.nanmax(lons)) > 180.0:
+            lons_shifted = ((lons + 180.0) % 360.0) - 180.0
+            order = np.argsort(lons_shifted)
+            lons = lons_shifted[order]
+            k0 = int(order[0])
+            if lons.size > 1 and np.array_equal(order, (np.arange(lons.size) + k0) % lons.size):
+                lon_split = k0
+            else:
+                lon_order = order
+        elif lons.size > 1 and lons[0] > lons[-1]:
+            flip_lon = True
+            lons = lons[::-1]
+        flip_lat = bool(lats.size > 1 and lats[0] < lats[-1])
+        if flip_lat:
+            lats = lats[::-1]
+        geom = (
+            float(np.min(lats)),
+            float(np.max(lats)),
+            float(np.min(lons)),
+            float(np.max(lons)),
+            flip_lat,
+            lon_split,
+            lon_order,
+            flip_lon,
+            np.ascontiguousarray(lats, dtype=np.float64),
+            np.ascontiguousarray(lons, dtype=np.float64),
+        )
+        with self._lock:
+            self._grid_geom_cache[var_key] = geom
+        return geom
+
+    @staticmethod
+    def _resolve_crop_rc(
+        crop_bbox: tuple[float, float, float, float] | list[float] | None,
+        lats_norm: np.ndarray,
+        lons_norm: np.ndarray,
+    ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]] | None:
+        """Convert (lat_s, lat_n, lon_w, lon_e) into exact grid pixel indices and boundary coords."""
+        if not crop_bbox or len(crop_bbox) != 4:
+            return None
+        orig_h = int(lats_norm.size)
+        orig_w = int(lons_norm.size)
+        if orig_h < 8 or orig_w < 8:
+            return None
+        try:
+            lat_s, lat_n, lon_w, lon_e = (float(v) for v in crop_bbox)
+        except (TypeError, ValueError):
+            return None
+        if not (np.isfinite(lat_s) and np.isfinite(lat_n) and np.isfinite(lon_w) and np.isfinite(lon_e)):
+            return None
+        if lat_n <= lat_s or lon_e <= lon_w:
+            return None
+
+        neg_lats = -lats_norm
+        r0 = max(0, int(np.searchsorted(neg_lats, -lat_n, side="left")) - 1)
+        r1 = min(orig_h, int(np.searchsorted(neg_lats, -lat_s, side="right")) + 1)
+        c0 = max(0, int(np.searchsorted(lons_norm, lon_w, side="left")) - 1)
+        c1 = min(orig_w, int(np.searchsorted(lons_norm, lon_e, side="right")) + 1)
+
+        if (r1 - r0) < 4 or (c1 - c0) < 4:
+            return None
+        if (r1 - r0) * (c1 - c0) >= int(0.70 * orig_h * orig_w):
+            return None
+
+        sub_bounds = (
+            float(lats_norm[r1 - 1]),
+            float(lats_norm[r0]),
+            float(lons_norm[c0]),
+            float(lons_norm[c1 - 1]),
+        )
+        return (r0, r1, c0, c1), sub_bounds
+
     def get_frame(
         self,
         var_key: str,
         time_idx: int = 0,
         level_idx: int = 0,
         dim_indices: dict[str, int] | None = None,
+        stride: int = 1,
+        crop_bbox: tuple[float, float, float, float] | list[float] | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Extract a 2D grid (North-to-South, West-to-East) + metadata for any dims (incl. ensembles)."""
-        # Fast O(1) LRU frame cache lookup + per-dataset I/O lock (releases global lock for numpy packing!)
-        with self._lock:
-            if var_key not in self.variables:
-                raise KeyError(f"Unknown variable: {var_key}")
-            entry = self.variables[var_key]
-            ds = self.datasets[entry.ds_index]
-            da = ds[entry.var_name]
+        """Extract a 2D grid (North-to-South, West-to-East) + metadata using parallel multi-core decoding."""
+        req_stride = max(1, min(4, int(stride)))
+        wait_ev: threading.Event | None = None
+        my_ev: threading.Event | None = None
+        while True:
+            with self._lock:
+                if var_key not in self.variables:
+                    raise KeyError(f"Unknown variable: {var_key}")
+                entry = self.variables[var_key]
+                ds = self.datasets[entry.ds_index]
+                da = ds[entry.var_name]
 
-            isel_dict: dict[str, int] = {}
-            if entry.time_dim:
-                t_idx = max(0, min(time_idx, da.sizes[entry.time_dim] - 1))
-                isel_dict[entry.time_dim] = t_idx
-            else:
-                t_idx = 0
+                isel_dict: dict[str, int] = {}
+                if entry.time_dim:
+                    t_idx = max(0, min(time_idx, da.sizes[entry.time_dim] - 1))
+                    isel_dict[entry.time_dim] = t_idx
+                else:
+                    t_idx = 0
 
-            dim_indices = dim_indices or {}
-            dim_labels: list[str] = []
-            for i, ed in enumerate(entry.extra_dims):
-                dname = ed["dim"]
-                raw_i = dim_indices.get(dname, level_idx if i == 0 else 0)
-                idx_clamped = max(0, min(int(raw_i), da.sizes[dname] - 1))
-                isel_dict[dname] = idx_clamped
-                if idx_clamped < len(ed["values"]):
-                    val_s = f"{ed['values'][idx_clamped]} {ed['units']}".strip()
-                    dim_labels.append(f"{dname}={val_s}" if len(entry.extra_dims) > 1 else val_s)
+                dim_indices = dim_indices or {}
+                dim_labels: list[str] = []
+                for i, ed in enumerate(entry.extra_dims):
+                    dname = ed["dim"]
+                    raw_i = dim_indices.get(dname, level_idx if i == 0 else 0)
+                    idx_clamped = max(0, min(int(raw_i), da.sizes[dname] - 1))
+                    isel_dict[dname] = idx_clamped
+                    if idx_clamped < len(ed["values"]):
+                        val_s = f"{ed['values'][idx_clamped]} {ed['units']}".strip()
+                        dim_labels.append(f"{dname}={val_s}" if len(entry.extra_dims) > 1 else val_s)
 
-            for d in da.dims:
-                if d not in (entry.lat_dim, entry.lon_dim) and d not in isel_dict:
-                    isel_dict[d] = 0
+                for d in da.dims:
+                    if d not in (entry.lat_dim, entry.lon_dim, entry.channel_dim) and d not in isel_dict:
+                        isel_dict[d] = 0
 
-            cache_key = (var_key, tuple(sorted(isel_dict.items())))
-            cached = self._frame_cache.get(cache_key)
-            if cached is not None:
-                self._frame_cache.move_to_end(cache_key)
-                return cached
+                orig_h = int(da.sizes[entry.lat_dim])
+                orig_w = int(da.sizes[entry.lon_dim])
+                is_big_grid = (orig_h * orig_w) > 2_000_000
+                eff_stride = req_stride if is_big_grid else 1
 
-            ds_locks = getattr(self, "_ds_locks", None)
-            if ds_locks is None:
-                ds_locks = self._ds_locks = {}
-            ds_lock = ds_locks.setdefault(entry.ds_index, threading.Lock())
-            geom = self._grid_geom_cache.get(var_key)
+                ds_locks = getattr(self, "_ds_locks", None)
+                if ds_locks is None:
+                    ds_locks = self._ds_locks = {}
+                ds_lock = ds_locks.setdefault(entry.ds_index, threading.Lock())
+                geom_cached = self._grid_geom_cache.get(var_key)
+                nc_src = self._nc_sources.get(entry.ds_index)
 
-        # Read raw 2D slice under per-dataset lock only (allows parallel reads across files & lock-free numpy work)
-        with ds_lock:
-            slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim)
-            data = np.array(slice_da.values, dtype=np.float32, copy=True)
-            if geom is None:
-                lats = np.asarray(slice_da.coords[entry.lat_dim].values, dtype=np.float64)
-                lons = np.asarray(slice_da.coords[entry.lon_dim].values, dtype=np.float64)
-                lon_order: np.ndarray | None = None
-                flip_lon = False
-                if lons.size > 0 and float(np.nanmax(lons)) > 180.0:
-                    lons_shifted = ((lons + 180.0) % 360.0) - 180.0
-                    lon_order = np.argsort(lons_shifted)
-                    lons = lons_shifted[lon_order]
-                elif lons.size > 1 and lons[0] > lons[-1]:
-                    flip_lon = True
-                    lons = lons[::-1]
-                flip_lat = bool(lats.size > 1 and lats[0] < lats[-1])
+            if geom_cached is None:
+                geom_cached = self._ensure_grid_geom(var_key, da, entry, ds_lock)
+
+            (
+                orig_lat_min,
+                orig_lat_max,
+                orig_lon_min,
+                orig_lon_max,
+                flip_lat,
+                lon_split,
+                lon_order,
+                flip_lon,
+                lats_norm,
+                lons_norm,
+            ) = geom_cached
+
+            crop_rc: tuple[int, int, int, int] | None = None
+            lat_min, lat_max, lon_min, lon_max = orig_lat_min, orig_lat_max, orig_lon_min, orig_lon_max
+            active_crop_meta: list[float] | None = None
+            if is_big_grid and eff_stride == 1 and crop_bbox is not None:
+                resolved = self._resolve_crop_rc(crop_bbox, lats_norm, lons_norm)
+                if resolved is not None:
+                    crop_rc, (lat_min, lat_max, lon_min, lon_max) = resolved
+                    active_crop_meta = [float(crop_bbox[0]), float(crop_bbox[1]), float(crop_bbox[2]), float(crop_bbox[3])]
+
+            cache_key = (var_key, tuple(sorted(isel_dict.items())), eff_stride, crop_rc)
+            with self._lock:
+                cached = self._frame_cache.get(cache_key)
+                if cached is not None:
+                    self._frame_cache.move_to_end(cache_key)
+                    return cached
+
+                wait_ev = self._inflight_frames.get(cache_key)
+                if wait_ev is None:
+                    my_ev = threading.Event()
+                    self._inflight_frames[cache_key] = my_ev
+                    break
+
+            wait_ev.wait(timeout=30.0)
+
+        try:
+            if entry.is_rgb and entry.channel_dim:
+                with ds_lock:
+                    slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim, entry.channel_dim)
+                    rgb_arr = np.array(slice_da.values, copy=True)
+                if rgb_arr.dtype != np.uint8:
+                    rgb_arr = np.clip(np.nan_to_num(rgb_arr, nan=0.0), 0, 255).astype(np.uint8)
                 if flip_lat:
-                    lats = lats[::-1]
-                geom = (
-                    float(np.min(lats)),
-                    float(np.max(lats)),
-                    float(np.min(lons)),
-                    float(np.max(lons)),
-                    flip_lat,
-                    lon_order,
-                    flip_lon,
+                    rgb_arr = rgb_arr[::-1, :, :]
+                if lon_split is not None:
+                    rgb_arr = np.concatenate((rgb_arr[:, lon_split:, :], rgb_arr[:, :lon_split, :]), axis=1)
+                elif lon_order is not None:
+                    rgb_arr = rgb_arr[:, lon_order, :]
+                elif flip_lon:
+                    rgb_arr = rgb_arr[:, ::-1, :]
+                if crop_rc is not None:
+                    r0, r1, c0, c1 = crop_rc
+                    rgb_arr = rgb_arr[r0:r1, c0:c1, :]
+                elif eff_stride > 1:
+                    rgb_arr = rgb_arr[::eff_stride, ::eff_stride, :]
+                if rgb_arr.shape[2] == 3:
+                    alpha = np.full((rgb_arr.shape[0], rgb_arr.shape[1], 1), 255, dtype=np.uint8)
+                    rgb_arr = np.concatenate((rgb_arr, alpha), axis=2)
+                height, width = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+                packed = (
+                    np.ascontiguousarray(rgb_arr, dtype=np.uint8).tobytes(),
+                    "rgba8",
+                    0.0,
+                    255.0,
+                    width,
+                    height,
                 )
-                with self._lock:
-                    self._grid_geom_cache[var_key] = geom
-
-        # Lock-free numpy normalization, min/max & uint16 quantization across threads
-        lat_min, lat_max, lon_min, lon_max, flip_lat, lon_order, flip_lon = geom
-        if lon_order is not None:
-            data = data[:, lon_order]
-        elif flip_lon:
-            data = data[:, ::-1]
-        if flip_lat:
-            data = data[::-1, :]
-
-        with np.errstate(all="ignore"):
-            frame_min = float(np.nanmin(data))
-            frame_max = float(np.nanmax(data))
-        if not (np.isfinite(frame_min) and np.isfinite(frame_max)):
-            frame_min, frame_max = 0.0, 1.0
-
-        height, width = data.shape
-        use_uint16 = (height * width) > 1_000_000
-
-        if use_uint16:
-            span = frame_max - frame_min
-            inv_span = (65534.0 / span) if span > 1e-12 else 0.0
-            finite_mask = np.isfinite(data)
-            q = np.full(data.shape, 65535, dtype="<u2")
-            if inv_span > 0.0:
-                data -= frame_min
-                data *= inv_span
-                np.clip(data, 0.0, 65534.0, out=data)
-                q[finite_mask] = data[finite_mask].astype(np.uint16)
             else:
-                q[finite_mask] = 0
-            payload = q.tobytes()
-            dtype_name = "uint16"
-        else:
-            np.nan_to_num(data, copy=False, nan=-9.99e30, posinf=-9.99e30, neginf=-9.99e30)
-            payload = np.ascontiguousarray(data, dtype="<f4").tobytes()
-            dtype_name = "float32"
+                use_uint16 = (orig_h * orig_w) > 1_000_000
+                packed: tuple[bytes, str, float, float, int, int] | None = None
+                if (orig_h * orig_w) >= 250_000:
+                    pool = self._get_decode_pool()
+                    if pool is not None:
+                        grib_loc = self._extract_grib_locator(da, isel_dict, entry.lat_dim, entry.lon_dim)
+                        if grib_loc is not None:
+                            grib_path, msg_offset, shape_hw, missing_val, transpose_hw = grib_loc
+                            try:
+                                packed = pool.submit(
+                                    decode_grib_frame,
+                                    grib_path,
+                                    msg_offset,
+                                    shape_hw,
+                                    missing_val,
+                                    transpose_hw,
+                                    flip_lat,
+                                    flip_lon,
+                                    lon_split,
+                                    lon_order,
+                                    use_uint16,
+                                    eff_stride,
+                                    crop_rc,
+                                ).result()
+                            except Exception as exc:
+                                logger.debug("Parallel GRIB decode fallback for %s: %s", var_key, exc)
+                                packed = None
+                        elif nc_src is not None and os.path.isfile(nc_src[0]):
+                            nc_path, grp_name = nc_src
+                            try:
+                                idx_tuple = tuple(
+                                    slice(None) if d in (entry.lat_dim, entry.lon_dim) else int(isel_dict[d])
+                                    for d in da.dims
+                                )
+                                transpose_hw = da.dims.index(entry.lat_dim) > da.dims.index(entry.lon_dim)
+                                packed = pool.submit(
+                                    decode_netcdf_frame,
+                                    nc_path,
+                                    grp_name,
+                                    entry.var_name,
+                                    idx_tuple,
+                                    transpose_hw,
+                                    flip_lat,
+                                    flip_lon,
+                                    lon_split,
+                                    lon_order,
+                                    use_uint16,
+                                    eff_stride,
+                                    crop_rc,
+                                ).result()
+                            except Exception as exc:
+                                logger.debug("Parallel NetCDF decode fallback for %s: %s", var_key, exc)
+                                packed = None
 
-        time_label = entry.times[t_idx] if t_idx < len(entry.times) else ""
-        if entry.time_dim and "valid_time" in da.coords and da.coords["valid_time"].ndim >= 2:
-            try:
-                vt_da = da.coords["valid_time"]
-                vt_isel = {k: v for k, v in isel_dict.items() if k in vt_da.dims}
-                if vt_isel:
-                    time_label = _format_time_label(vt_da.isel(vt_isel).values)
-            except Exception:
-                pass
-        level_label = " • ".join(dim_labels)
+                if packed is None:
+                    with ds_lock:
+                        slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim)
+                        data = np.array(slice_da.values, dtype=np.float32, copy=True)
+                    orig_h, orig_w = int(data.shape[0]), int(data.shape[1])
+                    eff_stride = req_stride if (orig_h * orig_w) > 2_000_000 else 1
+                    use_uint16 = (orig_h * orig_w) > 1_000_000
+                    packed = pack_frame_fast(
+                        data,
+                        flip_lat,
+                        flip_lon,
+                        lon_split,
+                        lon_order,
+                        use_uint16,
+                        stride=eff_stride,
+                        crop_rc=crop_rc,
+                    )
 
-        meta = {
-            "width": int(width),
-            "height": int(height),
-            "dtype": dtype_name,
-            "latMin": lat_min,
-            "latMax": lat_max,
-            "lonMin": lon_min,
-            "lonMax": lon_max,
-            "frameMin": frame_min,
-            "frameMax": frame_max,
-            "varName": entry.var_name,
-            "label": entry.label,
-            "units": entry.units,
-            "timeIdx": t_idx,
-            "timeLabel": time_label,
-            "levelLabel": level_label,
-        }
-        item_bytes = len(payload)
-        with self._lock:
-            if item_bytes <= self._frame_cache_max_bytes:
-                self._frame_cache[cache_key] = (payload, meta)
-                self._frame_cache_bytes += item_bytes
-                while self._frame_cache_bytes > self._frame_cache_max_bytes and self._frame_cache:
-                    _, (ev_payload, _) = self._frame_cache.popitem(last=False)
-                    self._frame_cache_bytes -= len(ev_payload)
-        return payload, meta
+            payload, dtype_name, frame_min, frame_max, width, height = packed
+
+            time_label = entry.times[t_idx] if t_idx < len(entry.times) else ""
+            if entry.time_dim and "valid_time" in da.coords and da.coords["valid_time"].ndim >= 2:
+                try:
+                    vt_da = da.coords["valid_time"]
+                    vt_isel = {k: v for k, v in isel_dict.items() if k in vt_da.dims}
+                    if vt_isel:
+                        time_label = _format_time_label(vt_da.isel(vt_isel).values)
+                except Exception:
+                    pass
+            level_label = " • ".join(dim_labels)
+
+            meta = {
+                "width": int(width),
+                "height": int(height),
+                "origWidth": int(orig_w),
+                "origHeight": int(orig_h),
+                "stride": int(eff_stride),
+                "crop": active_crop_meta,
+                "dtype": dtype_name,
+                "isRgb": bool(entry.is_rgb),
+                "latMin": lat_min,
+                "latMax": lat_max,
+                "lonMin": lon_min,
+                "lonMax": lon_max,
+                "origLatMin": orig_lat_min,
+                "origLatMax": orig_lat_max,
+                "origLonMin": orig_lon_min,
+                "origLonMax": orig_lon_max,
+                "frameMin": frame_min,
+                "frameMax": frame_max,
+                "varName": entry.var_name,
+                "label": entry.label,
+                "units": entry.units,
+                "timeIdx": t_idx,
+                "timeLabel": time_label,
+                "levelLabel": level_label,
+            }
+            item_bytes = len(payload)
+            with self._lock:
+                if item_bytes <= self._frame_cache_max_bytes:
+                    self._frame_cache[cache_key] = (payload, meta)
+                    self._frame_cache_bytes += item_bytes
+                    while self._frame_cache_bytes > self._frame_cache_max_bytes and self._frame_cache:
+                        _, (ev_payload, _) = self._frame_cache.popitem(last=False)
+                        self._frame_cache_bytes -= len(ev_payload)
+            return payload, meta
+        finally:
+            if my_ev is not None:
+                with self._lock:
+                    self._inflight_frames.pop(cache_key, None)
+                my_ev.set()
 
     def get_global_minmax(
         self,
@@ -2055,6 +2634,9 @@ class DatasetManager:
                 return self._global_minmax_cache[cache_key]
 
             entry = self.variables[var_key]
+            if entry.is_rgb:
+                self._global_minmax_cache[cache_key] = (0.0, 255.0)
+                return (0.0, 255.0)
             ds = self.datasets[entry.ds_index]
             da = ds[entry.var_name]
             sel_extra: dict[str, int] = {}
@@ -2302,7 +2884,8 @@ class GridWebSocketServer:
         self.port: int = 0
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="grid-ws")
+        ws_workers = min(8, max(4, (os.cpu_count() or 4) // 2))
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=ws_workers, thread_name_prefix="grid-ws")
 
     def start(self) -> int:
         if self._thread is not None and self._thread.is_alive():
@@ -2338,6 +2921,8 @@ class GridWebSocketServer:
                     time_idx = int(req.get("timeIdx", 0))
                     level_idx = int(req.get("levelIdx", 0))
                     dim_indices = req.get("dimIndices") or {}
+                    stride = int(req.get("stride", 1))
+                    crop = req.get("crop")
 
                     payload, meta = await loop.run_in_executor(
                         self._executor,
@@ -2346,6 +2931,8 @@ class GridWebSocketServer:
                         time_idx,
                         level_idx,
                         dim_indices,
+                        stride,
+                        crop,
                     )
                     meta["reqId"] = req_id
                     header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")

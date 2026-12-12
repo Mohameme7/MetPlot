@@ -23,28 +23,27 @@ DEFAULT_CACHE_DIR = Path.home() / ".metplot_cache" / "radiosondes"
 WMO_STATIONS: list[dict[str, Any]] = [
     {"stnm": "72357", "icao": "KOUN", "name": "Norman, OK (OUN)", "region": "naconf", "lat": 35.18, "lon": -97.44, "elev_m": 362},
     {"stnm": "72451", "icao": "KDDC", "name": "Dodge City, KS (DDC)", "region": "naconf", "lat": 37.76, "lon": -99.97, "elev_m": 790},
-    {"stnm": "72469", "icao": "KDNR", "name": "Denver, CO (DNR)", "region": "naconf", "lat": 39.77, "lon": -104.88, "elev_m": 1611},
+    {"stnm": "72476", "icao": "KGJT", "name": "Grand Junction, CO (GJT)", "region": "naconf", "lat": 39.12, "lon": -108.53, "elev_m": 1475},
     {"stnm": "72797", "icao": "KUIL", "name": "Quillayute, WA (UIL)", "region": "naconf", "lat": 47.95, "lon": -124.55, "elev_m": 62},
     {"stnm": "72202", "icao": "KMFL", "name": "Miami, FL (MFL)", "region": "naconf", "lat": 25.75, "lon": -80.38, "elev_m": 4},
-    {"stnm": "74486", "icao": "KOKX", "name": "New York / Upton, NY (OKX)", "region": "naconf", "lat": 40.87, "lon": -72.87, "elev_m": 20},
+    {"stnm": "72501", "icao": "KOKX", "name": "New York / Upton, NY (OKX)", "region": "naconf", "lat": 40.87, "lon": -72.87, "elev_m": 20},
     {"stnm": "72572", "icao": "KSLC", "name": "Salt Lake City, UT (SLC)", "region": "naconf", "lat": 40.77, "lon": -111.97, "elev_m": 1289},
     {"stnm": "10393", "name": "Lindenberg, Germany", "region": "europe", "lat": 52.21, "lon": 14.12, "elev_m": 115},
     {"stnm": "03808", "name": "Camborne, UK", "region": "europe", "lat": 50.22, "lon": -5.32, "elev_m": 88},
     {"stnm": "07145", "name": "Trappes (Paris), France", "region": "europe", "lat": 48.77, "lon": 2.01, "elev_m": 168},
     {"stnm": "06610", "name": "Payerne, Switzerland", "region": "europe", "lat": 46.82, "lon": 6.95, "elev_m": 491},
     {"stnm": "16245", "name": "Pratica di Mare (Rome), Italy", "region": "europe", "lat": 41.65, "lon": 12.43, "elev_m": 32},
-    {"stnm": "08221", "name": "Madrid / Barajas, Spain", "region": "europe", "lat": 40.50, "lon": -3.58, "elev_m": 633},
+    {"stnm": "08023", "name": "Santander, Spain", "region": "europe", "lat": 43.49, "lon": -3.80, "elev_m": 59},
     {"stnm": "41217", "name": "Abu Dhabi Intl, UAE", "region": "mideast", "lat": 24.43, "lon": 54.65, "elev_m": 27},
     {"stnm": "40437", "name": "Riyadh (King Khalid), KSA", "region": "mideast", "lat": 24.93, "lon": 46.72, "elev_m": 612},
-    {"stnm": "40179", "name": "Bet Dagan, Israel", "region": "mideast", "lat": 32.00, "lon": 34.81, "elev_m": 35},
     {"stnm": "47646", "name": "Tateno (Tsukuba), Japan", "region": "seasia", "lat": 36.05, "lon": 140.13, "elev_m": 31},
     {"stnm": "45004", "name": "King's Park, Hong Kong", "region": "seasia", "lat": 22.31, "lon": 114.17, "elev_m": 66},
     {"stnm": "42182", "name": "New Delhi / Safdarjung, India", "region": "seasia", "lat": 28.58, "lon": 77.20, "elev_m": 216},
     {"stnm": "54511", "name": "Beijing, China", "region": "seasia", "lat": 39.93, "lon": 116.28, "elev_m": 55},
-    {"stnm": "94767", "name": "Sydney Airport, Australia", "region": "pac", "lat": -33.94, "lon": 151.18, "elev_m": 6},
-    {"stnm": "94866", "name": "Melbourne Airport, Australia", "region": "pac", "lat": -37.67, "lon": 144.83, "elev_m": 113},
-    {"stnm": "87576", "name": "Ezeiza (Buenos Aires), Argentina", "region": "samer", "lat": -34.82, "lon": -58.53, "elev_m": 20},
-    {"stnm": "68263", "name": "Irene (Pretoria), South Africa", "region": "africa", "lat": -25.91, "lon": 28.21, "elev_m": 1523},
+    {"stnm": "94610", "name": "Perth Airport, Australia", "region": "pac", "lat": -31.93, "lon": 115.98, "elev_m": 20},
+    {"stnm": "93112", "name": "Whenuapai (Auckland), NZ", "region": "pac", "lat": -36.78, "lon": 174.63, "elev_m": 27},
+    {"stnm": "83779", "name": "Sao Paulo (Marte), Brazil", "region": "samer", "lat": -23.52, "lon": -46.63, "elev_m": 722},
+    {"stnm": "68816", "name": "Cape Town Intl, South Africa", "region": "africa", "lat": -33.97, "lon": 18.60, "elev_m": 42},
 ]
 
 DEMO_SCENARIOS: dict[str, dict[str, str]] = {
@@ -61,7 +60,7 @@ DEMO_SCENARIOS: dict[str, dict[str, str]] = {
         "description": "Hot dry mixed layer up to 600 hPa with tight agreement across temperature and wind.",
     },
     "analysis_0h": {
-        "label": "Assimilation Trap Demo — GFS 0h Analysis (f000) vs. Denver (72469)",
+        "label": "Assimilation Trap Demo — GFS 0h Analysis (f000) vs. Grand Junction (72476)",
         "description": "Demonstrates why 0h analysis scores artificially high because the balloon was assimilated into initial conditions.",
     },
 }
@@ -496,8 +495,11 @@ def make_demo_scenario(
     valid_dt = datetime(2026, 5, 18, 12, 0, tzinfo=timezone.utc)
     valid_iso = valid_dt.strftime("%Y-%m-%dT%H:00Z")
 
+    def _station_by_id(stnm: str) -> dict[str, Any]:
+        return next(s for s in WMO_STATIONS if s["stnm"] == stnm)
+
     if scenario_id == "europe_48h":
-        st = WMO_STATIONS[7]
+        st = _station_by_id("10393")
         init_iso = (valid_dt - timedelta(hours=48)).strftime("%Y-%m-%dT%H:00Z")
         t_obs = [1.5, 0.2, 2.8, 3.6, 2.1, -0.8, -4.2, -8.1, -16.4, -25.8, -37.2, -50.1, -56.4, -58.0, -56.2, -55.8]
         td_obs = [0.6, -0.5, -2.0, -5.5, -6.4, -9.2, -13.0, -17.5, -26.0, -35.5, -47.0, -60.0, -66.0, -68.0, -69.0, -70.0]
@@ -511,7 +513,7 @@ def make_demo_scenario(
         fcst_dz = [4, 7, 10, 14, 18, 24, 28, 30, 26, 20, 15, 10]
         fcst_name = "ECMWF IFS (+48h)"
     elif scenario_id == "desert_12h":
-        st = WMO_STATIONS[13]
+        st = _station_by_id("41217")
         init_iso = (valid_dt - timedelta(hours=12)).strftime("%Y-%m-%dT%H:00Z")
         t_obs = [38.2, 35.8, 33.4, 29.2, 26.5, 21.6, 16.5, 11.4, 1.2, -8.5, -20.4, -35.8, -44.2, -54.1, -66.5, -76.2]
         td_obs = [18.5, 14.0, 8.5, 3.0, 0.5, -4.0, -8.5, -13.0, -21.0, -29.5, -39.0, -50.0, -57.0, -65.0, -76.0, -84.0]
@@ -525,7 +527,7 @@ def make_demo_scenario(
         fcst_dz = [-2, -3, -4, -3, -2, 3, 5, 6, 5, 4, 3, 2]
         fcst_name = "ICON Global (+12h)"
     elif scenario_id == "analysis_0h":
-        st = WMO_STATIONS[2]
+        st = _station_by_id("72476")
         init_iso = valid_iso
         t_obs = [14.0, 12.2, 10.5, 7.8, 5.6, 1.8, -2.1, -6.4, -14.8, -24.2, -35.8, -48.6, -55.2, -57.8, -56.4, -55.9]
         td_obs = [2.5, 1.0, -0.5, -2.8, -4.5, -7.8, -11.4, -15.6, -24.0, -33.0, -44.5, -57.0, -64.0, -67.0, -68.0, -69.0]
@@ -539,7 +541,7 @@ def make_demo_scenario(
         fcst_dz = [1, 1, 2, 2, 2, 3, 3, 3, 2, 2, 1, 1]
         fcst_name = "GFS 0h Analysis (f000)"
     else:
-        st = WMO_STATIONS[0]
+        st = _station_by_id("72357")
         init_iso = (valid_dt - timedelta(hours=24)).strftime("%Y-%m-%dT%H:00Z")
         t_obs = [24.8, 22.6, 20.4, 19.2, 18.6, 14.5, 10.2, 5.8, -3.6, -13.5, -25.4, -40.2, -48.6, -56.4, -63.0, -66.5]
         td_obs = [19.6, 18.4, 17.2, 14.5, 10.4, 2.5, -4.0, -9.5, -18.0, -27.5, -39.0, -52.0, -59.5, -66.0, -72.0, -75.0]

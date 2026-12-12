@@ -329,7 +329,11 @@
         cctx.font = `${st.fontWeight || '600'} ${fontSize}px ${st.fontFamily || 'Segoe UI, sans-serif'}`;
 
         if (orient === 'horizontal') {
-          const titleH = title ? Math.round(fontSize * 1.35) : 0;
+          const titleH = title ? Math.round(fontSize * 1.30) : 0;
+          const tickFontSize = Math.max(8, Math.round(fontSize * 0.92));
+          const tickGap = Math.round(3 * scale);
+          const tickH = tickFontSize + tickGap;
+          const effBarThick = Math.min(barThick, Math.max(4, rect.h - pad * 2 - titleH - tickH));
           const barX = rect.x + pad;
           const barW = Math.max(20, rect.w - pad * 2);
           const barY = rect.y + pad + titleH;
@@ -343,19 +347,19 @@
             grad.addColorStop(clamp(s[0], 0, 1), `rgb(${s[1]},${s[2]},${s[3]})`);
           }
           cctx.fillStyle = grad;
-          cctx.fillRect(barX, barY, barW, barThick);
+          cctx.fillRect(barX, barY, barW, effBarThick);
           cctx.strokeStyle = 'rgba(148,163,184,0.45)';
           cctx.lineWidth = Math.max(1, scale);
-          cctx.strokeRect(barX, barY, barW, barThick);
+          cctx.strokeRect(barX, barY, barW, effBarThick);
 
           cctx.fillStyle = st.color || '#e2e8f0';
-          cctx.font = `${Math.max(8, Math.round(fontSize * 0.92))}px ${st.fontFamily || 'Segoe UI, sans-serif'}`;
+          cctx.font = `${tickFontSize}px ${st.fontFamily || 'Segoe UI, sans-serif'}`;
           cctx.textBaseline = 'top';
           for (let i = 0; i < ticks; i++) {
             const frac = i / (ticks - 1);
             const tx = barX + barW * frac;
             cctx.textAlign = i === 0 ? 'left' : (i === ticks - 1 ? 'right' : 'center');
-            cctx.fillText(formatTickNum(vmin + span * frac), tx, barY + barThick + Math.round(3 * scale));
+            cctx.fillText(formatTickNum(vmin + span * frac), tx, barY + effBarThick + tickGap);
           }
         } else {
           const titleH = title ? Math.round(fontSize * 1.45) : 0;

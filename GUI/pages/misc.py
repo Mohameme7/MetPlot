@@ -997,7 +997,9 @@ def settings_page() -> None:
                         with u_search.add_slot("prepend"):
                             ui.icon("search").props("size=xs color=grey-5")
                         u_count = ui.label("").style("font-size: 11px; color: #94a3b8;")
-                    uids_col = ui.column().classes("w-full gap-2")
+                    uids_col = ui.column().classes("w-full gap-2 flex-nowrap").style(
+                        "max-height: 55dvh; overflow-y: auto; padding-right: 4px;"
+                    ).props('tabindex="0" aria-label="Unified IDs"')
 
                 with ui.tab_panel(t_bundles).style("padding: 12px 2px;"):
                     with ui.row().classes("w-full items-center gap-2 mb-2 flex-wrap"):
@@ -1006,7 +1008,9 @@ def settings_page() -> None:
                             ui.icon("search").props("size=xs color=grey-5")
                         b_count = ui.label("").style("font-size: 11px; color: #94a3b8;")
                         ui.button("+ New Bundle", icon="add", on_click=lambda: _open_bundle_edit_dialog(None), color="#ef4444").props("dense no-caps size=sm")
-                    bundles_col = ui.column().classes("w-full gap-2")
+                    bundles_col = ui.column().classes("w-full gap-2 flex-nowrap").style(
+                        "max-height: 55dvh; overflow-y: auto; padding-right: 4px;"
+                    ).props('tabindex="0" aria-label="Download bundles"')
 
                 with ui.tab_panel(t_maps).style("padding: 12px 2px;"):
                     with ui.row().classes("w-full items-center gap-2 mb-2 flex-wrap"):
@@ -1080,7 +1084,9 @@ def settings_page() -> None:
 
     def _open_uid_edit_dialog(orig_uid: str) -> None:
         info = preset_store.unified_ids.get(orig_uid, {})
-        with ui.dialog() as dlg, ui.card().style("padding: 20px; width: 580px; max-width: 95vw;"):
+        with ui.dialog() as dlg, ui.card().style(
+            "padding: 20px; width: 580px; max-width: 95vw; max-height: 90dvh; overflow-y: auto;"
+        ):
             ui.label(f"Edit Unified ID — {orig_uid}").style("font-size: 17px; font-weight: 700;")
             uid_in = ui.input(label="Unified ID", value=orig_uid).props("dense outlined").classes("w-full")
             lbl_in = ui.input(label="Label", value=info.get("label", orig_uid)).props("dense outlined").classes("w-full")
@@ -1119,10 +1125,14 @@ def settings_page() -> None:
     def _open_bundle_edit_dialog(orig_name: str | None) -> None:
         cur_uids = list(preset_store.download_bundles.get(orig_name, [])) if orig_name else []
         uid_opts = {u: f"{u} — {v.get('label', u)}" for u, v in preset_store.unified_ids.items()}
-        with ui.dialog() as dlg, ui.card().style("padding: 20px; width: 500px; max-width: 95vw;"):
+        with ui.dialog() as dlg, ui.card().style(
+            "padding: 20px; width: 500px; max-width: 95vw; max-height: 90dvh; overflow-y: auto;"
+        ):
             ui.label("Edit Download Bundle" if orig_name else "New Download Bundle").style("font-size: 17px; font-weight: 700;")
             nm_in = ui.input(label="Bundle Name", value=orig_name or "").props("dense outlined").classes("w-full")
-            sel_in = ui.select(label="Unified IDs", options=uid_opts, multiple=True, value=cur_uids).props("dense outlined use-chips").classes("w-full")
+            sel_in = ui.select(
+                label="Unified IDs", options=uid_opts, multiple=True, with_input=True, value=cur_uids,
+            ).props("dense outlined use-chips").classes("w-full")
 
             def _save() -> None:
                 nm = (nm_in.value or "").strip()
