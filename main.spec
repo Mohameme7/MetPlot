@@ -113,6 +113,12 @@ if sys.platform.startswith('linux'):
         if candidate.is_file():
             a.binaries = [b for b in a.binaries if Path(b[0]).name != ssl_lib]
             a.binaries.append((ssl_lib, str(candidate.resolve()), 'BINARY'))
+    # Let Linux use system font/shaping libs so WebKit2GTK loads @font-face WOFF2 icons cleanly
+    _linux_font_prefixes = ('libfontconfig', 'libfreetype', 'libharfbuzz', 'libraqm')
+    a.binaries = [
+        b for b in a.binaries
+        if not Path(b[0]).name.startswith(_linux_font_prefixes)
+    ]
 
 pyz = PYZ(a.pure)
 

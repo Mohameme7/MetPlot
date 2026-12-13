@@ -45,6 +45,8 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
             os.environ.setdefault("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
         if os.path.isdir("/etc/fonts"):
             os.environ.setdefault("FONTCONFIG_PATH", "/etc/fonts")
+            if os.path.isfile("/etc/fonts/fonts.conf"):
+                os.environ.setdefault("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")
 
 if "--script-worker" in sys.argv:
     from script_worker import main as _script_worker_main
