@@ -94,6 +94,9 @@ if multiprocessing.current_process().name == "MainProcess":
 
     app.on_shutdown(_persist_plot_session_on_exit)
 
+    _NATIVE_PORT_START = 18080
+    _NATIVE_PORT_END = 18999
+
     if "--smoke-test" in sys.argv:
         import cfgrib
         import eccodes
@@ -103,13 +106,14 @@ if multiprocessing.current_process().name == "MainProcess":
         gfs_catalog = catalog_path("GFS", "MERGED_PARAMS.json")
         if not os.path.isfile(gfs_catalog):
             raise FileNotFoundError(f"Missing bundled catalog: {gfs_catalog}")
-        logging.info("MetPlot smoke test OK (catalog=%s)", gfs_catalog)
+        port = native.find_open_port(start_port=_NATIVE_PORT_START, end_port=_NATIVE_PORT_END)
+        logging.info("MetPlot smoke test OK (catalog=%s, port=%s)", gfs_catalog, port)
         sys.exit(0)
 
     if __name__ in {"__main__", "__mp_main__"}:
         ui.run(
             native=True,
-            port=native.find_open_port(start_port=18080),
+            port=native.find_open_port(start_port=_NATIVE_PORT_START, end_port=_NATIVE_PORT_END),
             window_size=(1600, 900),
             favicon="⛈️",
             title="MetPlot",
