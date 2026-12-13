@@ -53,6 +53,66 @@ if "--script-worker" in sys.argv:
 
     sys.exit(_script_worker_main())
 
+
+def _patch_pywebview_gtk_file_dialog() -> None:
+    """Use keyword args for Gtk.FileChooserDialog so PyGObject >=3.52 does not raise TypeError."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import webview
+        import webview.platforms.gtk as wv_gtk
+    except Exception:
+        return
+
+    gtk = getattr(wv_gtk, "gtk", None)
+    if gtk is None:
+        return
+
+    def _safe_create_file_dialog(self, dialog_type, directory, allow_multiple, save_filename, file_types):
+        if dialog_type == webview.FOLDER_DIALOG:
+            gtk_dialog_type = gtk.FileChooserAction.SELECT_FOLDER
+            title = self.localization["linux.openFolder"]
+            button = gtk.STOCK_OPEN
+        elif dialog_type == webview.OPEN_DIALOG:
+            gtk_dialog_type = gtk.FileChooserAction.OPEN
+            title = self.localization["linux.openFiles"] if allow_multiple else self.localization["linux.openFile"]
+            button = gtk.STOCK_OPEN
+        else:
+            gtk_dialog_type = gtk.FileChooserAction.SAVE
+            title = self.localization["global.saveFile"]
+            button = gtk.STOCK_SAVE
+
+        dialog = gtk.FileChooserDialog(
+            title=title,
+            transient_for=self.window,
+            action=gtk_dialog_type,
+        )
+        dialog.add_buttons(
+            gtk.STOCK_CANCEL,
+            gtk.ResponseType.CANCEL,
+            button,
+            gtk.ResponseType.OK,
+        )
+        dialog.set_select_multiple(allow_multiple)
+        if directory:
+            dialog.set_current_folder(directory)
+        self._add_file_filters(dialog, file_types)
+        if dialog_type == webview.SAVE_DIALOG and save_filename:
+            dialog.set_current_name(save_filename)
+
+        response = dialog.run()
+        if response == gtk.ResponseType.OK:
+            file_name = (dialog.get_filename(),) if dialog_type == webview.SAVE_DIALOG else dialog.get_filenames()
+        else:
+            file_name = None
+        dialog.destroy()
+        return file_name
+
+    wv_gtk.BrowserView.create_file_dialog = _safe_create_file_dialog
+
+
+_patch_pywebview_gtk_file_dialog()
+
 multiprocessing.freeze_support()
 
 if multiprocessing.current_process().name == "MainProcess":

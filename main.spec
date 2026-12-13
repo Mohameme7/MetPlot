@@ -15,6 +15,8 @@ hiddenimports += collect_submodules('nicegui')
 hiddenimports += collect_submodules('matplotlib.backends')
 hiddenimports += collect_submodules('cfgrib')
 hiddenimports += collect_submodules('websockets')
+if sys.platform.startswith('linux'):
+    hiddenimports += collect_submodules('gi.overrides')
 hiddenimports += [
     'eccodes',
     'gribapi',
