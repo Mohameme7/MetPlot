@@ -467,7 +467,11 @@ def test_crop_coords_uses_relative_out_name_with_cwd(tmp_path):
 
     cmd = run_mock.call_args.args[0]
     assert ":" not in cmd[-1]
-    assert Path(run_mock.call_args.kwargs["cwd"]).name == "wgrib"
+    cwd = Path(run_mock.call_args.kwargs["cwd"])
+    if FileHandler.sys.platform == "win32":
+        assert cwd.name == "wgrib"
+    else:
+        assert cwd == tmp_path.resolve()
     assert dst.read_bytes() == b"CROPPED"
 
 
