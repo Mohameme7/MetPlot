@@ -106,6 +106,14 @@ a = Analysis(
     optimize=0,
 )
 
+if sys.platform.startswith('linux'):
+    conda_lib = Path(sys.prefix) / 'lib'
+    for ssl_lib in ('libcrypto.so.3', 'libssl.so.3'):
+        candidate = conda_lib / ssl_lib
+        if candidate.is_file():
+            a.binaries = [b for b in a.binaries if Path(b[0]).name != ssl_lib]
+            a.binaries.append((ssl_lib, str(candidate.resolve()), 'BINARY'))
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
