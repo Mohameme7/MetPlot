@@ -505,6 +505,7 @@ async def plot_page():
         basemap="OpenStreetMap",
         tile_overlays=[],
         loading_frame=False,
+        pending_render=False,
         map_labels=[],      # list[dict]
         place_label_mode=False,
         hud_title="",
@@ -823,19 +824,48 @@ async def plot_page():
         _run_js(f"window._metplotCallAll({n}, 'setVectorBorders', {json.dumps(ps.vb_cfg)})")
         _run_js(f"window._metplotCallAll({n}, 'setRenderQuality', {json.dumps({'blendMode': ps.blend_mode})})")
 
+    def _resolve_step_time_label(idx_i: int) -> str:
+        """Look up a formatted valid-time label for step idx_i from active layers or loaded datasets."""
+        for layer in ps.layers:
+            for key in (layer.get("varKey"), layer.get("uVarKey"), layer.get("vVarKey")):
+                if key and key in dataset_mgr.variables:
+                    times = dataset_mgr.variables[key].times
+                    if times and 0 <= idx_i < len(times):
+                        return str(times[idx_i])
+        for entry in dataset_mgr.variables.values():
+            if entry.times and 0 <= idx_i < len(entry.times):
+                return str(entry.times[idx_i])
+        return ""
+
+    def _update_time_badges(time_label: str = "") -> None:
+        """Immediately synchronize the step counter badge and date readout with ps.time_float."""
+        n_times = max(1, int(ps.num_times))
+        idx_i = max(0, min(n_times - 1, int(ps.time_float)))
+        step_badge.set_text(f"Step {idx_i + 1} / {n_times}")
+        resolved = time_label or _resolve_step_time_label(idx_i)
+        time_readout.set_text(resolved or "--")
+
     async def render_current_time(fit_bounds: bool = False):
-        if not ps.layers or ps.loading_frame:
+        if not ps.layers and not ps.trajectories:
+            _update_time_badges()
+            return
+        if ps.loading_frame:
+            ps.pending_render = True
             return
         ps.loading_frame = True
         try:
-            meta = await _run_js(
-                f"window._metplotCallAll({_mv_count()}, 'loadTime', {float(ps.time_float)}, {json.dumps(fit_bounds)})",
-                timeout=15.0,
-            )
-            if meta:
-                idx_i = max(0, min(ps.num_times - 1, int(ps.time_float)))
-                step_badge.set_text(f"Step {idx_i + 1} / {ps.num_times}")
-                time_readout.set_text(meta.get("timeLabel", "") or "--")
+            while True:
+                ps.pending_render = False
+                target_t = float(ps.time_float)
+                meta = await _run_js(
+                    f"window._metplotCallAll({_mv_count()}, 'loadTime', {target_t}, {json.dumps(fit_bounds)})",
+                    timeout=15.0,
+                )
+                fit_bounds = False
+                t_label = meta.get("timeLabel", "") if isinstance(meta, dict) else ""
+                _update_time_badges(t_label)
+                if not ps.pending_render:
+                    break
         except Exception as exc:
             logging.error("Frame render error: %s", exc)
         finally:
@@ -856,7 +886,8 @@ async def plot_page():
             ps.syncing_slider = False
         idx_disp = min(n_times, int(t) + 1)
         step_badge.set_text(f"Step {idx_disp} / {n_times}")
-        time_readout.set_text(tlabel or "--")
+        resolved = tlabel or _resolve_step_time_label(max(0, idx_disp - 1))
+        time_readout.set_text(resolved or "--")
 
     def _on_label_added(e):
         args = e.args or {}
@@ -4151,6 +4182,7 @@ async def plot_page():
                     new_t = float(e.value or 0.0)
                     if abs(new_t - ps.time_float) > 1e-4:
                         ps.time_float = new_t
+                        _update_time_badges()
                         await render_current_time()
 
                 time_slider = ui.slider(min=0, max=0, step=0.02, value=0, on_change=_on_slider_change).classes("flex-1")

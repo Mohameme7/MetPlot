@@ -844,6 +844,7 @@
 
   function setTrajectories(list) {
     trajectories = Array.isArray(list) ? list : [];
+    updateHUD();
     if (trajFollowCam) {
       centerCameraOnParcel(currentT);
       render();
@@ -2904,11 +2905,15 @@
       return;
     }
     const anyVisible = layers.some(l => l.visible && l.hasData);
-    if (!anyVisible || !hudConfig.showTitle) {
+    const activeTraj = getActiveTrajectories();
+    const customTitleText = (hudConfig.customTitle || '').trim();
+    const customSubText = (hudConfig.customSubtitle || '').trim();
+    const hasCustomText = Boolean(customTitleText || customSubText);
+    if ((!anyVisible && activeTraj.length === 0 && !hasCustomText) || !hudConfig.showTitle) {
       titleHud.style.display = 'none';
     } else {
       titleHud.style.display = 'block';
-      let titleText = hudConfig.customTitle;
+      let titleText = customTitleText;
       if (!titleText) {
         const names = layers
           .filter(l => l.visible && l.hasData)
@@ -2918,12 +2923,18 @@
             const un = l.displayUnit || (l.meta ? l.meta.units : '');
             return un ? `${nm} [${un}]` : nm;
           });
+        if (!names.length && activeTraj.length > 0) {
+          const trajNames = layers
+            .filter(l => l.visible && l.type === 'trajectory')
+            .map(l => l.customName || 'Air Parcel Trajectory');
+          names.push(...(trajNames.length ? trajNames : ['Air Parcel Trajectories']));
+        }
         titleText = names.join('  +  ');
       }
       document.getElementById('hud-var-title').textContent = titleText;
 
       const subParts = [];
-      if (hudConfig.customSubtitle) subParts.push(hudConfig.customSubtitle);
+      if (customSubText) subParts.push(customSubText);
       if (currentTimeLabel) subParts.push(currentTimeLabel);
       document.getElementById('hud-time-sub').textContent = subParts.join('  •  ');
     }
