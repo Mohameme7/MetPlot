@@ -5,7 +5,12 @@ import multiprocessing
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(__file__))
+_gui_dir = os.path.dirname(os.path.abspath(__file__))
+_repo_root = os.path.dirname(_gui_dir)
+if not getattr(sys, "frozen", False) and _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+if _gui_dir not in sys.path:
+    sys.path.insert(0, _gui_dir)
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     _ecc_defs = os.path.join(sys._MEIPASS, "share", "eccodes", "definitions")
@@ -19,6 +24,27 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
             os.environ["SSL_CERT_FILE"] = _ca
             os.environ["REQUESTS_CA_BUNDLE"] = _ca
             break
+    if sys.platform.startswith("linux"):
+        _sys_typelib_dirs = [
+            p
+            for p in (
+                "/usr/lib/x86_64-linux-gnu/girepository-1.0",
+                "/usr/lib/aarch64-linux-gnu/girepository-1.0",
+                "/usr/lib64/girepository-1.0",
+                "/usr/lib/girepository-1.0",
+            )
+            if os.path.isdir(p)
+        ]
+        if _sys_typelib_dirs:
+            _existing_gi = [p for p in os.environ.get("GI_TYPELIB_PATH", "").split(os.pathsep) if p]
+            for _d in _sys_typelib_dirs:
+                if _d not in _existing_gi:
+                    _existing_gi.append(_d)
+            os.environ["GI_TYPELIB_PATH"] = os.pathsep.join(_existing_gi)
+        if os.path.isdir("/usr/share/X11/xkb"):
+            os.environ.setdefault("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
+        if os.path.isdir("/etc/fonts"):
+            os.environ.setdefault("FONTCONFIG_PATH", "/etc/fonts")
 
 if "--script-worker" in sys.argv:
     from script_worker import main as _script_worker_main
@@ -31,7 +57,7 @@ if multiprocessing.current_process().name == "MainProcess":
     multiprocessing.set_start_method("spawn", force=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-    from nicegui import app, ui
+    from nicegui import app, native, ui
 
     app.title = "MetPlot"
 
@@ -68,5 +94,24 @@ if multiprocessing.current_process().name == "MainProcess":
 
     app.on_shutdown(_persist_plot_session_on_exit)
 
+    if "--smoke-test" in sys.argv:
+        import cfgrib
+        import eccodes
+        from MetPlot.Variables import catalog_path
+
+        _ = (cfgrib, eccodes)
+        gfs_catalog = catalog_path("GFS", "MERGED_PARAMS.json")
+        if not os.path.isfile(gfs_catalog):
+            raise FileNotFoundError(f"Missing bundled catalog: {gfs_catalog}")
+        logging.info("MetPlot smoke test OK (catalog=%s)", gfs_catalog)
+        sys.exit(0)
+
     if __name__ in {"__main__", "__mp_main__"}:
-        ui.run(native=True, window_size=(1600, 900), favicon="⛈️", title="MetPlot", reload=False)
+        ui.run(
+            native=True,
+            port=native.find_open_port(start_port=18080),
+            window_size=(1600, 900),
+            favicon="⛈️",
+            title="MetPlot",
+            reload=False,
+        )

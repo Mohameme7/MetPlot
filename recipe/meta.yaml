@@ -1,6 +1,6 @@
 package:
   name: metplot
-  version: "0.1.0"
+  version: "0.2.0a1"
 
 source:
   path: ../
@@ -11,21 +11,21 @@ build:
 
 requirements:
   host:
-    - python
+    - python >=3.12
     - pip
     - setuptools
-    - numpy
-    - scipy
-    - matplotlib
-    - cartopy
-    - beautifulsoup4
-    - httpx
-    - requests
   run:
-    - python
+    - python >=3.12
+    - xarray
+    - cfgrib
+    - eccodes
+    - python-eccodes
+    - netcdf4
+    - pandas
     - numpy
     - scipy
     - matplotlib
+    - pillow
     - cartopy
     - beautifulsoup4
     - httpx
@@ -38,4 +38,4 @@ test:
 about:
   home: https://github.com/mohameme7/metplot
   license: MIT
-  summary: Meteorological plotting/downloading toolkit
+  summary: Meteorological plotting and NWP/satellite downloading toolkit

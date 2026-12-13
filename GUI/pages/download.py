@@ -9,57 +9,22 @@ from nicegui import run as run_nc, ui
 
 from components.coords import initialize_coords, render_region_presets
 from components.navbar import global_navbar
-from MetPlot.Downloader.misc import file_read
-from MetPlot.Downloader.Parsers.ecmwf import ECMWFUSE
-from MetPlot.Downloader.Parsers.GEM import GEMUSE
-from MetPlot.Downloader.Parsers.icon import ICONUSE
 from MetPlot.Downloader.Parsers.ModelAbstract import WeatherModel
-from MetPlot.Downloader.Parsers.NomadsUtils import GEFSUSE, GFSUSE
-from MetPlot.Downloader.Parsers.ukmo import UKMOUSE
-from MetPlot.Variables import catalog_path
+from MetPlot.models import MODELS, catalog_files, get_model, load_catalog
 from modeldownloads import open_download_modal
 from pages.satellite_panel import build_satellite_download_panel
 from state import CoordsHTML, download_app_state, nomads_content, open_in_plotter, preset_store, state
 
 
 MODEL_CATALOG_FILES: dict[str, tuple[str, str]] = {
-    "GFS": (catalog_path("GFS", "MERGED_PARAMS.json"), catalog_path("GFS", "VERTICAL_LEVELS.txt")),
-    "GEFS 0.50°": (catalog_path("GEFS/0P50", "MERGED_PARAMS.json"), catalog_path("GEFS/0P50", "VERTICAL_LEVELS.txt")),
-    "GEFS 0.25°": (catalog_path("GEFS/0P25", "MERGED_PARAMS.json"), catalog_path("GEFS/0P25", "VERTICAL_LEVELS.txt")),
-    "GEM": (catalog_path("CMC/GEM", "MERGED_PARAMS.json"), catalog_path("CMC/GEM", "VERTICAL_LEVELS.txt")),
-    "ICON": (catalog_path("ICON", "MERGED_PARAMS.json"), catalog_path("ICON", "VERTICAL_LEVELS.txt")),
-    "GEPS": (catalog_path("CMC/GEPS", "MERGED_PARAMS.json"), catalog_path("CMC/GEPS", "VERTICAL_LEVELS.txt")),
-    "ECMWF IFS 0.1°": (catalog_path("ECMWF/IFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS", "VERTICAL_LEVELS.txt")),
-    "ECMWF IFS 0.25°": (catalog_path("ECMWF/IFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS", "VERTICAL_LEVELS.txt")),
-    "ECMWF AIFS 0.25°": (catalog_path("ECMWF/AIFS", "MERGED_PARAMS.json"), catalog_path("ECMWF/AIFS", "VERTICAL_LEVELS.txt")),
-    "ECMWF IFS ENS 0.1°": (catalog_path("ECMWF/IFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS_ENS", "VERTICAL_LEVELS.txt")),
-    "ECMWF IFS ENS 0.25°": (catalog_path("ECMWF/IFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/IFS_ENS", "VERTICAL_LEVELS.txt")),
-    "ECMWF AIFS ENS 0.25°": (catalog_path("ECMWF/AIFS_ENS", "MERGED_PARAMS.json"), catalog_path("ECMWF/AIFS_ENS", "VERTICAL_LEVELS.txt")),
-    "UKMO Global 10km": (catalog_path("UKMO/GLOBAL", "MERGED_PARAMS.json"), catalog_path("UKMO/GLOBAL", "VERTICAL_LEVELS.txt")),
+    spec.label: catalog_files(spec.id) for spec in MODELS
 }
 _model_catalog_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
 
 
 def build_model_parser(model_name: str) -> WeatherModel:
     """Instantiate the WeatherModel parser corresponding to a UI model catalog name."""
-    factories: dict[str, Any] = {
-        "GFS": lambda: GFSUSE(nomads_content),
-        "GEM": lambda: GEMUSE("GEM"),
-        "GEPS": lambda: GEMUSE("GEPS"),
-        "ICON": lambda: ICONUSE(file_read(catalog_path("ICON", "MERGED_PARAMS.json"))),
-        "ECMWF IFS 0.1°": lambda: ECMWFUSE("IFS_0P1"),
-        "ECMWF IFS 0.25°": lambda: ECMWFUSE("IFS_0P25"),
-        "ECMWF AIFS 0.25°": lambda: ECMWFUSE("AIFS_0P25"),
-        "ECMWF IFS ENS 0.1°": lambda: ECMWFUSE("IFS_ENS_0P1"),
-        "ECMWF IFS ENS 0.25°": lambda: ECMWFUSE("IFS_ENS_0P25"),
-        "ECMWF AIFS ENS 0.25°": lambda: ECMWFUSE("AIFS_ENS_0P25"),
-        "GEFS 0.50°": lambda: GEFSUSE("0P50"),
-        "GEFS 0.25°": lambda: GEFSUSE("0P25"),
-        "UKMO Global 10km": lambda: UKMOUSE(),
-    }
-    if model_name not in factories:
-        raise KeyError(f"Unsupported weather model: {model_name}")
-    return factories[model_name]()
+    return get_model(model_name, html=nomads_content)
 
 
 def _fetch_model_and_runs(model_name: str) -> tuple[WeatherModel, dict[str, list[str]]]:
@@ -78,9 +43,7 @@ def get_model_catalog_options(model: str) -> tuple[dict[str, str], dict[str, str
     """Return (var_options, level_options) loaded from the model's catalog files."""
     if model in _model_catalog_cache:
         return _model_catalog_cache[model]
-    vfile, lfile = MODEL_CATALOG_FILES[model]
-    variables = file_read(vfile) or {}
-    level_lines = file_read(lfile) or []
+    variables, level_lines = load_catalog(model)
     var_opts = {
         k: f"{k} — {v.get('name', k)}" if isinstance(v, dict) and v.get("name") else str(k)
         for k, v in variables.items()
@@ -210,9 +173,7 @@ def downloader_page() -> None:
             _update_summary_bar()
             return
 
-        vfile, lfile = MODEL_CATALOG_FILES[model_name]
-        variables = file_read(vfile) or {}
-        raw_levels = file_read(lfile) or []
+        variables, raw_levels = load_catalog(model_name)
         level_data = [
             (line.strip(), line.strip().replace("lev_", "").replace("_mb", "mb"))
             for line in raw_levels

@@ -22,13 +22,29 @@ class GribCreation:
         return self.FileName
 
 
+def _resolve_wgrib2(base_dir: Path) -> Path:
+    """Locate a usable wgrib2 binary for the current platform."""
+    if sys.platform == "win32":
+        bundled = base_dir / "wgrib2.exe"
+        if bundled.is_file():
+            return bundled
+    else:
+        system_bin = shutil.which("wgrib2")
+        if system_bin:
+            return Path(system_bin)
+        bundled = base_dir / "wgrib2"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return bundled
+    raise FileNotFoundError(
+        "wgrib2 executable not found. Install wgrib2 on PATH (e.g. via conda-forge, apt, or Homebrew) "
+        "to crop GRIB2 files on this platform."
+    )
+
+
 def crop_coords(input_file, output_file, lat_min, lat_max, lon_min, lon_max):
     """Spatially crop a GRIB2 file with wgrib2, avoiding Cygwin OpenMP exit deadlocks on Windows."""
     base_dir = Path(__file__).parent.parent / "wgrib"
-    if sys.platform == "win32":
-        wgrib2_path = base_dir / "wgrib2.exe"
-    else:
-        wgrib2_path = base_dir / "wgrib2"
+    wgrib2_path = _resolve_wgrib2(base_dir)
 
     env = dict(os.environ)
     env["OMP_NUM_THREADS"] = "1"
@@ -47,9 +63,10 @@ def crop_coords(input_file, output_file, lat_min, lat_max, lon_min, lon_max):
     if out_path.parent != Path(".") or ":" in str(output_file):
         in_arg = str(Path(input_file).resolve())
         tmp_name = f".crop_{uuid.uuid4().hex}.grib2"
-        tmp_path = base_dir / tmp_name
         out_dir = out_path.parent.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = base_dir.resolve() if sys.platform == "win32" else out_dir
+        tmp_path = work_dir / tmp_name
         cmd = [
             str(wgrib2_path),
             in_arg,
@@ -57,7 +74,7 @@ def crop_coords(input_file, output_file, lat_min, lat_max, lon_min, lon_max):
             tmp_name,
         ]
         try:
-            subprocess.run(cmd, cwd=str(base_dir.resolve()), **run_kwargs)
+            subprocess.run(cmd, cwd=str(work_dir), **run_kwargs)
             if tmp_path.exists():
                 shutil.move(str(tmp_path), str(out_path.resolve()))
         finally:

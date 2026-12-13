@@ -1,0 +1,3 @@
+include LICENSE README.md
+recursive-include MetPlot/Variables *.json *.txt
+include MetPlot/wgrib/*.dll MetPlot/wgrib/*.exe MetPlot/wgrib/wgrib2
