@@ -41,12 +41,14 @@ def test_load_catalog_for_every_registered_model(model_id: str):
 
 
 def test_get_model_instantiates_all_non_network_models():
-    for model_id in MetPlot.list_models():
-        if model_id == "gfs":
-            parser = MetPlot.get_model("gfs", html=b"<html></html>")
-        else:
-            parser = MetPlot.get_model(model_id)
-        assert isinstance(parser, WeatherModel)
+    fake_resp = MagicMock(status_code=200, response_text=b"<html></html>", success=True)
+    with patch("MetPlot.Downloader.RequestHandler.RequestClient.SendRequest", return_value=fake_resp):
+        for model_id in MetPlot.list_models():
+            if model_id == "gfs":
+                parser = MetPlot.get_model("gfs", html=b"<html></html>")
+            else:
+                parser = MetPlot.get_model(model_id)
+            assert isinstance(parser, WeatherModel)
 
 
 def test_download_helper_runs_full_pipeline(tmp_path: Path):
