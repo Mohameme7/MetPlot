@@ -34,7 +34,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgirepository1.0-dev libcairo2-dev pkg-config \
             gir1.2-gtk-3.0 libgtk-3-dev \
-            gir1.2-webkit2-4.1 libwebkit2gtk-4.1-dev
+            gir1.2-webkit2-4.1 libwebkit2gtk-4.1-dev \
+            libraqm0
 
       - name: Set up conda environment
         uses: mamba-org/setup-micromamba@v2

@@ -119,6 +119,14 @@ if sys.platform.startswith('linux'):
         b for b in a.binaries
         if not Path(b[0]).name.startswith(_linux_font_prefixes)
     ]
+    for _sys_raqm in (
+        Path('/usr/lib/x86_64-linux-gnu/libraqm.so.0'),
+        Path('/usr/lib/aarch64-linux-gnu/libraqm.so.0'),
+        Path('/usr/lib64/libraqm.so.0'),
+    ):
+        if _sys_raqm.is_file():
+            a.binaries.append(('libraqm.so.0', str(_sys_raqm.resolve()), 'BINARY'))
+            break
 
 pyz = PYZ(a.pure)
 
