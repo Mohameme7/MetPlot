@@ -620,7 +620,7 @@ async def plot_page():
 
     def _guard_flag(flag_getter, handler):
         """Wrap a UI change handler so programmatic set_value() while a sync flag is True is ignored synchronously."""
-        def _wrapped(e=None):
+        def _wrapped(e):
             if flag_getter():
                 return None
             return handler(e)
