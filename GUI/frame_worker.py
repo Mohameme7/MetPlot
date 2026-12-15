@@ -61,7 +61,7 @@ def pack_frame_fast(
         if lon_split is not None:
             if step > 1:
                 right = data[row_slice, lon_split::step]
-                left = data[row_slice, :lon_split:step]
+                left = data[row_slice, (lon_split - data.shape[1]) % step:lon_split:step]
                 data = np.concatenate((right, left), axis=1)
             else:
                 w = data.shape[1]
@@ -186,9 +186,30 @@ def decode_netcdf_frame(
     with netCDF4.Dataset(nc_path, "r") as root:
         grp = root.groups[group_name] if (group_name and group_name != "root" and group_name in root.groups) else root
         var = grp.variables[var_name]
+        if lon_order is None and (stride > 1 or (crop_rc is not None and lon_split is None)):
+            spatial_axes = [i for i, index in enumerate(index_tuple) if isinstance(index, slice)]
+            lat_axis, lon_axis = spatial_axes[::-1] if transpose_hw else spatial_axes
+            h, w = var.shape[lat_axis], var.shape[lon_axis]
+            indices = list(index_tuple)
+            if crop_rc is not None:
+                r0, r1, c0, c1 = crop_rc
+                indices[lat_axis] = slice(h - r1, h - r0) if flip_lat else slice(r0, r1)
+                indices[lon_axis] = slice(w - c1, w - c0) if flip_lon else slice(c0, c1)
+            else:
+                indices[lat_axis] = slice((h - 1) % stride if flip_lat else 0, None, stride)
+                if lon_split is None:
+                    indices[lon_axis] = slice((w - 1) % stride if flip_lon else 0, None, stride)
+                elif w % stride == 0:
+                    indices[lon_axis] = slice(lon_split % stride, None, stride)
+                    lon_split //= stride
+                else:
+                    indices[lat_axis] = slice(None)
+            if indices[lat_axis] != slice(None):
+                index_tuple = tuple(indices)
+                stride, crop_rc = 1, None
         raw = var[index_tuple]
         if np.ma.isMaskedArray(raw):
-            data = np.asarray(raw.filled(np.nan), dtype=np.float32)
+            data = raw.astype(np.float32, copy=False).filled(np.nan)
         else:
             data = np.array(raw, dtype=np.float32, copy=True)
 

@@ -36,6 +36,7 @@ from plotting_backend import (
     reverse_cmap_stops,
     stops_to_editor_points,
 )
+from time_sync import TIME_MATCH_OPTIONS, build_layer_time_map, resolve_master_timeline
 from state import (
     custom_colormaps,
     dataset_mgr,
@@ -49,18 +50,19 @@ from state import (
     plot_template_path,
     preset_store,
 )
-from theme import normalize_theme, theme_css
+from theme import theme_css
 
 
 @app.get("/plot_canvas")
 def serve_plot_canvas():
     ws_port = grid_ws_server.start()
     html = open(plot_template_path, encoding="utf-8").read()
-    current_theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
-    css_text = theme_css(current_theme)
+    css_text = theme_css(preset_store.get_setting("theme"), preset_store.custom_themes)
     inject = (
         f"<style id=\"metplot-theme-style\">{css_text}</style>"
         f"<script>window.__METPLOT_WS_PORT__ = {int(ws_port)};"
+        f"window.__METPLOT_PLAYBACK__ = {json.dumps(dataset_mgr.playback_profile)};"
+        f"window.__METPLOT_PLAYBACK_STATS__ = {json.dumps(bool(preset_store.get_setting('playback_stats', False)))};"
         "window.addEventListener('message', function(event) {"
         "if (!event.data || event.data.type !== 'metplot-theme') return;"
         "let style = document.getElementById('metplot-theme-style');"
@@ -77,6 +79,28 @@ def serve_plot_canvas():
 def serve_figure_builder_js():
     fpath = Path(plot_template_path).parent / "figure_builder.js"
     return Response(content=fpath.read_bytes(), media_type="application/javascript")
+
+
+@app.get("/static/wind_glyphs.js")
+def serve_wind_glyphs_js():
+    fpath = Path(plot_template_path).parent / "wind_glyphs.js"
+    return Response(content=fpath.read_bytes(), media_type="application/javascript")
+
+
+@app.get("/api/plot/playback-memory")
+def api_plot_playback_memory():
+    try:
+        import psutil
+    except ImportError:
+        return dataset_mgr.playback_memory(0)
+    root = psutil.Process()
+    rss = 0
+    for proc in [root, *root.children(recursive=True)]:
+        try:
+            rss += proc.memory_info().rss
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return dataset_mgr.playback_memory(rss)
 
 
 @app.get("/static/figure_builder.css")
@@ -307,6 +331,15 @@ async def plot_page():
           window._metplotFrameId = function(idx) {
             return idx === 0 ? 'plot-frame' : ('plot-frame-' + idx);
           };
+          window._metplotViewCount = 1;
+          window._metplotReadPlaybackMemory = function() {
+            const now = Date.now();
+            if (!window._metplotMemoryRequest || now - window._metplotMemoryAt > 4500) {
+              window._metplotMemoryAt = now;
+              window._metplotMemoryRequest = fetch('/api/plot/playback-memory').then(r => r.json());
+            }
+            return window._metplotMemoryRequest;
+          };
           window._metplotCallView = function(idx, fnName, ...args) {
             return new Promise((resolve, reject) => {
               const start = Date.now();
@@ -333,13 +366,14 @@ async def plot_page():
             return window._metplotCallView(0, fnName, ...args);
           };
           window._metplotCallAll = function(viewCount, fnName, ...args) {
+            window._metplotViewCount = Math.max(1, Number(viewCount || 1));
             const jobs = [];
             for (let i = 0; i < Math.max(1, Number(viewCount || 1)); i++) {
               jobs.push(window._metplotCallView(i, fnName, ...args).catch(() => null));
             }
             return Promise.all(jobs).then(res => res[0]);
           };
-          window._metplotExportMultiView = async function(viewCount, cols, saveUrl, bgHex) {
+          window._metplotExportMultiView = async function(viewCount, cols, saveUrl, bgHex, gapPx = 6) {
             const n = Math.max(1, Number(viewCount || 1));
             const blobs = [];
             for (let i = 0; i < n; i++) {
@@ -350,15 +384,16 @@ async def plot_page():
             const pw = bmps[0].width, ph = bmps[0].height;
             const c = Math.max(1, Number(cols || 1));
             const r = Math.ceil(n / c);
+            const gap = n > 1 ? Math.max(0, Math.round(Number(gapPx || 0))) : 0;
             const out = document.createElement('canvas');
-            out.width = c * pw;
-            out.height = r * ph;
+            out.width = c * pw + gap * (c - 1);
+            out.height = r * ph + gap * (r - 1);
             const ctx = out.getContext('2d');
             ctx.fillStyle = bgHex || '#060b16';
             ctx.fillRect(0, 0, out.width, out.height);
             for (let i = 0; i < n; i++) {
               const col = i % c, row = Math.floor(i / c);
-              ctx.drawImage(bmps[i], col * pw, row * ph, pw, ph);
+              ctx.drawImage(bmps[i], col * (pw + gap), row * (ph + gap), pw, ph);
               bmps[i].close();
             }
             const pngBlob = await new Promise(res => out.toBlob(res, 'image/png'));
@@ -372,12 +407,19 @@ async def plot_page():
             const r = Math.ceil(n / c);
             const subframes = Math.max(1, Math.round(opts.subframes || 1));
             const expW = Number(opts.exportWidth || 0), expH = Number(opts.exportHeight || 0);
-            const paneW = expW > 0 ? Math.max(320, Math.round(expW / c)) : 0;
-            const paneH = expH > 0 ? Math.max(240, Math.round(expH / r)) : 0;
+            const gap = n > 1 ? Math.max(0, Math.round(Number(opts.paneGap ?? 0))) : 0;
+            const bbox = (Array.isArray(opts.bbox) && opts.bbox.length === 4) ? opts.bbox : null;
+            const paneW = Number(opts.paneWidth || 0) > 0
+              ? Math.round(Number(opts.paneWidth))
+              : (expW > 0 ? Math.max(320, Math.floor((expW - gap * (c - 1)) / c)) : 0);
+            const paneH = Number(opts.paneHeight || 0) > 0
+              ? Math.round(Number(opts.paneHeight))
+              : (expH > 0 ? Math.max(240, Math.floor((expH - gap * (r - 1)) / r)) : 0);
+            const needsViewport = (paneW > 0 && paneH > 0) || Boolean(bbox);
             for (let i = 0; i < n; i++) {
               await window._metplotCallView(i, 'setPlayback', { playing: false, smooth: subframes > 1 });
-              if (paneW > 0 && paneH > 0) {
-                await window._metplotCallView(i, 'setExportViewport', paneW, paneH);
+              if (needsViewport) {
+                await window._metplotCallView(i, 'setExportViewport', paneW, paneH, bbox);
               }
             }
             let frameNum = 0;
@@ -390,24 +432,45 @@ async def plot_page():
                 const tf = t + (k / subframes);
                 const loads = [];
                 for (let i = 0; i < n; i++) {
-                  loads.push(window._metplotCallView(i, 'loadTime', tf, false));
+                  loads.push(window._metplotCallView(i, 'loadTime', tf, false, true));
                 }
                 await Promise.all(loads);
                 const blobs = [];
                 for (let i = 0; i < n; i++) {
-                  blobs.push(await window._metplotCallView(i, 'compositeFrameToBlob', Boolean(opts.includeHud), Boolean(opts.cropDataOnly)));
+                  blobs.push(await window._metplotCallView(
+                    i,
+                    'compositeFrameToBlob',
+                    Boolean(opts.includeHud),
+                    Boolean(opts.cropDataOnly),
+                    bbox,
+                    Number(opts.hudScale || 1.0)
+                  ));
                 }
                 const bmps = await Promise.all(blobs.map(b => createImageBitmap(b)));
                 const pw = bmps[0].width, ph = bmps[0].height;
-                if (out.width !== c * pw || out.height !== r * ph) {
-                  out.width = c * pw;
-                  out.height = r * ph;
+                const targetW = (expW > 0 && !opts.cropDataOnly)
+                  ? Math.max(2, Math.floor(expW / 2) * 2)
+                  : Math.max(2, Math.floor((c * pw + gap * (c - 1)) / 2) * 2);
+                const targetH = (expH > 0 && !opts.cropDataOnly)
+                  ? Math.max(2, Math.floor(expH / 2) * 2)
+                  : Math.max(2, Math.floor((r * ph + gap * (r - 1)) / 2) * 2);
+                if (out.width !== targetW || out.height !== targetH) {
+                  out.width = targetW;
+                  out.height = targetH;
                 }
                 ctx.fillStyle = bgHex || '#060b16';
                 ctx.fillRect(0, 0, out.width, out.height);
+                const cellW = (out.width - gap * (c - 1)) / c;
+                const cellH = (out.height - gap * (r - 1)) / r;
                 for (let i = 0; i < n; i++) {
                   const col = i % c, row = Math.floor(i / c);
-                  ctx.drawImage(bmps[i], col * pw, row * ph, pw, ph);
+                  const cellX = col * (cellW + gap);
+                  const cellY = row * (cellH + gap);
+                  const drawW = Math.min(cellW, bmps[i].width);
+                  const drawH = Math.min(cellH, bmps[i].height);
+                  const dx = Math.round(cellX + (cellW - drawW) / 2);
+                  const dy = Math.round(cellY + (cellH - drawH) / 2);
+                  ctx.drawImage(bmps[i], dx, dy, Math.round(drawW), Math.round(drawH));
                   bmps[i].close();
                 }
                 const frameBlob = await new Promise(res => out.toBlob(res, 'image/png'));
@@ -420,7 +483,7 @@ async def plot_page():
               }
             }
             } finally {
-              if (paneW > 0 && paneH > 0) {
+              if (needsViewport) {
                 for (let i = 0; i < n; i++) {
                   await window._metplotCallView(i, 'restoreExportViewport').catch(() => {});
                 }
@@ -449,14 +512,13 @@ async def plot_page():
                 }
               } else if (e.data.type === 'metplot_time_sync') {
                 if (viewIdx !== 0) return;
-                // Mirror View 0's master playback clock directly to Views 1..3 in lockstep
                 for (let i = 1; i < 4; i++) {
                   const f = document.getElementById(window._metplotFrameId(i));
                   if (f && f.contentWindow && f.contentWindow.MetPlotGL) {
-                    try { f.contentWindow.MetPlotGL.loadTime(e.data.t, false); } catch (_) {}
+                    f.contentWindow.MetPlotGL.followPlaybackTime(e.data.t, e.data.moving);
                   }
                 }
-                emitEvent('metplot_time_sync', e.data);
+                if (e.data.syncUI !== false) emitEvent('metplot_time_sync', e.data);
               } else if (e.data.type === 'metplot_label_added') {
                 emitEvent('metplot_label_added', Object.assign({}, e.data, { viewIdx }));
               } else if (e.data.type === 'metplot_panel_export_png') {
@@ -493,6 +555,10 @@ async def plot_page():
         next_layer_num=1,
         time_float=0.0,
         num_times=1,
+        time_clock_id="auto",
+        clock_layer_id=None,
+        master_times=[],
+        has_time_mismatch=False,
         playing=False,
         steps_per_sec=2.0,
         smooth_interp=True,
@@ -551,6 +617,26 @@ async def plot_page():
 
     proj_ui: dict[str, Any] = {}
     mv_proj_selects: dict[int, Any] = {}
+
+    def _guard_flag(flag_getter, handler):
+        """Wrap a UI change handler so programmatic set_value() while a sync flag is True is ignored synchronously."""
+        def _wrapped(e=None):
+            if flag_getter():
+                return None
+            return handler(e)
+        return _wrapped
+
+    def _guard_editor(handler):
+        """Guard a Style-tab handler against programmatic set_value() while ps.syncing_editor is True."""
+        return _guard_flag(lambda: ps.syncing_editor, handler)
+
+    def _guard_slider(handler):
+        """Guard a timeline slider handler against programmatic set_value() while ps.syncing_slider is True."""
+        return _guard_flag(lambda: ps.syncing_slider, handler)
+
+    def _guard_proj(handler):
+        """Guard a projection handler against programmatic set_value() while ps.syncing_proj is True."""
+        return _guard_flag(lambda: ps.syncing_proj, handler)
 
     def _format_meridian_text(lon_deg: float) -> str:
         """Format central meridian longitude into a readable compass label."""
@@ -675,24 +761,43 @@ async def plot_page():
     def _active_layer():
         return next((l for l in ps.layers if l["id"] == ps.active_id), None)
 
+    def _layer_times(layer: dict) -> list[str]:
+        if not layer or layer.get("type") == "trajectory":
+            return []
+        vk = layer.get("varKey") if layer.get("type") == "scalar" else layer.get("uVarKey")
+        vi = _get_var_info(vk)
+        return list(vi["times"]) if vi and vi.get("times") else []
+
+    def _refresh_master_timeline() -> int:
+        clock_id, master_times, has_mismatch = resolve_master_timeline(
+            ps.layers,
+            lambda vk: (vi["times"] if (vi := _get_var_info(vk)) else []),
+            clock_id=ps.time_clock_id,
+        )
+        ps.clock_layer_id = clock_id
+        ps.master_times = master_times
+        ps.has_time_mismatch = has_mismatch
+        return max(1, len(master_times))
+
     def _max_times():
-        if not ps.layers or not ps.meta:
-            return 1
-        mx = 1
-        for l in ps.layers:
-            if l.get("type") == "trajectory":
-                continue
-            vk = l.get("varKey") if l["type"] == "scalar" else l.get("uVarKey")
-            vi = _get_var_info(vk)
-            if vi:
-                mx = max(mx, len(vi["times"]))
-        return mx
+        return _refresh_master_timeline()
 
     def _serialize_layer(l: dict) -> dict:
         out = dict(l)
         if l["type"] == "scalar":
             out["cmapStops"] = _get_cmap_stops(l["cmapName"], bool(l.get("cmapReverse", False)))
             out["lineColor"] = [0.08, 0.08, 0.08] if l["lineColorName"] == "Dark" else [0.96, 0.96, 0.96]
+        if l.get("type") != "trajectory":
+            l_times = _layer_times(l)
+            out["numTimes"] = max(1, len(l_times))
+            t_match = str(l.get("timeMatch", "auto") or "auto")
+            out["timeMatch"] = t_match
+            out["timeMap"] = (
+                build_layer_time_map(ps.master_times, l_times, mode=t_match)
+                if ps.master_times
+                else None
+            )
+            out["isClockDriver"] = bool(ps.clock_layer_id and l.get("id") == ps.clock_layer_id)
         return out
 
     def _mv_count() -> int:
@@ -735,13 +840,13 @@ async def plot_page():
         try:
             res = await _run_js(
                 f"window._metplotCallView({view_idx}, 'syncLayers', {json.dumps(specs)}, {json.dumps(act_id)}, "
-                f"{int(ps.num_times)}, {json.dumps(fit_bounds)})",
+                f"{int(ps.num_times)}, {json.dumps(fit_bounds)}, {int((ps.meta or {}).get('frame_generation', 0))})",
                 timeout=20.0,
             )
         except TimeoutError:
             _run_js(
                 f"window._metplotCallView({view_idx}, 'syncLayers', {json.dumps(specs)}, {json.dumps(act_id)}, "
-                f"{int(ps.num_times)}, {json.dumps(fit_bounds)})"
+                f"{int(ps.num_times)}, {json.dumps(fit_bounds)}, {int((ps.meta or {}).get('frame_generation', 0))})"
             )
         if specs and ps.time_float > 0:
             _run_js(f"window._metplotCallView({view_idx}, 'loadTime', {float(ps.time_float)}, false)")
@@ -750,14 +855,24 @@ async def plot_page():
     async def sync_layers_to_gl(fit_bounds: bool = False):
         ps.num_times = _max_times()
         max_idx = max(0, ps.num_times - 1)
+        if ps.time_float > max_idx:
+            ps.time_float = float(max_idx)
         time_slider.props(f"max={max_idx}")
+        ps.syncing_slider = True
+        try:
+            time_slider.set_value(round(ps.time_float, 2))
+        finally:
+            ps.syncing_slider = False
         if ps.trim_end <= 0 or ps.trim_end > max_idx:
             ps.trim_end = max_idx
         if ps.trim_start > ps.trim_end:
             ps.trim_start = 0
         _refresh_trim_controls()
+        _refresh_clock_selector()
         _refresh_mv_layer_dropdowns()
+        _update_time_badges()
         n = _mv_count()
+        await _run_js(f"window._metplotViewCount = {n}")
         first_meta = None
         for vi in range(n):
             m = await sync_view_to_gl(vi, fit_bounds=(fit_bounds and vi == 0))
@@ -825,7 +940,9 @@ async def plot_page():
         _run_js(f"window._metplotCallAll({n}, 'setRenderQuality', {json.dumps({'blendMode': ps.blend_mode})})")
 
     def _resolve_step_time_label(idx_i: int) -> str:
-        """Look up a formatted valid-time label for step idx_i from active layers or loaded datasets."""
+        """Look up a formatted valid-time label for step idx_i from the master clock or loaded datasets."""
+        if ps.master_times and 0 <= idx_i < len(ps.master_times):
+            return str(ps.master_times[idx_i])
         for layer in ps.layers:
             for key in (layer.get("varKey"), layer.get("uVarKey"), layer.get("vVarKey")):
                 if key and key in dataset_mgr.variables:
@@ -1282,6 +1399,8 @@ async def plot_page():
             "vectorStyle": "arrows",
             "spacing": 36,
             "vectorScale": 1.0,
+            "streamArrows": False,
+            "streamSpeed": 1.0,
             "colorMode": "white",
             "opacity": 0.9,
             "scale": 1.0,
@@ -1412,7 +1531,7 @@ async def plot_page():
                     skipped.append(spec.get("customName") or "Wind")
                     continue
                 wl = _make_wind_layer(u_key, v_key)
-                for k in ("visible", "customName", "vectorStyle", "spacing", "vectorScale", "colorMode", "opacity", "scale", "displayUnit"):
+                for k in ("visible", "customName", "vectorStyle", "spacing", "vectorScale", "streamArrows", "streamSpeed", "colorMode", "opacity", "scale", "displayUnit"):
                     if k in spec:
                         wl[k] = spec[k]
                 if u_dims:
@@ -1736,7 +1855,7 @@ async def plot_page():
                                     badge = "TRAJ" + (f" • V{int(tv) + 1}" if tv != "all" else " • ALL")
                                     sub = f"{badge} • {int(round(layer['opacity'] * 100))}%"
                                 elif layer["type"] == "wind":
-                                    vs = str(layer.get("vectorStyle", "arrows")).title()
+                                    vs = str(layer.get("vectorStyle", "arrows")).replace("_", " ").title()
                                     sub = f"WIND • {vs} • {int(round(layer['opacity'] * 100))}%"
                                     if layer.get("displayUnit"):
                                         sub += f" • {layer['displayUnit']}"
@@ -1881,7 +2000,7 @@ async def plot_page():
                     options=opts,
                     value=cur,
                     with_input=True,
-                    on_change=_on_dim_change,
+                    on_change=_guard_editor(_on_dim_change),
                 ).props("dense outlined").classes("w-full")
 
     def populate_style_editor():
@@ -1919,6 +2038,7 @@ async def plot_page():
                 sc_mode_select.set_value(RENDER_MODE_NAMES.get(layer["mode"], "Smooth"))
                 sc_opacity_slider.set_value(layer["opacity"])
                 sc_opacity_lbl.set_text(f"{int(round(layer['opacity'] * 100))}%")
+                sc_time_match_sel.set_value(str(layer.get("timeMatch", "auto") or "auto"))
                 sc_contour_slider.set_value(layer["contourLevels"])
                 sc_contour_lbl.set_text(str(layer["contourLevels"]))
                 sc_cstep_input.set_value(layer.get("contourStep", 0.0))
@@ -1973,8 +2093,16 @@ async def plot_page():
                 w_spacing_lbl.set_text(f"{layer['spacing']} px")
                 w_scale_slider.set_value(layer["vectorScale"])
                 w_scale_lbl.set_text(f"{layer['vectorScale']:.1f}x")
+                w_stream_arrows_switch.set_value(bool(layer.get("streamArrows", False)))
+                sp_val = float(layer.get("streamSpeed", 1.0))
+                w_stream_speed_slider.set_value(sp_val)
+                w_stream_speed_lbl.set_text(f"{sp_val:.1f}x")
+                is_stream = layer["vectorStyle"] in ("streamlines", "static_streamlines")
+                w_stream_arrows_switch.set_visibility(is_stream)
+                w_stream_speed_col.set_visibility(layer["vectorStyle"] == "streamlines")
                 w_opacity_slider.set_value(layer["opacity"])
                 w_opacity_lbl.set_text(f"{int(round(layer['opacity'] * 100))}%")
+                w_time_match_sel.set_value(str(layer.get("timeMatch", "auto") or "auto"))
                 w_unit_mult_input.set_value(layer["scale"])
                 w_unit_label_input.set_value(layer["displayUnit"])
         finally:
@@ -2224,7 +2352,7 @@ async def plot_page():
         """Serialize the complete /plot state (layers, HUD, multi-view, Figure Studio)."""
         saved_layers = []
         for l in ps.layers:
-            lc = dict(l)
+            lc = copy.deepcopy(l)
             if lc.get("type") == "scalar":
                 vi = _get_var_info(lc.get("varKey", ""))
                 if vi:
@@ -2309,7 +2437,7 @@ async def plot_page():
         skipped: list[str] = []
         if ps.meta:
             for l in (proj.get("layers") or []):
-                lc = dict(l)
+                lc = copy.deepcopy(l)
                 if is_session_restore and (
                     (lc.get("type") == "scalar" and _get_var_info(lc.get("varKey") or ""))
                     or (lc.get("type") == "wind" and _get_var_info(lc.get("uVarKey") or "") and _get_var_info(lc.get("vVarKey") or ""))
@@ -2854,16 +2982,19 @@ async def plot_page():
                                     l = _active_layer()
                                     if l:
                                         l["customName"] = e.value or ""
+                                        style_header.set_text(f"Editing: {l['customName'] or l['id']}")
                                         render_layer_stack()
                                         await push_layer_style(l)
 
-                                sc_name_input = ui.input(label="Layer Display Name", on_change=_sc_name_change).props("dense outlined").classes("w-full")
+                                sc_name_input = ui.input(label="Layer Display Name", on_change=_guard_editor(_sc_name_change)).props("dense outlined").classes("w-full")
 
                                 async def _sc_var_change(e):
                                     if ps.syncing_editor or not e.value:
                                         return
                                     l = _active_layer()
                                     if l and l["type"] == "scalar":
+                                        if l.get("varKey") == e.value:
+                                            return
                                         vinfo = _get_var_info(e.value)
                                         l["varKey"] = e.value
                                         l["levelIdx"] = 0
@@ -2878,7 +3009,7 @@ async def plot_page():
                                         populate_style_editor()
                                         await sync_layers_to_gl(fit_bounds=False)
 
-                                sc_var_select = ui.select(label="Variable", options={}, with_input=True, on_change=_sc_var_change).props("dense outlined").classes("w-full")
+                                sc_var_select = ui.select(label="Variable", options={}, with_input=True, on_change=_guard_editor(_sc_var_change)).props("dense outlined").classes("w-full")
 
                                 sc_dims_col = ui.column().classes("w-full gap-1")
                                 sc_dims_col.set_visibility(False)
@@ -2894,7 +3025,7 @@ async def plot_page():
 
                                 sc_mode_select = ui.select(
                                     label="Render Mode", options=list(RENDER_MODES.keys()),
-                                    value="Smooth", on_change=_sc_mode_change,
+                                    value="Smooth", on_change=_guard_editor(_sc_mode_change),
                                 ).props("dense outlined").classes("w-full")
 
                                 with ui.row().classes("w-full items-center justify-between"):
@@ -2911,7 +3042,25 @@ async def plot_page():
                                         render_layer_stack()
                                         await push_layer_style(l)
 
-                                sc_opacity_slider = ui.slider(min=0.05, max=1.0, step=0.01, value=0.78, on_change=_sc_opacity_change).classes("w-full")
+                                sc_opacity_slider = ui.slider(min=0.05, max=1.0, step=0.01, value=0.78, on_change=_guard_editor(_sc_opacity_change)).classes("w-full")
+
+                                async def _sc_time_match_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l.get("type") == "scalar":
+                                        l["timeMatch"] = str(e.value or "auto")
+                                        await sync_layers_to_gl(fit_bounds=False)
+                                        await render_current_time()
+
+                                sc_time_match_sel = ui.select(
+                                    label="Time Sync (Mixed Cadence)",
+                                    options=TIME_MATCH_OPTIONS,
+                                    value="auto",
+                                    on_change=_guard_editor(_sc_time_match_change),
+                                ).props("dense outlined").classes("w-full").tooltip(
+                                    "How this layer aligns when other layers have different time steps (e.g. daily mean vs 3-hourly)"
+                                )
 
                         with ui.expansion("Colormap & Value Range", icon="palette", value=True).classes(
                             "w-full bg-zinc-900 rounded"
@@ -2953,9 +3102,9 @@ async def plot_page():
 
                                 with ui.row().classes("w-full items-center gap-2 no-wrap"):
                                     sc_cmap_select = ui.select(
-                                        label="Colormap", options=_all_cmap_names(), value="Turbo", on_change=_sc_cmap_change
+                                        label="Colormap", options=_all_cmap_names(), value="Turbo", on_change=_guard_editor(_sc_cmap_change)
                                     ).props("dense outlined").classes("flex-1")
-                                    sc_cmap_rev_switch = ui.switch("Flip", value=False, on_change=_sc_cmap_rev_change).props(
+                                    sc_cmap_rev_switch = ui.switch("Flip", value=False, on_change=_guard_editor(_sc_cmap_rev_change)).props(
                                         "dense color=red-5"
                                     ).tooltip("Reverse colormap direction")
 
@@ -2970,8 +3119,8 @@ async def plot_page():
                                             render_layer_stack()
                                             await push_layer_style(l)
 
-                                    sc_vmin_input = ui.number(label="Min (vmin)", value=0.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
-                                    sc_vmax_input = ui.number(label="Max (vmax)", value=1.0, format="%.5g", on_change=_sc_bounds).props("dense outlined").classes("flex-1")
+                                    sc_vmin_input = ui.number(label="Min (vmin)", value=0.0, format="%.5g", on_change=_guard_editor(_sc_bounds)).props("dense outlined").classes("flex-1")
+                                    sc_vmax_input = ui.number(label="Max (vmax)", value=1.0, format="%.5g", on_change=_guard_editor(_sc_bounds)).props("dense outlined").classes("flex-1")
 
                                 with ui.row().classes("w-full gap-1"):
                                     async def _btn_auto_frame():
@@ -3037,7 +3186,7 @@ async def plot_page():
                                         sc_contour_lbl.set_text(str(l["contourLevels"]))
                                         await push_layer_style(l)
 
-                                sc_contour_slider = ui.slider(min=4, max=40, step=1, value=14, on_change=_sc_contour_change).classes("w-full")
+                                sc_contour_slider = ui.slider(min=4, max=40, step=1, value=14, on_change=_guard_editor(_sc_contour_change)).classes("w-full")
 
                                 async def _sc_cstep_change(e):
                                     if ps.syncing_editor:
@@ -3058,12 +3207,12 @@ async def plot_page():
 
                                 sc_cstep_input = ui.number(
                                     label="Exact Contour Interval (0 = auto, e.g. 4 hPa)",
-                                    value=0.0, min=0.0, format="%.5g", on_change=_sc_cstep_change,
+                                    value=0.0, min=0.0, format="%.5g", on_change=_guard_editor(_sc_cstep_change),
                                 ).props("dense outlined").classes("w-full")
 
                                 with ui.row().classes("w-full justify-between"):
-                                    sc_clbl_switch = ui.switch("Contour Labels", value=False, on_change=_sc_clbl_hl_change).props("dense")
-                                    sc_hl_switch = ui.switch("Auto H / L", value=False, on_change=_sc_clbl_hl_change).props("dense")
+                                    sc_clbl_switch = ui.switch("Contour Labels", value=False, on_change=_guard_editor(_sc_clbl_hl_change)).props("dense")
+                                    sc_hl_switch = ui.switch("Auto H / L", value=False, on_change=_guard_editor(_sc_clbl_hl_change)).props("dense")
 
                                 with ui.row().classes("w-full gap-2"):
                                     async def _sc_lw(e):
@@ -3082,8 +3231,8 @@ async def plot_page():
                                             l["lineColorName"] = e.value
                                             await push_layer_style(l)
 
-                                    sc_lw_input = ui.number(label="Line Width", value=1.3, min=0.4, max=4.0, step=0.2, on_change=_sc_lw).props("dense outlined").classes("flex-1")
-                                    sc_lc_select = ui.select(label="Line Color", options=["Dark", "Light"], value="Dark", on_change=_sc_lc).props("dense outlined").classes("flex-1")
+                                    sc_lw_input = ui.number(label="Line Width", value=1.3, min=0.4, max=4.0, step=0.2, on_change=_guard_editor(_sc_lw)).props("dense outlined").classes("flex-1")
+                                    sc_lc_select = ui.select(label="Line Color", options=["Dark", "Light"], value="Dark", on_change=_guard_editor(_sc_lc)).props("dense outlined").classes("flex-1")
 
                         with ui.expansion("Units, Transform & Masking", icon="tune", value=False).classes(
                             "w-full bg-zinc-900 rounded"
@@ -3104,7 +3253,7 @@ async def plot_page():
                                         populate_style_editor()
                                         await push_layer_style(l)
 
-                                ui.select(label="Unit Preset", options=list(UNIT_PRESETS.keys()), value="Custom / Raw", on_change=_sc_preset_change).props("dense outlined").classes("w-full")
+                                ui.select(label="Unit Preset", options=list(UNIT_PRESETS.keys()), value="Custom / Raw", on_change=_guard_editor(_sc_preset_change)).props("dense outlined").classes("w-full")
 
                                 with ui.row().classes("w-full gap-1"):
                                     async def _sc_scale_off(e):
@@ -3118,9 +3267,9 @@ async def plot_page():
                                             render_layer_stack()
                                             await push_layer_style(l)
 
-                                    sc_scale_input = ui.number(label="Scale (×)", value=1.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
-                                    sc_offset_input = ui.number(label="Offset (+)", value=0.0, format="%.6g", on_change=_sc_scale_off).props("dense outlined").classes("flex-1")
-                                    sc_unit_input = ui.input(label="Unit", value="", on_change=_sc_scale_off).props("dense outlined").style("width: 72px;")
+                                    sc_scale_input = ui.number(label="Scale (×)", value=1.0, format="%.6g", on_change=_guard_editor(_sc_scale_off)).props("dense outlined").classes("flex-1")
+                                    sc_offset_input = ui.number(label="Offset (+)", value=0.0, format="%.6g", on_change=_guard_editor(_sc_scale_off)).props("dense outlined").classes("flex-1")
+                                    sc_unit_input = ui.input(label="Unit", value="", on_change=_guard_editor(_sc_scale_off)).props("dense outlined").style("width: 72px;")
 
                                 async def _sc_clip(e):
                                     if ps.syncing_editor:
@@ -3140,10 +3289,10 @@ async def plot_page():
                                         await push_layer_style(l)
 
                                 with ui.row().classes("w-full items-center gap-2"):
-                                    sc_mask_switch = ui.switch("Hide ≤ threshold", value=False, on_change=_sc_mask_change).props("dense").classes("flex-1")
-                                    sc_mask_thresh_input = ui.number(label="≤ Val", value=0.0, format="%.4g", on_change=_sc_mask_change).props("dense outlined").style("width: 82px;")
+                                    sc_mask_switch = ui.switch("Hide ≤ threshold", value=False, on_change=_guard_editor(_sc_mask_change)).props("dense").classes("flex-1")
+                                    sc_mask_thresh_input = ui.number(label="≤ Val", value=0.0, format="%.4g", on_change=_guard_editor(_sc_mask_change)).props("dense outlined").style("width: 82px;")
 
-                                sc_clip_switch = ui.switch("Hide out-of-range (< Min / > Max)", value=False, on_change=_sc_clip).props("dense")
+                                sc_clip_switch = ui.switch("Hide out-of-range (< Min / > Max)", value=False, on_change=_guard_editor(_sc_clip)).props("dense")
 
                                 ui.separator().classes("my-1 bg-zinc-800")
 
@@ -3171,7 +3320,7 @@ async def plot_page():
                                         await push_layer_style(l)
 
                                 sc_relief_switch = ui.switch(
-                                    "Data Relief Shading (Atmospheric)", value=False, on_change=_sc_relief_change
+                                    "Data Relief Shading (Atmospheric)", value=False, on_change=_guard_editor(_sc_relief_change)
                                 ).props("dense").tooltip(
                                     "Illuminate fine-scale wisps, swirls, and ridges directly from the scalar data field"
                                 )
@@ -3180,31 +3329,31 @@ async def plot_page():
                                         label="Shading Style",
                                         options={"wispy": "Atmospheric Wispy (Filaments)", "sculpted": "Sculpted 3D Relief"},
                                         value="wispy",
-                                        on_change=_sc_relief_change,
+                                        on_change=_guard_editor(_sc_relief_change),
                                     ).props("dense outlined").classes("w-full")
                                     sc_relief_vol_switch = ui.switch(
                                         "Volumetric Glow Fade (transparent lows)",
                                         value=False,
-                                        on_change=_sc_relief_change,
+                                        on_change=_guard_editor(_sc_relief_change),
                                     ).props("dense").tooltip(
                                         "Smoothly dissolve low values into transparency so shaded plumes glow over the map"
                                     )
                                     with ui.row().classes("w-full items-center gap-2"):
                                         ui.label("Depth").classes("text-xs text-zinc-400").style("width: 48px;")
                                         sc_relief_strength_slider = ui.slider(
-                                            min=0.1, max=3.0, step=0.05, value=1.2, on_change=_sc_relief_change
+                                            min=0.1, max=3.0, step=0.05, value=1.2, on_change=_guard_editor(_sc_relief_change)
                                         ).classes("flex-1")
                                         sc_relief_strength_lbl = ui.label("1.20").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
                                     with ui.row().classes("w-full items-center gap-2"):
                                         ui.label("Sun Az").classes("text-xs text-zinc-400").style("width: 48px;")
                                         sc_relief_az_slider = ui.slider(
-                                            min=0, max=360, step=5, value=315, on_change=_sc_relief_change
+                                            min=0, max=360, step=5, value=315, on_change=_guard_editor(_sc_relief_change)
                                         ).classes("flex-1")
                                         sc_relief_az_lbl = ui.label("315°").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
                                     with ui.row().classes("w-full items-center gap-2"):
                                         ui.label("Sun El").classes("text-xs text-zinc-400").style("width: 48px;")
                                         sc_relief_el_slider = ui.slider(
-                                            min=10, max=80, step=2, value=40, on_change=_sc_relief_change
+                                            min=10, max=80, step=2, value=40, on_change=_guard_editor(_sc_relief_change)
                                         ).classes("flex-1")
                                         sc_relief_el_lbl = ui.label("40°").classes("text-xs text-zinc-300 font-mono").style("width: 34px; text-align: right;")
                                 sc_relief_controls_col.set_visibility(False)
@@ -3220,16 +3369,19 @@ async def plot_page():
                                     l = _active_layer()
                                     if l and l["type"] == "wind":
                                         l["customName"] = e.value or "Wind"
+                                        style_header.set_text(f"Editing: {l['customName']}")
                                         render_layer_stack()
                                         await push_layer_style(l)
 
-                                w_name_input = ui.input(label="Layer Name", on_change=_w_name_change).props("dense outlined").classes("w-full")
+                                w_name_input = ui.input(label="Layer Name", on_change=_guard_editor(_w_name_change)).props("dense outlined").classes("w-full")
 
                                 async def _w_uv_change(e):
                                     if ps.syncing_editor:
                                         return
                                     l = _active_layer()
                                     if l and l["type"] == "wind":
+                                        if l.get("uVarKey") == w_u_select.value and l.get("vVarKey") == w_v_select.value:
+                                            return
                                         l["uVarKey"] = w_u_select.value
                                         l["vVarKey"] = w_v_select.value
                                         uinfo = _get_var_info(l["uVarKey"])
@@ -3239,8 +3391,8 @@ async def plot_page():
                                         populate_style_editor()
                                         await sync_layers_to_gl(fit_bounds=False)
 
-                                w_u_select = ui.select(label="U-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
-                                w_v_select = ui.select(label="V-Component", options={}, with_input=True, on_change=_w_uv_change).props("dense outlined").classes("w-full")
+                                w_u_select = ui.select(label="U-Component", options={}, with_input=True, on_change=_guard_editor(_w_uv_change)).props("dense outlined").classes("w-full")
+                                w_v_select = ui.select(label="V-Component", options={}, with_input=True, on_change=_guard_editor(_w_uv_change)).props("dense outlined").classes("w-full")
 
                                 w_dims_col = ui.column().classes("w-full gap-1")
                                 w_dims_col.set_visibility(False)
@@ -3250,42 +3402,88 @@ async def plot_page():
                                         return
                                     l = _active_layer()
                                     if l and l["type"] == "wind":
+                                        prev_style = l.get("vectorStyle")
                                         l["vectorStyle"] = w_style_select.value
+                                        if prev_style != l["vectorStyle"] and l["vectorStyle"] == "static_streamlines":
+                                            ps.syncing_editor = True
+                                            try:
+                                                w_stream_arrows_switch.set_value(True)
+                                            finally:
+                                                ps.syncing_editor = False
                                         l["colorMode"] = w_color_select.value
                                         l["spacing"] = int(w_spacing_slider.value)
                                         l["vectorScale"] = float(w_scale_slider.value)
+                                        l["streamArrows"] = bool(w_stream_arrows_switch.value)
+                                        l["streamSpeed"] = float(w_stream_speed_slider.value)
                                         l["opacity"] = float(w_opacity_slider.value)
                                         w_spacing_lbl.set_text(f"{l['spacing']} px")
                                         w_scale_lbl.set_text(f"{l['vectorScale']:.1f}x")
+                                        w_stream_speed_lbl.set_text(f"{l['streamSpeed']:.1f}x")
                                         w_opacity_lbl.set_text(f"{int(round(l['opacity'] * 100))}%")
+                                        is_stream = l["vectorStyle"] in ("streamlines", "static_streamlines")
+                                        w_stream_arrows_switch.set_visibility(is_stream)
+                                        w_stream_speed_col.set_visibility(l["vectorStyle"] == "streamlines")
                                         render_layer_stack()
                                         await push_layer_style(l)
 
                                 w_style_select = ui.select(
                                     label="Vector Style",
-                                    options={"arrows": "Arrows", "barbs": "Wind Barbs (kt)", "streamlines": "Animated Streamlines"},
-                                    value="arrows", on_change=_w_style_update,
+                                    options={
+                                        "arrows": "Arrows",
+                                        "barbs": "Wind Barbs (kt)",
+                                        "streamlines": "Animated Streamlines",
+                                        "static_streamlines": "Static Streamlines",
+                                    },
+                                    value="arrows", on_change=_guard_editor(_w_style_update),
                                 ).props("dense outlined").classes("w-full")
+                                w_stream_arrows_switch = ui.switch(
+                                    "Streamline Arrowheads", value=False, on_change=_guard_editor(_w_style_update)
+                                ).props("dense")
+                                w_stream_arrows_switch.set_visibility(False)
+                                with ui.column().classes("w-full gap-0") as w_stream_speed_col:
+                                    with ui.row().classes("w-full items-center justify-between"):
+                                        ui.label("Flow Speed").style("font-size: 12px; color: #cbd5e1;")
+                                        w_stream_speed_lbl = ui.label("1.0x").style("font-size: 12px; color: #94a3b8;")
+                                    w_stream_speed_slider = ui.slider(min=0.2, max=3.0, step=0.1, value=1.0, on_change=_guard_editor(_w_style_update)).classes("w-full")
+                                w_stream_speed_col.set_visibility(False)
                                 w_color_select = ui.select(
                                     label="Vector Color",
                                     options={"white": "White", "black": "Black", "cyan": "Cyan", "yellow": "Yellow", "speed": "Color by Speed"},
-                                    value="white", on_change=_w_style_update,
+                                    value="white", on_change=_guard_editor(_w_style_update),
                                 ).props("dense outlined").classes("w-full")
 
                                 with ui.row().classes("w-full items-center justify-between"):
                                     ui.label("Spacing (Density)").style("font-size: 12px; color: #cbd5e1;")
                                     w_spacing_lbl = ui.label("36 px").style("font-size: 12px; color: #94a3b8;")
-                                w_spacing_slider = ui.slider(min=18, max=80, step=2, value=36, on_change=_w_style_update).classes("w-full")
+                                w_spacing_slider = ui.slider(min=18, max=80, step=2, value=36, on_change=_guard_editor(_w_style_update)).classes("w-full")
 
                                 with ui.row().classes("w-full items-center justify-between"):
-                                    ui.label("Arrow / Barb Size").style("font-size: 12px; color: #cbd5e1;")
+                                    ui.label("Vector / Line Size").style("font-size: 12px; color: #cbd5e1;")
                                     w_scale_lbl = ui.label("1.0x").style("font-size: 12px; color: #94a3b8;")
-                                w_scale_slider = ui.slider(min=0.4, max=2.5, step=0.1, value=1.0, on_change=_w_style_update).classes("w-full")
+                                w_scale_slider = ui.slider(min=0.4, max=2.5, step=0.1, value=1.0, on_change=_guard_editor(_w_style_update)).classes("w-full")
 
                                 with ui.row().classes("w-full items-center justify-between"):
                                     ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
                                     w_opacity_lbl = ui.label("90%").style("font-size: 12px; color: #94a3b8;")
-                                w_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=0.9, on_change=_w_style_update).classes("w-full")
+                                w_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=0.9, on_change=_guard_editor(_w_style_update)).classes("w-full")
+
+                                async def _w_time_match_change(e):
+                                    if ps.syncing_editor:
+                                        return
+                                    l = _active_layer()
+                                    if l and l.get("type") == "wind":
+                                        l["timeMatch"] = str(e.value or "auto")
+                                        await sync_layers_to_gl(fit_bounds=False)
+                                        await render_current_time()
+
+                                w_time_match_sel = ui.select(
+                                    label="Time Sync (Mixed Cadence)",
+                                    options=TIME_MATCH_OPTIONS,
+                                    value="auto",
+                                    on_change=_guard_editor(_w_time_match_change),
+                                ).props("dense outlined").classes("w-full").tooltip(
+                                    "How this wind layer aligns when other layers have different time steps"
+                                )
 
                         with ui.expansion("Wind Units & Scaling", icon="straighten", value=False).classes(
                             "w-full bg-zinc-900 rounded"
@@ -3303,7 +3501,7 @@ async def plot_page():
                                         render_layer_stack()
                                         await push_layer_style(l)
 
-                                ui.select(label="Wind Unit Preset", options=list(WIND_UNIT_PRESETS.keys()), value="m/s (×1)", on_change=_w_unit_preset).props("dense outlined").classes("w-full")
+                                ui.select(label="Wind Unit Preset", options=list(WIND_UNIT_PRESETS.keys()), value="m/s (×1)", on_change=_guard_editor(_w_unit_preset)).props("dense outlined").classes("w-full")
                                 with ui.row().classes("w-full gap-2"):
                                     async def _w_unit_manual(e):
                                         if ps.syncing_editor:
@@ -3315,8 +3513,8 @@ async def plot_page():
                                             render_layer_stack()
                                             await push_layer_style(l)
 
-                                    w_unit_mult_input = ui.number(label="Scale (×)", value=1.0, format="%.5g", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
-                                    w_unit_label_input = ui.input(label="Unit", value="m/s", on_change=_w_unit_manual).props("dense outlined").classes("flex-1")
+                                    w_unit_mult_input = ui.number(label="Scale (×)", value=1.0, format="%.5g", on_change=_guard_editor(_w_unit_manual)).props("dense outlined").classes("flex-1")
+                                    w_unit_label_input = ui.input(label="Unit", value="m/s", on_change=_guard_editor(_w_unit_manual)).props("dense outlined").classes("flex-1")
 
                     # -- Trajectory Layer Editor --
                     with ui.column().classes("w-full gap-2") as traj_editor_col:
@@ -3345,7 +3543,7 @@ async def plot_page():
                                 _run_js,
                             )
 
-                        tr_name_input = ui.input(label="Trajectory Name", on_change=_tr_style_change).props("dense outlined").classes("w-full")
+                        tr_name_input = ui.input(label="Trajectory Name", on_change=_guard_editor(_tr_style_change)).props("dense outlined").classes("w-full")
                         tr_color_sel = ui.select(
                             label="Color Track By",
                             options={
@@ -3355,7 +3553,7 @@ async def plot_page():
                                 "omega": "Vertical Velocity ω (Pa/s)",
                             },
                             value="pressure",
-                            on_change=_tr_style_change,
+                            on_change=_guard_editor(_tr_style_change),
                         ).props("dense outlined").classes("w-full")
                         tr_view_sel = ui.select(
                             label="Show on Map View",
@@ -3367,12 +3565,12 @@ async def plot_page():
                                 "3": "View 4 Only",
                             },
                             value="all",
-                            on_change=_tr_style_change,
+                            on_change=_guard_editor(_tr_style_change),
                         ).props("dense outlined").classes("w-full")
                         with ui.row().classes("w-full items-center justify-between"):
                             ui.label("Opacity").style("font-size: 12px; color: #cbd5e1;")
                             tr_opacity_lbl = ui.label("100%").style("font-size: 12px; color: #94a3b8;")
-                        tr_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=1.0, on_change=_tr_style_change).classes("w-full")
+                        tr_opacity_slider = ui.slider(min=0.1, max=1.0, step=0.05, value=1.0, on_change=_guard_editor(_tr_style_change)).classes("w-full")
                         ui.button(
                             "Open Vertical Profile (P / ω / Wind)",
                             icon="stacked_line_chart",
@@ -3423,7 +3621,7 @@ async def plot_page():
                             label="Projection",
                             options=PROJECTION_OPTIONS,
                             value="mercator",
-                            on_change=_on_proj_change,
+                            on_change=_guard_proj(_on_proj_change),
                         ).props("dense outlined").classes("flex-1")
                         ui.button(
                             icon="restart_alt",
@@ -3692,9 +3890,10 @@ async def plot_page():
                         preset_store.set_setting("show_hover_hud", ps.show_hover)
                         await push_hud_config()
 
-                    hud_title_in = ui.input(label="Custom Title (blank = auto)", on_change=_on_hud_change).props("dense outlined").classes("w-full")
-                    hud_sub_in = ui.input(label="Custom Subtitle / Note", on_change=_on_hud_change).props("dense outlined").classes("w-full")
-                    hud_wm_in = ui.input(label="Watermark / Credit Text", placeholder="e.g. MetPlot • @yourhandle", on_change=_on_hud_change).props("dense outlined").classes("w-full")
+                    _hud_change_guarded = _guard_flag(lambda: hud_syncing["busy"], _on_hud_change)
+                    hud_title_in = ui.input(label="Custom Title (blank = auto)", on_change=_hud_change_guarded).props("dense outlined").classes("w-full")
+                    hud_sub_in = ui.input(label="Custom Subtitle / Note", on_change=_hud_change_guarded).props("dense outlined").classes("w-full")
+                    hud_wm_in = ui.input(label="Watermark / Credit Text", placeholder="e.g. MetPlot • @yourhandle", on_change=_hud_change_guarded).props("dense outlined").classes("w-full")
                     cb_pos_sel = ui.select(
                         label="Colorbar Position",
                         options={
@@ -3704,14 +3903,14 @@ async def plot_page():
                             "dock-bottom": "Outside Map (Docked Below)",
                         },
                         value="bottom-right",
-                        on_change=_on_hud_change,
+                        on_change=_hud_change_guarded,
                     ).props("dense outlined").classes("w-full")
                     with ui.row().classes("w-full justify-between"):
-                        show_title_sw = ui.switch("Show Title", value=True, on_change=_on_hud_change).props("dense")
-                        show_cb_sw = ui.switch("Show Colorbar", value=True, on_change=_on_hud_change).props("dense")
+                        show_title_sw = ui.switch("Show Title", value=True, on_change=_hud_change_guarded).props("dense")
+                        show_cb_sw = ui.switch("Show Colorbar", value=True, on_change=_hud_change_guarded).props("dense")
                     with ui.row().classes("w-full justify-between"):
-                        show_zoom_sw = ui.switch("Show Zoom Buttons", value=ps.show_zoom, on_change=_on_hud_change).props("dense")
-                        show_hover_sw = ui.switch("Show Lat/Lon Readout", value=ps.show_hover, on_change=_on_hud_change).props("dense")
+                        show_zoom_sw = ui.switch("Show Zoom Buttons", value=ps.show_zoom, on_change=_hud_change_guarded).props("dense")
+                        show_hover_sw = ui.switch("Show Lat/Lon Readout", value=ps.show_hover, on_change=_hud_change_guarded).props("dense")
 
                     ui.separator()
                     ui.label("CUSTOM MAP PINS & LABELS (PER VIEW)").style("font-size: 10px; font-weight: 700; color: #94a3b8; margin-top: 6px;")
@@ -4034,7 +4233,7 @@ async def plot_page():
                             "equirectangular": "Global Flat",
                         },
                         value=ps.mv_views[vi]["proj"],
-                        on_change=_on_v_proj,
+                        on_change=_guard_proj(_on_v_proj),
                     ).props("dense borderless").style("width: 125px; font-size: 11px;")
                     mv_proj_selects[vi] = p_sel
                 mv_pane_headers.append(hdr)
@@ -4185,7 +4384,7 @@ async def plot_page():
                         _update_time_badges()
                         await render_current_time()
 
-                time_slider = ui.slider(min=0, max=0, step=0.02, value=0, on_change=_on_slider_change).classes("flex-1")
+                time_slider = ui.slider(min=0, max=0, step=0.02, value=0, on_change=_guard_slider(_on_slider_change)).classes("flex-1")
                 time_slider.on("mousedown", _pause_for_scrub)
                 time_slider.on("touchstart", _pause_for_scrub)
 
@@ -4194,6 +4393,58 @@ async def plot_page():
                     "border: 1px solid #3f3f46; border-radius: 999px; padding: 2px 9px; "
                     "white-space: nowrap; font-variant-numeric: tabular-nums;"
                 )
+
+                async def _on_clock_driver_change(e):
+                    if ps.syncing_editor:
+                        return
+                    new_clock = str(e.value or "auto")
+                    if new_clock == ps.time_clock_id:
+                        return
+                    old_label = _resolve_step_time_label(max(0, int(ps.time_float)))
+                    ps.time_clock_id = new_clock
+                    _refresh_master_timeline()
+                    if old_label and ps.master_times:
+                        remapped = build_layer_time_map([old_label], ps.master_times, mode="nearest")
+                        ps.time_float = float(remapped[0]) if remapped else 0.0
+                    else:
+                        ps.time_float = 0.0
+                    await sync_layers_to_gl(fit_bounds=False)
+                    await push_playback()
+                    await render_current_time()
+
+                clock_sel = ui.select(
+                    options={"auto": "Clock: Auto"},
+                    value="auto",
+                    on_change=_guard_editor(_on_clock_driver_change),
+                ).props("dense outlined options-dense").style("min-width: 140px; max-width: 210px;").tooltip(
+                    "Choose which layer drives the master timeline when layers have different time steps"
+                )
+                clock_sel.set_visibility(False)
+
+                def _refresh_clock_selector() -> None:
+                    opts: dict[str, str] = {"auto": f"Clock: Auto ({ps.num_times})"}
+                    valid_ids = {"auto"}
+                    for layer in ps.layers:
+                        if layer.get("type") == "trajectory":
+                            continue
+                        lt = _layer_times(layer)
+                        if lt:
+                            lid = str(layer["id"])
+                            valid_ids.add(lid)
+                            nm = str(layer.get("customName") or layer.get("varName") or layer.get("varKey") or lid)
+                            if len(nm) > 18:
+                                nm = nm[:16] + "…"
+                            opts[lid] = f"{nm} ({len(lt)})"
+                    if ps.time_clock_id not in valid_ids:
+                        ps.time_clock_id = "auto"
+                    prev_sync = ps.syncing_editor
+                    ps.syncing_editor = True
+                    try:
+                        clock_sel.set_options(opts)
+                        clock_sel.set_value(ps.time_clock_id)
+                    finally:
+                        ps.syncing_editor = prev_sync
+                    clock_sel.set_visibility(bool(ps.has_time_mismatch))
                 time_readout = ui.label("--").style(
                     "font-size: 12px; color: #e2e8f0; min-width: 145px; text-align: right; "
                     "white-space: nowrap; font-variant-numeric: tabular-nums;"
@@ -4206,7 +4457,7 @@ async def plot_page():
                     if not ps.playing:
                         await render_current_time()
 
-                smooth_sw = ui.switch("Smooth 60fps", value=True, on_change=_on_smooth_toggle).props("dense")
+                smooth_sw = ui.switch("Interpolate playback", value=True, on_change=_on_smooth_toggle).props("dense")
 
                 def _on_follow_cam_toggle(e):
                     ps.traj_follow_cam = bool(e.value)

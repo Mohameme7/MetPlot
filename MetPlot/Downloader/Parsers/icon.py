@@ -131,9 +131,15 @@ class IconParse(ModelParse):
 
 
 class ICONUSE(IconParse, WeatherModel):
+    decompress_bz2_chunks: bool = True
+
     def __init__(self, var_json: dict):
         super().__init__()
         self.content = var_json
+
+    def can_stream_concat(self) -> bool:
+        """ICON chunks stream directly to the output file with on-the-fly bz2 decompression."""
+        return True
 
     def _level_types_for(self, variables) -> list[str]:
         types = []

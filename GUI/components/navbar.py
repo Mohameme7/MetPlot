@@ -34,12 +34,15 @@ def _detect_current_path(active_path: str | None) -> str:
 
 def global_navbar(active_path: str | None = None) -> None:
     """Render the fixed navigation bar and apply the saved application theme."""
-    theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
+    custom = preset_store.custom_themes
+    theme = normalize_theme(preset_store.get_setting("theme"), custom)
+    css = theme_css(theme, custom)
+    theme_json = json.dumps(theme).replace("<", "\\u003c")
     current_path = _detect_current_path(active_path)
 
     ui.add_head_html(
         f"""
-        <style id="metplot-theme-style">{theme_css(theme)}</style>
+        <style id="metplot-theme-style">{css}</style>
         <script>
           window.__metplotSetTheme = function(themeName, cssText) {{
             let style = document.getElementById('metplot-theme-style');
@@ -50,7 +53,7 @@ def global_navbar(active_path: str | None = None) -> None:
               try {{ frame.contentWindow.postMessage({{type: 'metplot-theme', theme: themeName, css: cssText}}, '*'); }} catch (_) {{}}
             }});
           }};
-          window.__metplotSetTheme({json.dumps(theme)}, {json.dumps(theme_css(theme))});
+          window.__metplotSetTheme({theme_json}, {json.dumps(css)});
         </script>
         <style>
           .mp-nav-link {{

@@ -26,13 +26,29 @@ async def open_add_wind_dialog(ctx: SimpleNamespace) -> None:
         v_sel = ui.select(label="V-Component (North-South)", options=var_opts, value=guess_v, with_input=True).classes("w-full")
         style_sel = ui.select(
             label="Vector Style",
-            options={"arrows": "Arrows", "barbs": "Wind Barbs (kt)", "streamlines": "Animated Streamlines"},
+            options={
+                "arrows": "Arrows",
+                "barbs": "Wind Barbs (kt)",
+                "streamlines": "Animated Streamlines",
+                "static_streamlines": "Static Streamlines",
+            },
             value="arrows",
         ).classes("w-full")
+        stream_arrows_sw = ui.switch("Streamline Arrowheads", value=False).props("dense")
+        stream_arrows_sw.set_visibility(False)
+
+        def _on_style_change(e):
+            is_stream = e.value in ("streamlines", "static_streamlines")
+            stream_arrows_sw.set_visibility(is_stream)
+            if e.value == "static_streamlines":
+                stream_arrows_sw.set_value(True)
+
+        style_sel.on_value_change(_on_style_change)
 
         async def _confirm_wind():
             wl = ctx.make_wind_layer(u_sel.value, v_sel.value)
             wl["vectorStyle"] = style_sel.value
+            wl["streamArrows"] = bool(stream_arrows_sw.value)
             ps.layers.append(wl)
             ps.active_id = wl["id"]
             wdlg.close()
@@ -254,6 +270,68 @@ async def open_save_plot_preset_dialog(ctx: SimpleNamespace) -> None:
     spdlg.open()
 
 
+def compute_multiview_export_layout(
+    total_w: int,
+    total_h: int,
+    view_count: int,
+    cols: int,
+    *,
+    gap: int = 0,
+    pane_fit: str = "fill",
+) -> dict[str, int | float | str]:
+    """Compute even-pixel canvas and per-pane export dimensions for single or multi-view layouts."""
+    n = max(1, int(view_count))
+    c = max(1, int(cols))
+    r = max(1, (n + c - 1) // c)
+    g = max(0, int(gap)) if n > 1 else 0
+
+    if total_w <= 0 or total_h <= 0:
+        return {
+            "total_w": 0,
+            "total_h": 0,
+            "pane_w": 0,
+            "pane_h": 0,
+            "cols": c,
+            "rows": r,
+            "gap": g,
+            "aspect": 0.0,
+            "pane_fit": str(pane_fit or "fill"),
+        }
+
+    out_w = max(320, (int(round(total_w)) // 2) * 2)
+    out_h = max(240, (int(round(total_h)) // 2) * 2)
+
+    cell_w = max(64, ((out_w - g * (c - 1)) // c // 2) * 2)
+    cell_h = max(64, ((out_h - g * (r - 1)) // r // 2) * 2)
+
+    fit_norm = str(pane_fit or "fill").strip().lower()
+    target_ar = {"pad_16_9": 16.0 / 9.0, "pad_4_3": 4.0 / 3.0}.get(fit_norm)
+    if target_ar is not None and n > 1:
+        if (cell_w / max(1, cell_h)) > target_ar:
+            pane_h = cell_h
+            pane_w = max(64, (int(round(cell_h * target_ar)) // 2) * 2)
+        else:
+            pane_w = cell_w
+            pane_h = max(64, (int(round(cell_w / target_ar)) // 2) * 2)
+        pane_w = min(cell_w, pane_w)
+        pane_h = min(cell_h, pane_h)
+    else:
+        pane_w = cell_w
+        pane_h = cell_h
+
+    return {
+        "total_w": out_w,
+        "total_h": out_h,
+        "pane_w": pane_w,
+        "pane_h": pane_h,
+        "cols": c,
+        "rows": r,
+        "gap": g,
+        "aspect": round(pane_w / max(1, pane_h), 2),
+        "pane_fit": fit_norm,
+    }
+
+
 async def open_export_dialog(ctx: SimpleNamespace) -> None:
     ps = ctx.ps
     if not ps.layers:
@@ -279,14 +357,93 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
         res_select = ui.select(
             label="Output Resolution (Device-Independent)",
             options={
-                "1920x1080": "1080p Full HD (1920×1080) — Recommended",
-                "1280x720": "720p HD (1280×720)",
-                "2560x1440": "1440p 2K QHD (2560×1440)",
+                "1920x1080": "1080p Full HD (1920×1080) — 16:9",
+                "1280x720": "720p HD (1280×720) — 16:9",
+                "2560x1440": "1440p 2K QHD (2560×1440) — 16:9",
                 "1600x1000": "Publication 16:10 (1600×1000)",
+                "1920x720": "Wide Side-by-Side (1920×720) — 1×2 Friendly",
+                "2560x1080": "Ultrawide 21:9 (2560×1080) — 1×2 Friendly",
+                "1280x1440": "Tall Stacked (1280×1440) — 2×1 Friendly",
+                "1080x1920": "Vertical 9:16 (1080×1920) — 2×1 / Mobile",
+                "1440x1440": "Square 1:1 (1440×1440)",
                 "window": "Current Window Size",
+                "custom": "Custom Width × Height...",
             },
             value="1920x1080",
         ).classes("w-full")
+
+        with ui.row().classes("w-full gap-2") as custom_res_row:
+            custom_w_in = ui.number(label="Width (px)", value=1920, min=320, max=7680, step=2).classes("flex-1")
+            custom_h_in = ui.number(label="Height (px)", value=1080, min=240, max=4320, step=2).classes("flex-1")
+        custom_res_row.bind_visibility_from(res_select, "value", backward=lambda v: v == "custom")
+
+        is_mv = ctx.mv_count() > 1
+        with ui.row().classes("w-full gap-2") as mv_layout_row:
+            pane_gap_sel = ui.select(
+                label="Pane Gap",
+                options={0: "0 px (None)", 4: "4 px", 8: "8 px (Default)", 12: "12 px", 16: "16 px"},
+                value=8,
+            ).classes("w-36")
+            pane_fit_sel = ui.select(
+                label="Pane Aspect Fit",
+                options={
+                    "fill": "Fill Grid (Stretch to Slot)",
+                    "pad_16_9": "Keep 16:9 (Pad Margins)",
+                    "pad_4_3": "Keep 4:3 (Pad Margins)",
+                },
+                value="fill",
+            ).classes("flex-1")
+        mv_layout_row.set_visibility(is_mv)
+
+        layout_preview_lbl = ui.label("").style(
+            "font-size: 11px; color: #38bdf8; font-variant-numeric: tabular-nums;"
+        )
+
+        def _current_export_layout() -> dict[str, int | float | str]:
+            res_val = res_select.value or "1920x1080"
+            if res_val == "window":
+                raw_w, raw_h = 0, 0
+            elif res_val == "custom":
+                raw_w = int(custom_w_in.value or 1920)
+                raw_h = int(custom_h_in.value or 1080)
+            else:
+                raw_w, raw_h = tuple(int(x) for x in res_val.split("x"))
+            return compute_multiview_export_layout(
+                raw_w,
+                raw_h,
+                ctx.mv_count(),
+                ctx.mv_cols(),
+                gap=int(pane_gap_sel.value or 0) if is_mv else 0,
+                pane_fit=str(pane_fit_sel.value or "fill") if is_mv else "fill",
+            )
+
+        def _refresh_layout_preview(_=None) -> None:
+            info = _current_export_layout()
+            if info["total_w"] == 0:
+                if is_mv:
+                    layout_preview_lbl.set_text(
+                        f"Output: Window size × {ctx.mv_count()} panes ({info['cols']}×{info['rows']}, gap {info['gap']}px)"
+                    )
+                else:
+                    layout_preview_lbl.set_text("Output: Current window size")
+                return
+            if is_mv:
+                pad_tag = ", padded" if info["pane_fit"] != "fill" else ""
+                layout_preview_lbl.set_text(
+                    f"Output: {info['total_w']} × {info['total_h']} px  •  "
+                    f"{ctx.mv_count()} panes @ {info['pane_w']} × {info['pane_h']} ({info['aspect']:.2f}:1{pad_tag})"
+                )
+            else:
+                layout_preview_lbl.set_text(
+                    f"Output: {info['total_w']} × {info['total_h']} px ({info['aspect']:.2f}:1)"
+                )
+
+        res_select.on_value_change(_refresh_layout_preview)
+        custom_w_in.on_value_change(_refresh_layout_preview)
+        custom_h_in.on_value_change(_refresh_layout_preview)
+        pane_gap_sel.on_value_change(_refresh_layout_preview)
+        pane_fit_sel.on_value_change(_refresh_layout_preview)
+        _refresh_layout_preview()
         region_mode = ui.select(
             label="Region",
             options={
@@ -316,7 +473,14 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
             ).classes("flex-1")
             fps_in = ui.number(label="Output FPS", value=24 if ps.smooth_interp else 6, min=1, max=60, step=1).classes("w-28")
 
-        include_hud_cb = ui.checkbox("Include Title, Timestamp & Colorbar HUD", value=True)
+        with ui.row().classes("w-full items-center gap-2"):
+            include_hud_cb = ui.checkbox("Include Title, Timestamp & Colorbar HUD", value=True).classes("flex-1")
+            hud_scale_sel = ui.select(
+                label="HUD Scale",
+                options={0.85: "0.85x Compact", 1.0: "1.0x Auto", 1.25: "1.25x Large", 1.5: "1.5x Presentation"},
+                value=1.0,
+            ).props("dense outlined").classes("w-36")
+        hud_scale_sel.bind_visibility_from(include_hud_cb, "value")
         crop_data_cb = ui.checkbox("Crop Export to Data Box Only (no empty map margins)", value=False)
         exp_progress = ui.linear_progress(value=0).classes("w-full")
         exp_progress.set_visibility(False)
@@ -354,8 +518,9 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
             exp_status.set_text(f"Rendering {total_frames} multi-layer frames...")
 
             sid = export_mgr.start(out_path, fmt=fmt, fps=fps_val)
-            res_val = res_select.value or "1920x1080"
-            exp_w, exp_h = (0, 0) if res_val == "window" else tuple(int(x) for x in res_val.split("x"))
+            layout_info = _current_export_layout()
+            exp_w = int(layout_info["total_w"])
+            exp_h = int(layout_info["total_h"])
             try:
                 opts = {
                     "sessionId": sid,
@@ -367,6 +532,11 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
                     "subframes": subf,
                     "exportWidth": exp_w,
                     "exportHeight": exp_h,
+                    "paneWidth": int(layout_info["pane_w"]),
+                    "paneHeight": int(layout_info["pane_h"]),
+                    "paneGap": int(layout_info["gap"]),
+                    "paneFit": str(layout_info["pane_fit"]),
+                    "hudScale": float(hud_scale_sel.value or 1.0),
                 }
                 timeout_sec = max(90.0, total_frames * 1.4 * ctx.mv_count())
                 if ctx.mv_count() > 1:

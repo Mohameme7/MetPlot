@@ -294,6 +294,48 @@ def test_ukmo_runs_urls_and_netcdf_postprocess():
             os.remove(tmp_path)
 
 
+def test_ukmo_assemble_files_streams_from_disk(tmp_path):
+    keys_xml = """
+    <ListBucketResult>
+      <IsTruncated>false</IsTruncated>
+      <Contents><Key>global-deterministic-10km/20261205T0000Z/20261205T0000Z-PT0000H00M-temperature_at_screen_level.nc</Key></Contents>
+      <Contents><Key>global-deterministic-10km/20261205T0000Z/20261205T0000Z-PT0003H00M-temperature_at_screen_level.nc</Key></Contents>
+    </ListBucketResult>
+    """
+    model = UKMOUSE()
+    with mock.patch.object(model, "_get_text", return_value=keys_xml):
+        sel = Selection(
+            hours=["0", "3"],
+            variables=["temperature_at_screen_level"],
+            levels=[],
+            run="00",
+            run_date="20261205",
+        )
+        urls = model.build_urls(sel)
+        assert len(urls) == 2
+
+    lats = np.array([10.0, 20.0])
+    lons = np.array([30.0, 40.0])
+    p0 = tmp_path / "c0.nc"
+    p1 = tmp_path / "c1.nc"
+    xr.Dataset(
+        {"air_temperature": (("latitude", "longitude"), np.full((2, 2), 290.0))},
+        coords={"latitude": lats, "longitude": lons, "time": np.datetime64("2026-12-05T00:00:00")},
+    ).to_netcdf(p0)
+    xr.Dataset(
+        {"air_temperature": (("latitude", "longitude"), np.full((2, 2), 292.0))},
+        coords={"latitude": lats, "longitude": lons, "time": np.datetime64("2026-12-05T03:00:00")},
+    ).to_netcdf(p1)
+
+    out_nc = tmp_path / "merged_ukmo.nc"
+    assert model.can_stream_concat() is False
+    assert model.assemble_files([p0, p1], out_nc, sel=sel) is True
+    assert not p0.exists() and not p1.exists()
+    with xr.open_dataset(out_nc) as ds:
+        assert "temperature_at_screen_level" in ds.data_vars
+        assert ds.sizes["time"] == 2
+
+
 def test_ukmo_stitched_precipitation_accumulation():
     keys_xml = """
     <ListBucketResult>

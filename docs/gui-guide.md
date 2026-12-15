@@ -416,11 +416,35 @@ array math; it does not infer meteorological unit conversions.
 
 ## Presets and reusable configuration
 
+### Create a custom application theme
+
+Open **Settings → Themes → + New Theme**. Give the theme a name and choose
+a starting palette. Pick light or dark mode, then adjust the background,
+panels, inputs, borders, text, secondary text, and accent. Use the color
+pickers or type a six-digit hex value such as `#38BDF8`. The sample updates
+as you edit. **Save & Apply** adds the theme to **Custom themes**, where
+you can select, edit, or delete it later. Custom themes are included in
+settings backups; map data palettes are configured separately in **Plot → Style**.
+
 MetPlot saves user settings and presets under:
 
 ```text
 ~/.metplot_cache/user_presets.json
 ```
+
+### Plot playback
+
+Under **Settings → Plot Playback**, **Balanced** targets 3 GB of RAM and
+uses a 5 GB disk cache by default. **Eco** reduces the playback budget;
+**Performance** allows more memory and higher refresh rates. Enable
+**Show playback statistics** to see buffer depth, frame rate and memory
+estimates. Reopen the plot after applying display settings.
+
+MetPlot caches decoded frames as the plot requests variables, levels and
+times. **Clear playback cache** removes cached copies without touching
+your datasets. You can also change the disk limit or turn disk caching
+off. Playback can use a coarser grid when zoomed out; still and video
+exports use native grid resolution.
 
 On Windows, `~` refers to the user's home directory. The application may also
 create cache/session files alongside it. Avoid editing the JSON while MetPlot

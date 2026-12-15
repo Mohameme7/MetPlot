@@ -27,8 +27,10 @@ from PIL import Image
 
 try:
     from frame_worker import decode_grib_frame, decode_netcdf_frame, pack_frame_fast
+    from playback_cache import GB, MIB, PROFILES, PlaybackDiskCache
 except ImportError:
     from GUI.frame_worker import decode_grib_frame, decode_netcdf_frame, pack_frame_fast
+    from GUI.playback_cache import GB, MIB, PROFILES, PlaybackDiskCache
 
 logger = logging.getLogger(__name__)
 
@@ -592,12 +594,16 @@ class DatasetManager:
         self._lock = threading.RLock()
         self.file_path: str | None = None
         self.datasets: list[xr.Dataset] = []
+        self._ds_locks: dict[int, threading.Lock] = {}
         self.variables: dict[str, VariableEntry] = {}
         self._global_minmax_cache: dict[tuple, tuple[float, float]] = {}
         self._grid_geom_cache: dict[str, tuple[Any, ...]] = {}
         self._frame_cache: OrderedDict[tuple, tuple[bytes, dict[str, Any]]] = OrderedDict()
         self._frame_cache_bytes: int = 0
         self._frame_cache_max_bytes: int = 192 * 1024 * 1024
+        self._frame_generation = 0
+        self.playback_disk_cache = PlaybackDiskCache(Path.home() / ".metplot_cache" / "playback")
+        self.playback_profile = PROFILES["balanced"]
         self._nc_sources: dict[int, tuple[str, str | None]] = {}
         self._ds_sources: dict[int, dict[str, Any]] = {}
         self._inflight_frames: dict[tuple, threading.Event] = {}
@@ -605,6 +611,33 @@ class DatasetManager:
         self._decode_pool_disabled: bool = False
         self._decode_pool_lock = threading.Lock()
         atexit.register(self._shutdown_decode_pool)
+
+    def configure_playback(self, profile: str, disk_gb: int) -> None:
+        """Apply the selected cache and decoder budgets."""
+        with self._decode_pool_lock:
+            new_profile = PROFILES.get(profile, PROFILES["balanced"])
+            if new_profile["workers"] != self.playback_profile["workers"]:
+                self._shutdown_decode_pool(cancel_pending=False)
+            self.playback_profile = new_profile
+        with self._lock:
+            self._frame_cache_max_bytes = new_profile["pythonMiB"] * MIB
+            self._trim_frame_cache()
+        self.playback_disk_cache.configure(disk_gb * GB)
+
+    def _trim_frame_cache(self) -> None:
+        while self._frame_cache_bytes > self._frame_cache_max_bytes and self._frame_cache:
+            _, (payload, _) = self._frame_cache.popitem(last=False)
+            self._frame_cache_bytes -= len(payload)
+
+    def playback_memory(self, rss: int) -> dict[str, int | float]:
+        """Reduce packed frame retention under sustained process memory pressure."""
+        with self._lock:
+            profile = self.playback_profile
+            ratio = rss / (profile["ramGB"] * GB)
+            pressure = 2 if ratio >= 0.95 else 1 if ratio >= 0.85 else 0
+            self._frame_cache_max_bytes = (profile["pythonMiB"] * MIB) >> pressure
+            self._trim_frame_cache()
+            return {"rss": rss, "pressure": pressure}
 
     def _get_decode_pool(self) -> concurrent.futures.ProcessPoolExecutor | None:
         """Lazily start a multi-core ProcessPoolExecutor for parallel GRIB/NetCDF decoding."""
@@ -631,7 +664,7 @@ class DatasetManager:
                     if extra_dir not in pp_parts:
                         pp_parts.insert(0, extra_dir)
                 os.environ["PYTHONPATH"] = os.pathsep.join(pp_parts)
-                workers = min(6, max(2, (os.cpu_count() or 4) // 2))
+                workers = min(self.playback_profile["workers"], os.cpu_count() or 1)
                 self._decode_pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers)
                 logger.info("Started multi-core frame decoder pool with %d worker processes", workers)
             except Exception as exc:
@@ -640,24 +673,22 @@ class DatasetManager:
                 return None
             return self._decode_pool
 
-    def _shutdown_decode_pool(self) -> None:
+    def _shutdown_decode_pool(self, cancel_pending: bool = True) -> None:
         """Cleanly terminate worker processes on application exit."""
         pool = self._decode_pool
         self._decode_pool = None
         if pool is not None:
             try:
-                pool.shutdown(wait=False, cancel_futures=True)
+                pool.shutdown(wait=False, cancel_futures=cancel_pending)
             except Exception:
                 pass
 
     def close(self) -> None:
         with self._lock:
-            for ds in self.datasets:
-                try:
-                    ds.close()
-                except Exception:
-                    pass
+            self._frame_generation += 1
+            datasets, ds_locks = self.datasets, self._ds_locks
             self.datasets = []
+            self._ds_locks = {}
             self.variables = {}
             self._global_minmax_cache = {}
             self._grid_geom_cache = {}
@@ -666,6 +697,12 @@ class DatasetManager:
             self._nc_sources.clear()
             self._ds_sources.clear()
             self.file_path = None
+        for index, ds in enumerate(datasets):
+            with ds_locks.get(index, threading.Lock()):
+                try:
+                    ds.close()
+                except Exception:
+                    pass
 
     def _register_dataarray(
         self,
@@ -764,8 +801,8 @@ class DatasetManager:
 
     def load_file(self, path: str | Path, append: bool = False) -> dict[str, Any]:
         path = Path(path)
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
+        st = path.stat()
+        disk_source = (str(path.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
         if not append:
             self.close()
@@ -786,7 +823,6 @@ class DatasetManager:
             # Cache the cfgrib index in ~/.metplot_cache/grib_idx so multi-hypercube
             # files (like ensembles with cf+pf) scan the GRIB once instead of N times
             # and never leave .idx files next to the user's GRIB file.
-            st = path.stat()
             sig = hashlib.md5(f"v2|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
             idx_dir = Path.home() / ".metplot_cache" / "grib_idx"
             idx_dir.mkdir(parents=True, exist_ok=True)
@@ -849,7 +885,7 @@ class DatasetManager:
                 if ext not in (".grib", ".grib2", ".grb", ".grb2"):
                     grp = None if gname == "root" else gname
                     self._nc_sources[ds_idx] = (str(path.resolve()), grp)
-                    self._ds_sources[ds_idx] = {"kind": "netcdf", "path": str(path.resolve()), "group": grp}
+                    self._ds_sources[ds_idx] = {"kind": "netcdf", "path": disk_source[0], "group": grp}
                 elif not grib_consolidated:
                     self._ds_sources[ds_idx] = {
                         "kind": "grib",
@@ -859,6 +895,7 @@ class DatasetManager:
                     }
                 else:
                     self._ds_sources[ds_idx] = {"kind": "memory"}
+                self._ds_sources[ds_idx]["playback_source"] = (*disk_source, local_idx)
                 for vname, da in ds.data_vars.items():
                     self._register_dataarray(
                         ds_idx=ds_idx,
@@ -2203,6 +2240,7 @@ class DatasetManager:
             return {
                 "file_path": self.file_path,
                 "file_name": Path(self.file_path).name if self.file_path else "",
+                "frame_generation": self._frame_generation,
                 "variables": var_list,
             }
 
@@ -2285,10 +2323,13 @@ class DatasetManager:
     ) -> tuple[float, float, float, float, bool, int | None, np.ndarray | None, bool, np.ndarray, np.ndarray]:
         """Compute and cache normalized lat/lon bounds, orientation params, and sorted 1D axes."""
         with self._lock:
+            if self.variables.get(var_key) is not entry:
+                raise KeyError(f"Dataset changed while reading {var_key}")
             geom = self._grid_geom_cache.get(var_key)
         if geom is not None:
             return geom
         with ds_lock:
+            self._check_frame_entry(var_key, entry)
             lats = np.asarray(da.coords[entry.lat_dim].values, dtype=np.float64)
             lons = np.asarray(da.coords[entry.lon_dim].values, dtype=np.float64)
         lon_split: int | None = None
@@ -2322,8 +2363,14 @@ class DatasetManager:
             np.ascontiguousarray(lons, dtype=np.float64),
         )
         with self._lock:
-            self._grid_geom_cache[var_key] = geom
+            if self.variables.get(var_key) is entry:
+                self._grid_geom_cache[var_key] = geom
         return geom
+
+    def _check_frame_entry(self, key: str, entry: VariableEntry) -> None:
+        with self._lock:
+            if self.variables.get(key) is not entry:
+                raise KeyError(f"Dataset changed while reading {key}")
 
     @staticmethod
     def _resolve_crop_rc(
@@ -2411,15 +2458,12 @@ class DatasetManager:
 
                 orig_h = int(da.sizes[entry.lat_dim])
                 orig_w = int(da.sizes[entry.lon_dim])
-                is_big_grid = (orig_h * orig_w) > 2_000_000
-                eff_stride = req_stride if is_big_grid else 1
+                eff_stride = min(req_stride, max(1, min(orig_w, orig_h) - 1))
 
-                ds_locks = getattr(self, "_ds_locks", None)
-                if ds_locks is None:
-                    ds_locks = self._ds_locks = {}
-                ds_lock = ds_locks.setdefault(entry.ds_index, threading.Lock())
+                ds_lock = self._ds_locks.setdefault(entry.ds_index, threading.Lock())
                 geom_cached = self._grid_geom_cache.get(var_key)
                 nc_src = self._nc_sources.get(entry.ds_index)
+                disk_source = self._ds_sources.get(entry.ds_index, {}).get("playback_source")
 
             if geom_cached is None:
                 geom_cached = self._ensure_grid_geom(var_key, da, entry, ds_lock)
@@ -2440,14 +2484,26 @@ class DatasetManager:
             crop_rc: tuple[int, int, int, int] | None = None
             lat_min, lat_max, lon_min, lon_max = orig_lat_min, orig_lat_max, orig_lon_min, orig_lon_max
             active_crop_meta: list[float] | None = None
-            if is_big_grid and eff_stride == 1 and crop_bbox is not None:
+            if eff_stride == 1 and crop_bbox is not None:
                 resolved = self._resolve_crop_rc(crop_bbox, lats_norm, lons_norm)
                 if resolved is not None:
                     crop_rc, (lat_min, lat_max, lon_min, lon_max) = resolved
                     active_crop_meta = [float(crop_bbox[0]), float(crop_bbox[1]), float(crop_bbox[2]), float(crop_bbox[3])]
+            elif eff_stride > 1:
+                lon_span = orig_lon_max - orig_lon_min
+                closed_world = lon_span >= 359.95
+                periodic_world = lon_span + lon_span / max(1, orig_w - 1) * 1.15 >= 359.5
+                if periodic_world:
+                    period_cols = orig_w - int(closed_world)
+                    eff_stride = next(step for step in range(eff_stride, 0, -1) if period_cols % step == 0)
+                lat_min = float(lats_norm[::eff_stride][-1])
+                lon_max = float(lons_norm[::eff_stride][-1])
 
-            cache_key = (var_key, tuple(sorted(isel_dict.items())), eff_stride, crop_rc)
+            selection = tuple(sorted(isel_dict.items()))
+            cache_key = (id(entry), var_key, selection, eff_stride, crop_rc)
             with self._lock:
+                if self.variables.get(var_key) is not entry:
+                    continue
                 cached = self._frame_cache.get(cache_key)
                 if cached is not None:
                     self._frame_cache.move_to_end(cache_key)
@@ -2462,24 +2518,46 @@ class DatasetManager:
             wait_ev.wait(timeout=30.0)
 
         try:
+            disk_key = None
+            generation = self.playback_disk_cache.generation
+            if disk_source and crop_rc is None and orig_h * orig_w >= 250_000 and entry.time_dim:
+                try:
+                    st = os.stat(disk_source[0])
+                    if (st.st_size, st.st_mtime_ns, st.st_ctime_ns) == disk_source[1:4]:
+                        disk_key = self.playback_disk_cache.key(disk_source, entry.var_name, selection, eff_stride)
+                except OSError:
+                    pass
+            if disk_key:
+                hit = self.playback_disk_cache.get(disk_key)
+                if hit is not None:
+                    payload, cached_meta = hit
+                    meta = {**cached_meta, "label": entry.label}
+                    self._remember_frame(cache_key, entry, payload, meta)
+                    return payload, meta
+
             if entry.is_rgb and entry.channel_dim:
                 with ds_lock:
+                    self._check_frame_entry(var_key, entry)
                     slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim, entry.channel_dim)
                     rgb_arr = np.array(slice_da.values, copy=True)
                 if rgb_arr.dtype != np.uint8:
                     rgb_arr = np.clip(np.nan_to_num(rgb_arr, nan=0.0), 0, 255).astype(np.uint8)
                 if flip_lat:
                     rgb_arr = rgb_arr[::-1, :, :]
-                if lon_split is not None:
-                    rgb_arr = np.concatenate((rgb_arr[:, lon_split:, :], rgb_arr[:, :lon_split, :]), axis=1)
-                elif lon_order is not None:
-                    rgb_arr = rgb_arr[:, lon_order, :]
+                if lon_split is not None or lon_order is not None:
+                    order = lon_order
+                    if order is None:
+                        order = (np.arange(orig_w) + lon_split) % orig_w
+                    if eff_stride > 1:
+                        rgb_arr = rgb_arr[::eff_stride, order[::eff_stride], :]
+                    else:
+                        rgb_arr = rgb_arr[:, order, :]
                 elif flip_lon:
                     rgb_arr = rgb_arr[:, ::-1, :]
                 if crop_rc is not None:
                     r0, r1, c0, c1 = crop_rc
                     rgb_arr = rgb_arr[r0:r1, c0:c1, :]
-                elif eff_stride > 1:
+                elif eff_stride > 1 and lon_split is None and lon_order is None:
                     rgb_arr = rgb_arr[::eff_stride, ::eff_stride, :]
                 if rgb_arr.shape[2] == 3:
                     alpha = np.full((rgb_arr.shape[0], rgb_arr.shape[1], 1), 255, dtype=np.uint8)
@@ -2496,7 +2574,7 @@ class DatasetManager:
             else:
                 use_uint16 = (orig_h * orig_w) > 1_000_000
                 packed: tuple[bytes, str, float, float, int, int] | None = None
-                if (orig_h * orig_w) >= 250_000:
+                if (orig_h * orig_w) >= 250_000 and (nc_src is not None or disk_source):
                     pool = self._get_decode_pool()
                     if pool is not None:
                         grib_loc = self._extract_grib_locator(da, isel_dict, entry.lat_dim, entry.lon_dim)
@@ -2550,11 +2628,9 @@ class DatasetManager:
 
                 if packed is None:
                     with ds_lock:
+                        self._check_frame_entry(var_key, entry)
                         slice_da = da.isel(isel_dict).transpose(entry.lat_dim, entry.lon_dim)
                         data = np.array(slice_da.values, dtype=np.float32, copy=True)
-                    orig_h, orig_w = int(data.shape[0]), int(data.shape[1])
-                    eff_stride = req_stride if (orig_h * orig_w) > 2_000_000 else 1
-                    use_uint16 = (orig_h * orig_w) > 1_000_000
                     packed = pack_frame_fast(
                         data,
                         flip_lat,
@@ -2605,20 +2681,22 @@ class DatasetManager:
                 "timeLabel": time_label,
                 "levelLabel": level_label,
             }
-            item_bytes = len(payload)
-            with self._lock:
-                if item_bytes <= self._frame_cache_max_bytes:
-                    self._frame_cache[cache_key] = (payload, meta)
-                    self._frame_cache_bytes += item_bytes
-                    while self._frame_cache_bytes > self._frame_cache_max_bytes and self._frame_cache:
-                        _, (ev_payload, _) = self._frame_cache.popitem(last=False)
-                        self._frame_cache_bytes -= len(ev_payload)
+            self._remember_frame(cache_key, entry, payload, meta)
+            if disk_key:
+                self.playback_disk_cache.put(disk_key, (payload, meta), generation)
             return payload, meta
         finally:
             if my_ev is not None:
                 with self._lock:
                     self._inflight_frames.pop(cache_key, None)
                 my_ev.set()
+
+    def _remember_frame(self, key: tuple, entry: VariableEntry, payload: bytes, meta: dict[str, Any]) -> None:
+        with self._lock:
+            if self.variables.get(key[1]) is entry and len(payload) <= self._frame_cache_max_bytes:
+                self._frame_cache[key] = (payload, meta)
+                self._frame_cache_bytes += len(payload)
+                self._trim_frame_cache()
 
     def get_global_minmax(
         self,
@@ -2934,14 +3012,12 @@ class GridWebSocketServer:
                         stride,
                         crop,
                     )
-                    meta["reqId"] = req_id
-                    header_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+                    header_bytes = json.dumps({**meta, "reqId": req_id}, separators=(",", ":")).encode("utf-8")
                     pad = (4 - (len(header_bytes) % 4)) % 4
                     if pad:
                         header_bytes += b" " * pad
-                    frame = struct.pack("<I", len(header_bytes)) + header_bytes + payload
                     async with send_lock:
-                        await ws.send(frame)
+                        await ws.send((struct.pack("<I", len(header_bytes)) + header_bytes, payload))
                 except Exception as exc:
                     err = json.dumps({"reqId": req.get("reqId") if isinstance(req, dict) else None, "error": str(exc)})
                     try:
@@ -2952,6 +3028,9 @@ class GridWebSocketServer:
 
             tasks = set()
             async for message in ws:
+                if len(tasks) >= 8:
+                    _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    tasks.intersection_update(pending)
                 t = asyncio.create_task(_handle_msg(message))
                 tasks.add(t)
                 t.add_done_callback(tasks.discard)

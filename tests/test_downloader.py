@@ -159,3 +159,90 @@ def test_grib_creation_empty(tmp_path):
     out = tmp_path / "o.grib"
     FileHandler.GribCreation([], str(out))
     assert out.read_bytes() == b""
+
+
+def _fake_stream_ctx(chunks, status_code=200, headers=None, history=None):
+    class _FakeResp:
+        def __init__(self):
+            self.status_code = status_code
+            self.is_success = 200 <= status_code < 300
+            self.headers = headers or {}
+            self.history = history or []
+
+        def iter_bytes(self, chunk_size=131072):
+            for c in chunks:
+                yield c
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    return _FakeResp()
+
+
+def test_retrieve_to_file_streams_chunks_and_reports_progress(tmp_path):
+    q = queue.Queue()
+    reported = []
+    dest = tmp_path / "chunk.part"
+    with Downloader(["https://example.test/f1"], q, stats_callback=reported.append) as d:
+        with mock.patch.object(d, "stream", return_value=_fake_stream_ctx([b"GRIB", b"1234", b"56"])):
+            ok = d.retrieve_to_file("https://example.test/f1", dest)
+    assert ok is True
+    assert dest.read_bytes() == b"GRIB123456"
+    assert reported == [4, 4, 2]
+    assert q.qsize() == 1
+
+
+def test_retrieve_to_file_cancels_mid_stream_and_cleans_up(tmp_path):
+    import threading
+
+    cancel = threading.Event()
+    dest = tmp_path / "cancelled.part"
+
+    def _chunk_gen():
+        yield b"part1"
+        cancel.set()
+        yield b"part2"
+
+    with Downloader(["https://example.test/f1"], cancel_event=cancel) as d:
+        with mock.patch.object(d, "stream", return_value=_fake_stream_ctx(_chunk_gen())):
+            ok = d.retrieve_to_file("https://example.test/f1", dest)
+    assert ok is False
+    assert not dest.exists()
+
+
+def test_download_to_file_preserves_order_and_decompresses_bz2(tmp_path):
+    import bz2
+
+    payloads = {
+        "https://example.test/0": [b"GRIB_A_"],
+        "https://example.test/1": [bz2.compress(b"GRIB_B_")],
+        "https://example.test/2": [b"GRIB_C"],
+    }
+    out = tmp_path / "merged.grib2"
+    with Downloader(list(payloads.keys())) as d:
+        with mock.patch.object(
+            d,
+            "stream",
+            side_effect=lambda method, url, **kw: _fake_stream_ctx(payloads[url]),
+        ):
+            succeeded, failed = d.download_to_file(out, decompress_bz2=True)
+    assert (succeeded, failed) == (3, 0)
+    assert out.read_bytes() == b"GRIB_A_GRIB_B_GRIB_C"
+
+
+def test_download_to_dir_handles_partial_failure(tmp_path):
+    def _stream_side_effect(method, url, **kw):
+        if url.endswith("/bad"):
+            return _fake_stream_ctx([], status_code=404)
+        return _fake_stream_ctx([b"OK_" + url.rsplit("/", 1)[-1].encode()])
+
+    with Downloader(["https://example.test/a", "https://example.test/bad", "https://example.test/b"]) as d:
+        with mock.patch.object(d, "stream", side_effect=_stream_side_effect):
+            paths = d.download_to_dir(tmp_path / "parts")
+    assert len(paths) == 3
+    assert paths[0].read_bytes() == b"OK_a"
+    assert paths[1] is None
+    assert paths[2].read_bytes() == b"OK_b"

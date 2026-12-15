@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/static/figure_builder.css" />
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="/static/figure_builder.js"></script>
+<script src="/static/wind_glyphs.js"></script>
 <style>
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -1900,6 +1901,7 @@
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
+  const drawWindGlyphs = gl && window.createMetPlotWindGlyphs?.(gl, compileShader);
 
   // ---------------- 4. Multi-Layer State & Shared Frame Cache ----------------
   let layers = [];          // Ordered bottom -> top
@@ -2366,7 +2368,8 @@
   }
 
   function getEffectiveDpr() {
-    return Math.min(window.devicePixelRatio || 1, 2);
+    const cap = playback.playing ? (memoryPressure || playbackProfile.fps <= 24 ? 1 : 1.5) : 2;
+    return Math.min(window.devicePixelRatio || 1, cap);
   }
 
   const playback = {
@@ -2376,23 +2379,77 @@
     rafId: null,
     lastTs: 0,
     lastNotifyTs: 0,
+    lastMirrorTs: 0,
+    position: 0,
+    renderMs: 0,
+    fps: 0,
+    renderScale: 1,
+    slowTicks: 0,
+    fastTicks: 0,
+    overlayTs: 0,
+    overlayPending: false,
+    buffering: false,
+    starting: false,
+    buffered: 0,
   };
 
-  // Shared Byte-Capped LRU Frame Cache: key = `${varKey}|${levelIdx}|${idx}`
-  const MAX_CACHE_ITEMS = 260;
-  const MAX_CACHE_BYTES = 384 * 1024 * 1024;
-  const LARGE_GRID_PIXELS = 2000000;
+  const playbackProfile = window.__METPLOT_PLAYBACK__ || {
+    ramGB: 3, frameMiB: 256, textureMiB: 160, workers: 2, fps: 45, bufferSecs: 1.5,
+  };
+  const MIB = 1024 * 1024;
+  const MIN_LOD_PIXELS = 250000;
+  let memoryPressure = 0;
+  let nextMemoryCheck = 0;
+  let measuredRss = 0;
   const frameCache = new Map();
   const inflightFetches = new Map();
+  const frameQueue = [];
+  let frameGeneration = 0;
+  let activeFetches = 0;
+  let neededFrameKeys = new Set();
   let cacheBytes = 0;
-  let lastFrameBytes = 0;
+  const stats = window.__METPLOT_PLAYBACK_STATS__ ? document.createElement('div') : null;
+  if (stats) {
+    stats.style.cssText = 'position:absolute;right:8px;bottom:35px;z-index:20;pointer-events:none;background:#101827dc;color:white;padding:5px 8px;border-radius:4px;font:11px monospace';
+    document.body.append(stats);
+  }
+
+  function cacheBudget(mib) {
+    return Math.floor(mib * MIB / (window.parent._metplotViewCount || 1)) >> memoryPressure;
+  }
+
+  function fetchLimit() {
+    return Math.max(2, playbackProfile.workers + 1 - memoryPressure);
+  }
+
+  function refreshPlaybackMemory(now) {
+    if (now < nextMemoryCheck) return;
+    nextMemoryCheck = now + 5000;
+    const read = window.parent._metplotReadPlaybackMemory || (() => fetch('/api/plot/playback-memory').then(r => r.json()));
+    read().then(({ rss, pressure }) => {
+      measuredRss = rss;
+      memoryPressure = pressure || 0;
+      evictCacheIfNeeded();
+      trimGpuTexCache();
+    }).catch(() => {});
+  }
+
+  function getPlaybackStats() {
+    return {
+      time: currentT, playing: playback.playing, buffering: playback.buffering,
+      bufferedSteps: playback.buffered, fps: playback.fps, drawMs: playback.renderMs,
+      frameBytes: cacheBytes, textureBytes: gpuTexBytes, rss: measuredRss,
+      renderScale: playback.renderScale,
+    };
+  }
 
   function evictCacheIfNeeded() {
-    while (frameCache.size > 4 && (cacheBytes > MAX_CACHE_BYTES || frameCache.size > MAX_CACHE_ITEMS)) {
-      const oldestKey = frameCache.keys().next().value;
-      const oldest = frameCache.get(oldestKey);
-      frameCache.delete(oldestKey);
-      if (oldest && oldest.arr) cacheBytes -= oldest.arr.byteLength;
+    const budget = cacheBudget(playbackProfile.frameMiB);
+    for (const [key, entry] of frameCache) {
+      if (cacheBytes <= budget && frameCache.size <= 520) break;
+      if (neededFrameKeys.has(key)) continue;
+      frameCache.delete(key);
+      cacheBytes -= entry.arr.byteLength;
     }
   }
 
@@ -2459,11 +2516,11 @@
   }
   ensureGridWs();
 
-  function computeDesiredStride(meta) {
-    if (!meta) return 1;
+  function computeDesiredStride(meta, windSpacing = 0) {
+    if (!meta || meta.isRgb) return 1;
     const origW = Number(meta.origWidth || meta.width || 0);
     const origH = Number(meta.origHeight || meta.height || 0);
-    if (origW * origH <= LARGE_GRID_PIXELS) return 1;
+    if (origW * origH < MIN_LOD_PIXELS) return 1;
 
     const size = map.getSize();
     const cssW = Math.max(200, size.x || canvas.clientWidth || 1000);
@@ -2477,20 +2534,21 @@
       const br = map.containerPointToLatLng([size.x, size.y]);
       visLon = Math.min(360.0, Math.max(1.0, Math.abs(br.lng - tl.lng)));
     } else {
-      visLon = Math.min(360.0, Math.max(10.0, 180.0 / Math.max(0.25, projState.scale)));
+      visLon = Math.min(360.0, Math.max(10.0, 180.0 * Math.max(1, size.x / Math.max(1, size.y)) / Math.max(0.25, projState.scale)));
     }
     const visibleCells = (Math.min(visLon, dataLonSpan) / dataLonSpan) * origW;
-    const cellsPerPx = visibleCells / cssW;
-    if (cellsPerPx >= 2.4) return 3;
-    if (cellsPerPx >= 1.35) return 2;
-    return 1;
+    const cellsPerPixel = playbackProfile.fps <= 24 ? 0.5 : playbackProfile.fps >= 60 ? 1 : 0.65;
+    const stride = windSpacing
+      ? visibleCells * Math.max(16, windSpacing) / (cssW * 5)
+      : visibleCells / (cssW * cellsPerPixel);
+    return Math.max(1, Math.min(4, Math.floor(stride)));
   }
 
   function computeDesiredCrop(meta, stride) {
     if (!meta || stride !== 1 || projState.mode !== 'mercator') return null;
     const origW = Number(meta.origWidth || meta.width || 0);
     const origH = Number(meta.origHeight || meta.height || 0);
-    if (origW * origH <= LARGE_GRID_PIXELS) return null;
+    if (origW * origH < MIN_LOD_PIXELS) return null;
 
     const oLatMin = meta.origLatMin !== undefined ? Number(meta.origLatMin) : Number(meta.latMin);
     const oLatMax = meta.origLatMax !== undefined ? Number(meta.origLatMax) : Number(meta.latMax);
@@ -2536,15 +2594,18 @@
     return `c${crop[0]},${crop[1]},${crop[2]},${crop[3]}`;
   }
 
-  function computeDesiredLod(meta) {
-    const stride = computeDesiredStride(meta);
-    const crop = computeDesiredCrop(meta, stride);
-    return { stride, crop };
+  function computeDesiredLod(layer, moving = playback.playing, native = false) {
+    if (native) return { stride: 1, crop: null };
+    const crop = computeDesiredCrop(layer.meta, 1);
+    if (crop || !moving) return { stride: 1, crop };
+    const glyphSpacing = layer.type === 'wind' && !String(layer.vectorStyle).includes('streamlines')
+      ? Number(layer.spacing || 36) : 0;
+    return { stride: computeDesiredStride(layer.meta, glyphSpacing), crop: null };
   }
 
   function findCachedGlobalFallback(varKey, levelIdx, dimIndices, idx) {
-    for (const s of [3, 2, 1]) {
-      const fk = frameKey(varKey, levelIdx, dimIndices, idx, s, null);
+    for (const s of [1, 2, 3, 4]) {
+      const fk = frameKey(varKey, levelIdx, idx, dimIndices, s, null);
       if (frameCache.has(fk)) return frameCache.get(fk);
     }
     return null;
@@ -2564,8 +2625,7 @@
         || (vW < layer.meta.lonMin - 0.5) || (vE > layer.meta.lonMax + 0.5);
       if (!clipped) continue;
 
-      const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-      const a = Math.min(idxA, lMax);
+      const a = resolveLayerTimeIdx(layer, idxA);
       if (layer.type === 'scalar' && layer.varKey) {
         const fb = findCachedGlobalFallback(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a);
         if (fb) {
@@ -2573,17 +2633,13 @@
           layer.gridB = fb.arr;
           layer.blend = 0.0;
           layer.meta = fb.meta;
+          layer.metaB = fb.meta;
           uploadLayerTex(layer, 'A', fb);
         }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
         const fbU = findCachedGlobalFallback(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a);
         const fbV = findCachedGlobalFallback(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a);
-        if (fbU && fbV && fbU.meta.stride === fbV.meta.stride) {
-          layer.uA = fbU.arr; layer.uB = fbU.arr;
-          layer.vA = fbV.arr; layer.vB = fbV.arr;
-          layer.blend = 0.0;
-          layer.meta = fbU.meta;
-        }
+        if (fbU && fbV) setWindFrames(layer, fbU, fbV, fbU, fbV, 0);
       }
     }
   }
@@ -2595,11 +2651,10 @@
     for (const layer of layers) {
       if (!layer.visible || !layer.meta) continue;
       const origPx = Number(layer.meta.origWidth || layer.meta.width || 0) * Number(layer.meta.origHeight || layer.meta.height || 0);
-      if (origPx <= LARGE_GRID_PIXELS) continue;
-      const want = computeDesiredLod(layer.meta);
-      const curStride = Number(layer.meta.stride || 1);
+      if (origPx < MIN_LOD_PIXELS) continue;
+      const want = computeDesiredLod(layer);
       const curCropTag = cropTag(layer.meta.crop);
-      if (want.stride !== curStride || cropTag(want.crop) !== curCropTag) {
+      if (want.stride !== (layer.requestedStride || layer.meta.stride || 1) || cropTag(want.crop) !== curCropTag) {
         needsRefresh = true;
         break;
       }
@@ -2608,23 +2663,30 @@
     if (_lodRefreshTimer) clearTimeout(_lodRefreshTimer);
     _lodRefreshTimer = setTimeout(() => {
       _lodRefreshTimer = null;
-      lastPrefetchedIdx = -1;
-      if (!playback.playing) {
+      if (!playback.playing && !exportingFrames && !panelGridActive) {
         loadAllLayersAtTime(currentT, false).catch(() => {});
       }
     }, 160);
   }
 
-  function frameKey(varKey, levelIdx, dimIndices, idx, stride = 1, crop = null) {
-    const dk = dimIndices && Object.keys(dimIndices).length ? JSON.stringify(dimIndices) : '';
+  function frameKey(varKey, levelIdx, idx, dimIndices, stride = 1, crop = null) {
+    const dk = dimIndices ? JSON.stringify(dimIndices, Object.keys(dimIndices).sort()) : '';
     const s = Math.max(1, Number(stride || 1));
-    return `${varKey}|${levelIdx}|${dk}|${idx}|s${s}|${cropTag(crop)}`;
+    return `${frameGeneration}|${varKey}|${levelIdx}|${dk}|${idx}|s${s}|${cropTag(crop)}`;
+  }
+
+  function pumpFrameQueue() {
+    while (activeFetches < fetchLimit() && frameQueue.length) {
+      const job = frameQueue.shift();
+      activeFetches++;
+      job.start();
+    }
   }
 
   function fetchFrameCached(varKey, levelIdx, idx, dimIndices = null, stride = 1, crop = null) {
     const reqStride = Math.max(1, Number(stride || 1));
     const reqCrop = (reqStride === 1 && Array.isArray(crop) && crop.length === 4) ? crop : null;
-    const k = frameKey(varKey, levelIdx, dimIndices, idx, reqStride, reqCrop);
+    const k = frameKey(varKey, levelIdx, idx, dimIndices, reqStride, reqCrop);
     if (frameCache.has(k)) {
       const hit = frameCache.get(k);
       frameCache.delete(k);
@@ -2633,7 +2695,8 @@
     }
     if (inflightFetches.has(k)) return inflightFetches.get(k);
 
-    const prom = (async () => {
+    const generation = frameGeneration;
+    const read = async () => {
       const ws = await ensureGridWs();
       let arr, isU16, meta;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -2661,17 +2724,27 @@
           : (isU16 === 1 ? new Uint16Array(buf) : new Float32Array(buf));
       }
 
-      lastFrameBytes = arr.byteLength;
       const entry = { key: k, idx, arr, isU16, meta };
-      if (!frameCache.has(k)) {
+      if (generation === frameGeneration && !frameCache.has(k)) {
         frameCache.set(k, entry);
         cacheBytes += arr.byteLength;
         evictCacheIfNeeded();
       }
       return entry;
-    })().finally(() => inflightFetches.delete(k));
+    };
 
+    const prom = new Promise((resolve, reject) => {
+      frameQueue.push({
+        key: k,
+        cancel: () => reject(new DOMException('Frame no longer requested', 'AbortError')),
+        start: () => read().then(resolve, reject).finally(() => {
+          activeFetches--;
+          pumpFrameQueue();
+        }),
+      });
+    }).finally(() => inflightFetches.delete(k));
     inflightFetches.set(k, prom);
+    pumpFrameQueue();
     return prom;
   }
 
@@ -2706,17 +2779,19 @@
   }
 
   // Bounded GPU Texture LRU Ring: eliminates repeated texSubImage2D uploads during cached playback
-  const MAX_GPU_TEX_BYTES = 192 * 1024 * 1024;
-  const MAX_GPU_TEX_ITEMS = 128;
   const gpuTexCache = new Map(); // entry.key -> { tex, bytes, spec, isU16, qRange }
   let gpuTexBytes = 0;
 
   function _collectPinnedGpuKeys() {
     const pinned = new Set();
     for (const l of layers) {
+      if (!l.visible || !l.hasData) continue;
       if (l.uploadedKeyA) pinned.add(l.uploadedKeyA);
-      if (l.uploadedKeyB) pinned.add(l.uploadedKeyB);
-      if (l.uploadedKeyC) pinned.add(l.uploadedKeyC);
+      if (l.blend > 0.0005 && l.uploadedKeyB) pinned.add(l.uploadedKeyB);
+      if (usesGpuWind(l)) {
+        if (l.windA) for (const frame of l.windA) pinned.add(frame.key);
+        if (l.blend > 0.0005 && l.windB) for (const frame of l.windB) pinned.add(frame.key);
+      }
     }
     return pinned;
   }
@@ -2731,6 +2806,25 @@
     gpuTexBytes = 0;
   }
 
+  function trimGpuTexCache(needBytes = 0, spec = null) {
+    const budget = cacheBudget(playbackProfile.textureMiB);
+    if (gpuTexBytes + needBytes <= budget && gpuTexCache.size < 128) return null;
+    const pinned = _collectPinnedGpuKeys();
+    let recycledTex = null;
+    for (const [key, item] of gpuTexCache) {
+      if (gpuTexBytes + needBytes <= budget && gpuTexCache.size < 128) break;
+      if (pinned.has(key)) continue;
+      gpuTexCache.delete(key);
+      gpuTexBytes -= item.bytes;
+      if (!recycledTex && item.spec === spec) {
+        recycledTex = item.tex;
+      } else {
+        gl.deleteTexture(item.tex);
+      }
+    }
+    return recycledTex;
+  }
+
   function _acquireGpuTex(entry, unit) {
     if (gpuTexCache.has(entry.key)) {
       const hit = gpuTexCache.get(entry.key);
@@ -2738,29 +2832,12 @@
       gpuTexCache.set(entry.key, hit);
       return hit;
     }
-
     const w = entry.meta.width;
     const h = entry.meta.height;
-    const texKind = entry.isU16 === 2 ? 2 : (entry.isU16 ? 1 : 0);
+    const texKind = entry.isU16;
     const spec = `${w}x${h}:${texKind}`;
     const needBytes = entry.arr.byteLength;
-    let recycledTex = null;
-
-    if (gpuTexBytes + needBytes > MAX_GPU_TEX_BYTES || gpuTexCache.size >= MAX_GPU_TEX_ITEMS) {
-      const pinned = _collectPinnedGpuKeys();
-      for (const [oldKey, oldItem] of [...gpuTexCache.entries()]) {
-        if (gpuTexBytes + needBytes <= MAX_GPU_TEX_BYTES && gpuTexCache.size < MAX_GPU_TEX_ITEMS) break;
-        if (pinned.has(oldKey)) continue;
-        gpuTexCache.delete(oldKey);
-        gpuTexBytes -= oldItem.bytes;
-        if (!recycledTex && oldItem.spec === spec) {
-          recycledTex = oldItem.tex;
-        } else {
-          gl.deleteTexture(oldItem.tex);
-        }
-      }
-    }
-
+    const recycledTex = trimGpuTexCache(needBytes, spec);
     const tex = recycledTex || makeDataTex();
     gl.activeTexture(unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -2803,9 +2880,9 @@
 
   function uploadLayerTex(layer, slot, entry) {
     if (!gl || !entry) return;
-    if (layer[`uploadedKey${slot}`] === entry.key && layer[`tex${slot}`]) return;
+    if (layer[`uploadedKey${slot}`] === entry.key && gpuTexCache.get(entry.key)?.tex === layer[`tex${slot}`]) return;
 
-    const unit = slot === 'A' ? gl.TEXTURE0 : (slot === 'B' ? gl.TEXTURE2 : gl.TEXTURE3);
+    const unit = slot === 'A' ? gl.TEXTURE0 : gl.TEXTURE2;
     const item = _acquireGpuTex(entry, unit);
     layer[`tex${slot}`] = item.tex;
     layer[`uploadedKey${slot}`] = entry.key;
@@ -2931,12 +3008,15 @@
         }
         titleText = names.join('  +  ');
       }
-      document.getElementById('hud-var-title').textContent = titleText;
+      const title = document.getElementById('hud-var-title');
+      if (title.textContent !== titleText) title.textContent = titleText;
 
       const subParts = [];
       if (customSubText) subParts.push(customSubText);
       if (currentTimeLabel) subParts.push(currentTimeLabel);
-      document.getElementById('hud-time-sub').textContent = subParts.join('  •  ');
+      const subtitle = document.getElementById('hud-time-sub');
+      const subText = subParts.join('  •  ');
+      if (subtitle.textContent !== subText) subtitle.textContent = subText;
     }
     drawColorbar();
   }
@@ -2951,8 +3031,10 @@
     const dpr = getEffectiveDpr();
     const pw = Math.max(1, Math.round(size.x * dpr));
     const ph = Math.max(1, Math.round(size.y * dpr));
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw; canvas.height = ph;
+    const scale = playback.playing && !exportingFrames ? playback.renderScale : 1;
+    const renderW = Math.max(1, Math.round(pw * scale)), renderH = Math.max(1, Math.round(ph * scale));
+    if (canvas.width !== renderW || canvas.height !== renderH) {
+      canvas.width = renderW; canvas.height = renderH;
       canvas.style.width = size.x + 'px'; canvas.style.height = size.y + 'px';
     }
     if (overlayCanvas.width !== pw || overlayCanvas.height !== ph) {
@@ -3012,31 +3094,31 @@
     const y1 = Math.min(meta.height - 1, y0 + 1);
     const ty = fy - y0;
 
-    function bilerp(arr, m) {
-      const isU16 = arr instanceof Uint16Array;
-      const readAt = (i) => {
-        const raw = arr[i];
-        if (isU16) {
-          if (raw >= 65535) return null;
-          return m.frameMin + (raw / 65534.0) * (m.frameMax - m.frameMin);
-        }
-        return raw < -1e20 ? null : raw;
-      };
-      const v00 = readAt(y0 * m.width + x0);
-      const v10 = readAt(y0 * m.width + x1);
-      const v01 = readAt(y1 * m.width + x0);
-      const v11 = readAt(y1 * m.width + x1);
-      if (v00 === null || v10 === null || v01 === null || v11 === null) return null;
-      return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
-    }
-
-    const valA = bilerp(gridA, meta);
+    const row0 = y0 * meta.width, row1 = y1 * meta.width;
+    const valA = interpolateCells(gridA, meta, row0 + x0, row0 + x1, row1 + x0, row1 + x1, tx, ty);
     if (valA === null) return null;
     if (blend > 0.0005 && gridB) {
-      const valB = bilerp(gridB, metaB || meta);
+      const valB = interpolateCells(gridB, metaB || meta, row0 + x0, row0 + x1, row1 + x0, row1 + x1, tx, ty);
       if (valB !== null) return valA + (valB - valA) * blend;
     }
     return valA;
+  }
+
+  function interpolateCells(arr, meta, i00, i10, i01, i11, tx, ty) {
+    const a = arr[i00], b = arr[i10], c = arr[i01], d = arr[i11];
+    const packed = arr instanceof Uint16Array;
+    if (packed ? Math.max(a, b, c, d) >= 65535 : Math.min(a, b, c, d) < -1e20) return null;
+    const value = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+    return packed ? meta.frameMin + (value / 65534) * (meta.frameMax - meta.frameMin) : value;
+  }
+
+  function sampleScalarLayer(layer, lat, lon) {
+    return sampleLayerCPU(layer.gridA, layer.gridB, layer.blend, layer.meta, lat, lon, layer.metaB);
+  }
+
+  function sampleWindComponent(layer, index, lat, lon) {
+    const a = layer.windA[index], b = layer.windB[index];
+    return sampleLayerCPU(a.arr, b.arr, layer.blend, a.meta, lat, lon, b.meta);
   }
 
   // ---------------- 6. Wind Vector & Map Label 2D Overlay Renderer ----------------
@@ -3202,10 +3284,39 @@
     if (getActiveTrajectories().length > 0) return true;
     for (const layer of layers) {
       if (!layer.visible || !layer.hasData) continue;
-      if (layer.type === 'wind') return true;
+      if (layer.type === 'wind' && !usesGpuWind(layer)) return true;
       if (layer.type === 'scalar' && (layer.showContourLabels || layer.showHL)) return true;
     }
     return false;
+  }
+
+  function usesGpuWind(layer) {
+    return Boolean(drawWindGlyphs && renderQuality.blendMode === 'normal' && layer.type === 'wind' &&
+      layer.windA && !String(layer.vectorStyle).includes('streamlines'));
+  }
+
+  let sampleView = '';
+  const samplePositions = new Map();
+  const hlValues = new Float32Array(36 * 24);
+
+  function overlaySamplePositions(W, H, startX, startY, stepX, stepY, endX = W, endY = H) {
+    const center = map.getCenter();
+    const view = projState.mode === 'mercator'
+      ? `${W}|${H}|${center.lat}|${center.lng}|${map.getZoom()}`
+      : `${W}|${H}|${projState.mode}|${projState.centerLat}|${projState.centerLon}|${projState.scale}|${projState.panX}|${projState.panY}|${_polarRhoMax()}`;
+    if (view !== sampleView) {
+      samplePositions.clear();
+      sampleView = view;
+    }
+    const key = `${startX}|${startY}|${stepX}|${stepY}|${endX}|${endY}`;
+    if (samplePositions.has(key)) return samplePositions.get(key);
+    if (samplePositions.size >= 12) samplePositions.clear();
+    const points = [];
+    for (let y = startY; y < endY; y += stepY) {
+      for (let x = startX; x < endX; x += stepX) points.push([x, y, unprojectXY(x, y, W, H)]);
+    }
+    samplePositions.set(key, points);
+    return points;
   }
 
   function _drawStaticOverlayContent(ctx, W, H, isExportTarget) {
@@ -3393,7 +3504,7 @@
       }
       // 1. Draw all visible Wind Vector layers
     for (const layer of layers) {
-      if (layer.type !== 'wind' || !layer.visible || !layer.hasData) continue;
+      if (layer.type !== 'wind' || !layer.visible || !layer.windA || (!targetCtx && usesGpuWind(layer))) continue;
       const spacing = Math.max(16, Number(layer.spacing || 36));
       const vScale = Number(layer.vectorScale || 1.0);
       const uScale = Number(layer.scale || 1.0);
@@ -3410,35 +3521,37 @@
       ctx.globalAlpha = Number(layer.opacity ?? 0.9);
 
       if (style === 'streamlines') {
-        ensureStreamlineLoop();
-        drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor);
+        if (!targetCtx) ensureStreamlineLoop();
+        drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor, Boolean(targetCtx));
+        ctx.restore();
+        continue;
+      }
+      if (style === 'static_streamlines') {
+        drawStaticStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor);
         ctx.restore();
         continue;
       }
 
-      for (let py = spacing * 0.5; py < H; py += spacing) {
-        for (let px = spacing * 0.5; px < W; px += spacing) {
-          const ll = unprojectXY(px, py, W, H);
-          if (!ll) continue;
-          const uRaw = sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll[0], ll[1]);
-          if (uRaw === null) continue;
-          const vRaw = sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll[0], ll[1]);
-          if (vRaw === null) continue;
+      for (const [px, py, ll] of overlaySamplePositions(W, H, spacing * 0.5, spacing * 0.5, spacing, spacing)) {
+        if (!ll) continue;
+        const uRaw = sampleWindComponent(layer, 0, ll[0], ll[1]);
+        if (uRaw === null) continue;
+        const vRaw = sampleWindComponent(layer, 1, ll[0], ll[1]);
+        if (vRaw === null) continue;
 
-          const u = uRaw * uScale;
-          const v = vRaw * uScale;
-          const spd = Math.hypot(u, v);
-          const col = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
-          const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);
+        const u = uRaw * uScale;
+        const v = vRaw * uScale;
+        const spd = Math.hypot(u, v);
+        const col = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
+        const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);
 
-          if (style === 'barbs') {
-            // Convert raw m/s to knots if user left scale=1, otherwise use scaled value
-            const spdKt = (uScale === 1.0 && (layer.displayUnit === 'm/s' || !layer.displayUnit))
-              ? spd * 1.94384 : spd;
-            drawWindBarb(ctx, px, py, pu, pv, spdKt, vScale, col, ll[0] < 0);
-          } else {
-            drawArrow(ctx, px, py, pu, pv, spd, vScale, col);
-          }
+        if (style === 'barbs') {
+          // Convert raw m/s to knots if user left scale=1, otherwise use scaled value
+          const spdKt = (uScale === 1.0 && (layer.displayUnit === 'm/s' || !layer.displayUnit))
+            ? spd * 1.94384 : spd;
+          drawWindBarb(ctx, px, py, pu, pv, spdKt, vScale, col, ll[0] < 0);
+        } else {
+          drawArrow(ctx, px, py, pu, pv, spd, vScale, col);
         }
       }
       ctx.restore();
@@ -3854,31 +3967,28 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    for (let py = gridStep; py < H - gridStep; py += gridStep) {
-      for (let px = gridStep; px < W - gridStep; px += gridStep) {
-        const ll = unprojectXY(px, py, W, H);
-        if (!ll) continue;
-        const r0 = sampleLayerCPU(layer.gridA, layer.gridB, layer.blend || 0, layer.meta, ll[0], ll[1]);
-        if (r0 === null) continue;
-        const v0 = r0 * sc + off;
-        if (v0 < vmin || v0 > vmax) continue;
-        const nearestLvl = Math.round((v0 - vmin) / step) * step + vmin;
-        if (Math.abs(v0 - nearestLvl) > step * 0.14) continue;
+    for (const [px, py, ll] of overlaySamplePositions(W, H, gridStep, gridStep, gridStep, gridStep, W - gridStep, H - gridStep)) {
+      if (!ll) continue;
+      const r0 = sampleScalarLayer(layer, ll[0], ll[1]);
+      if (r0 === null) continue;
+      const v0 = r0 * sc + off;
+      if (v0 < vmin || v0 > vmax) continue;
+      const nearestLvl = Math.round((v0 - vmin) / step) * step + vmin;
+      if (Math.abs(v0 - nearestLvl) > step * 0.14) continue;
 
-        let tooClose = false;
-        for (const [qx, qy] of placed) {
-          if ((px - qx) * (px - qx) + (py - qy) * (py - qy) < minDist2) { tooClose = true; break; }
-        }
-        if (tooClose) continue;
-        placed.push([px, py]);
-
-        const txt = Math.abs(step) >= 1 ? String(Math.round(nearestLvl)) : nearestLvl.toFixed(1);
-        const tw = ctx.measureText(txt).width + 8;
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-        ctx.beginPath(); ctx.roundRect(px - tw / 2, py - 8, tw, 16, 4); ctx.fill();
-        ctx.fillStyle = (layer.lineColorName === 'Dark') ? '#f8fafc' : '#fde047';
-        ctx.fillText(txt, px, py + 0.5);
+      let tooClose = false;
+      for (const [qx, qy] of placed) {
+        if ((px - qx) * (px - qx) + (py - qy) * (py - qy) < minDist2) { tooClose = true; break; }
       }
+      if (tooClose) continue;
+      placed.push([px, py]);
+
+      const txt = Math.abs(step) >= 1 ? String(Math.round(nearestLvl)) : nearestLvl.toFixed(1);
+      const tw = ctx.measureText(txt).width + 8;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.beginPath(); ctx.roundRect(px - tw / 2, py - 8, tw, 16, 4); ctx.fill();
+      ctx.fillStyle = (layer.lineColorName === 'Dark') ? '#f8fafc' : '#fde047';
+      ctx.fillText(txt, px, py + 0.5);
     }
     ctx.restore();
   }
@@ -3886,19 +3996,12 @@
   function drawHLCenters(ctx, layer, W, H) {
     const sc = Number(layer.scale ?? 1.0), off = Number(layer.offset ?? 0.0);
     const nx = 36, ny = 24;
-    const vals = new Float32Array(nx * ny);
-    const pxs = new Float32Array(nx * ny);
-    const pys = new Float32Array(nx * ny);
-    for (let j = 0; j < ny; j++) {
-      const py = ((j + 0.5) / ny) * H;
-      for (let i = 0; i < nx; i++) {
-        const px = ((i + 0.5) / nx) * W;
-        const ll = unprojectXY(px, py, W, H);
-        const r = ll ? sampleLayerCPU(layer.gridA, layer.gridB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
-        vals[j * nx + i] = (r === null) ? NaN : (r * sc + off);
-        pxs[j * nx + i] = px;
-        pys[j * nx + i] = py;
-      }
+    const vals = hlValues;
+    const points = overlaySamplePositions(W, H, W / (2 * nx), H / (2 * ny), W / nx, H / ny);
+    for (let i = 0; i < points.length; i++) {
+      const ll = points[i][2];
+      const raw = ll ? sampleScalarLayer(layer, ll[0], ll[1]) : null;
+      vals[i] = raw === null ? NaN : raw * sc + off;
     }
     const centers = [];
     for (let j = 2; j < ny - 2; j++) {
@@ -3917,7 +4020,8 @@
           if (!isMax && !isMin) break;
         }
         if (isMax || isMin) {
-          centers.push({ kind: isMax ? 'H' : 'L', val: v, x: pxs[j * nx + i], y: pys[j * nx + i] });
+          const [x, y] = points[j * nx + i];
+          centers.push({ kind: isMax ? 'H' : 'L', val: v, x, y });
         }
       }
     }
@@ -3950,73 +4054,471 @@
     ctx.restore();
   }
 
-  let streamParticles = [];
   let streamRafId = null;
+  let streamLastTs = 0;
+  let streamFrameDt = 1 / 60;
 
   function ensureStreamlineLoop() {
-    if (streamRafId) return;
-    const tick = () => {
-      const hasStream = !panelGridActive && layers.some(l => l.type === 'wind' && l.visible && l.hasData && l.vectorStyle === 'streamlines');
+    if (streamRafId || playback.playing || panelGridActive) return;
+    streamLastTs = performance.now();
+    const tick = (now) => {
+      const hasStream = !playback.playing && !panelGridActive && layers.some(
+        l => l.type === 'wind' && l.visible && l.hasData && l.vectorStyle === 'streamlines'
+      );
       if (!hasStream) {
         streamRafId = null;
+        streamLastTs = 0;
         return;
       }
-      renderOverlay();
+      if (now - streamLastTs >= 1000 / 30 - 1) {
+        advanceStreamlines(now);
+        renderOverlay();
+      }
       streamRafId = requestAnimationFrame(tick);
     };
     streamRafId = requestAnimationFrame(tick);
   }
 
-  function drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor) {
-    const count = 420;
+  function advanceStreamlines(now) {
+    streamFrameDt = Math.min(0.05, Math.max(0.004, (now - (streamLastTs || now)) / 1000 || 1 / 30));
+    streamLastTs = now;
+  }
+
+  function _streamViewKey(W, H) {
+    if (projState.mode === 'mercator') {
+      const c = map.getCenter();
+      return `m|${W}x${H}|${map.getZoom().toFixed(2)}|${c.lat.toFixed(3)}|${c.lng.toFixed(3)}`;
+    }
+    return `${projState.mode}|${W}x${H}|${projState.centerLon.toFixed(2)}|${projState.centerLat.toFixed(2)}|${projState.scale.toFixed(3)}|${(projState.panX || 0).toFixed(3)}|${(projState.panY || 0).toFixed(3)}`;
+  }
+
+  function _sampleWindScreen(layer, px, py, W, H, uScale) {
+    const ll = unprojectXY(px, py, W, H);
+    if (!ll) return null;
+    const uRaw = sampleWindComponent(layer, 0, ll[0], ll[1]);
+    if (uRaw === null) return null;
+    const vRaw = sampleWindComponent(layer, 1, ll[0], ll[1]);
+    if (vRaw === null) return null;
+    const spdRaw = Math.hypot(uRaw, vRaw);
+    const u = uRaw * uScale;
+    const v = vRaw * uScale;
+    const spd = spdRaw * uScale;
+    const [pu, pv] = projectWindUV(uRaw, vRaw, ll[0], ll[1]);
+    const pLen = Math.hypot(pu, pv);
+    if (pLen < 1e-6) return { dx: 0, dy: 0, spd, spdRaw };
+    return { dx: pu / pLen, dy: -pv / pLen, spd, spdRaw };
+  }
+
+  function _rk2WindStep(layer, x, y, W, H, uScale, distFn, dirSign = 1) {
+    const w1 = _sampleWindScreen(layer, x, y, W, H, uScale);
+    if (!w1 || w1.spdRaw < 0.12) return null;
+    const ds = distFn(w1.spdRaw);
+    if (ds <= 0.05) return null;
+    const dx1 = w1.dx * dirSign;
+    const dy1 = w1.dy * dirSign;
+    const mx = x + dx1 * (ds * 0.5);
+    const my = y + dy1 * (ds * 0.5);
+    const w2 = _sampleWindScreen(layer, mx, my, W, H, uScale);
+    const dx = (w2 && w2.spdRaw >= 0.08) ? (w2.dx * dirSign) : dx1;
+    const dy = (w2 && w2.spdRaw >= 0.08) ? (w2.dy * dirSign) : dy1;
+    return {
+      nx: x + dx * ds,
+      ny: y + dy * ds,
+      dx: dx * dirSign,
+      dy: dy * dirSign,
+      spd: w1.spd,
+      spdRaw: w1.spdRaw,
+      ds,
+    };
+  }
+
+  function _drawStreamArrowhead(ctx, x, y, dx, dy, size, fillColor, haloColor) {
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) return;
+    const ux = dx / len;
+    const uy = dy / len;
+    const px = -uy;
+    const py = ux;
+    const tipX = x + ux * (size * 0.35);
+    const tipY = y + uy * (size * 0.35);
+    const backX = tipX - ux * size;
+    const backY = tipY - uy * size;
+    const notchX = tipX - ux * (size * 0.7);
+    const notchY = tipY - uy * (size * 0.7);
+    const hw = size * 0.48;
+
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(backX + px * hw, backY + py * hw);
+    ctx.lineTo(notchX, notchY);
+    ctx.lineTo(backX - px * hw, backY - py * hw);
+    ctx.closePath();
+    if (haloColor) {
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = Math.max(1.2, size * 0.18);
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+    ctx.fillStyle = fillColor;
+    ctx.fill();
+  }
+
+  function drawStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor, isExport = false) {
     const disc = _getDiscGeometry(W, H);
+    const spacing = Math.max(18, Number(layer.spacing || 36));
+    const vScale = Math.max(0.4, Number(layer.vectorScale ?? 1.0));
+    const speedMul = Math.max(0.15, Number(layer.streamSpeed ?? 1.0));
+    const showArrows = Boolean(layer.streamArrows);
+    const area = disc.isDisc ? (Math.PI * disc.rimR * disc.rimR) : (W * H);
+    const count = Math.max(140, Math.min(1150, Math.round((area / (spacing * spacing)) * 0.72)));
+    const MAX_TRAIL = 22;
+    const viewKey = _streamViewKey(W, H);
+
+    const inBounds = (x, y) => {
+      if (x < -4 || x > W + 4 || y < -4 || y > H + 4) return false;
+      if (disc.isDisc && Math.hypot(x - disc.cx, y - disc.cy) > disc.rimR) return false;
+      return true;
+    };
+
     const spawnPt = () => {
       if (disc.isDisc) {
         const ang = Math.random() * Math.PI * 2;
-        const rad = Math.sqrt(Math.random()) * disc.rimR;
+        const rad = Math.sqrt(Math.random()) * disc.rimR * 0.98;
         return [disc.cx + Math.cos(ang) * rad, disc.cy + Math.sin(ang) * rad];
       }
       return [Math.random() * W, Math.random() * H];
     };
-    if (streamParticles.length !== count) {
-      streamParticles = Array.from({ length: count }, () => {
-        const [sx, sy] = spawnPt();
-        return { x: sx, y: sy, age: Math.floor(Math.random() * 45) };
-      });
-    }
-    const speedFactor = 0.22 * Number(layer.vectorScale ?? 1.0);
-    ctx.lineWidth = 1.6;
-    ctx.lineCap = 'round';
-    for (const p of streamParticles) {
-      const ll = unprojectXY(p.x, p.y, W, H);
-      const uRaw = ll ? sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
-      const vRaw = ll ? sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, ll[0], ll[1]) : null;
-      if (uRaw === null || vRaw === null || p.age > 48 || p.x < 0 || p.x > W || p.y < 0 || p.y > H) {
+
+    const makeParticle = (sx, sy, staggerAge) => {
+      const maxAge = 2.6 + Math.random() * 1.8;
+      return {
+        x: sx,
+        y: sy,
+        age: staggerAge ? (Math.random() * maxAge * 0.85) : 0,
+        maxAge,
+        trail: [{ x: sx, y: sy }],
+        accDist: 0,
+        spd: 0,
+        dx: 1,
+        dy: 0,
+      };
+    };
+
+    const pxPerSec = (spdRaw) => {
+      if (spdRaw < 0.12) return 0;
+      return (12 + Math.pow(Math.min(spdRaw, 65), 0.88) * 2.4) * speedMul;
+    };
+
+    const stepParticle = (p, dtSec) => {
+      const step = _rk2WindStep(layer, p.x, p.y, W, H, uScale, (s) => pxPerSec(s) * dtSec, 1);
+      if (!step || !inBounds(step.nx, step.ny) || p.age >= p.maxAge) {
         const [sx, sy] = spawnPt();
         p.x = sx;
         p.y = sy;
         p.age = 0;
-        continue;
+        p.maxAge = 2.6 + Math.random() * 1.8;
+        p.trail = [{ x: sx, y: sy }];
+        p.accDist = 0;
+        p.spd = 0;
+        return false;
       }
-      const u = uRaw * uScale, v = vRaw * uScale;
-      const spd = Math.hypot(u, v);
-      const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);
-      const nx = p.x + pu * speedFactor;
-      const ny = p.y - pv * speedFactor;
-      ctx.strokeStyle = (colorMode === 'speed') ? speedToColor(spd) : fixedColor;
-      ctx.beginPath();
-      ctx.moveTo(p.x, p.y);
-      ctx.lineTo(nx, ny);
-      ctx.stroke();
-      p.x = nx;
-      p.y = ny;
-      p.age++;
+      p.x = step.nx;
+      p.y = step.ny;
+      p.dx = step.dx;
+      p.dy = step.dy;
+      p.spd = step.spd;
+      p.age += dtSec;
+      p.accDist += step.ds;
+      if (p.accDist >= 2.6 || p.trail.length < 2) {
+        p.trail.push({ x: p.x, y: p.y });
+        p.accDist = 0;
+        if (p.trail.length > MAX_TRAIL) {
+          p.trail.shift();
+        }
+      } else {
+        p.trail[p.trail.length - 1] = { x: p.x, y: p.y };
+      }
+      return true;
+    };
+
+    let st = layer._streamState;
+    const needsReset = !st || st.viewKey !== viewKey || st.particles.length !== count;
+    if (needsReset) {
+      const particles = [];
+      const cols = Math.max(6, Math.round(Math.sqrt(count * (W / Math.max(1, H)))));
+      const rows = Math.max(6, Math.ceil(count / cols));
+      const cellW = W / cols;
+      const cellH = H / rows;
+      for (let i = 0; i < count; i++) {
+        let sx, sy;
+        if (disc.isDisc) {
+          [sx, sy] = spawnPt();
+        } else {
+          const c = i % cols;
+          const r = Math.floor(i / cols) % rows;
+          sx = (c + 0.15 + Math.random() * 0.7) * cellW;
+          sy = (r + 0.15 + Math.random() * 0.7) * cellH;
+        }
+        particles.push(makeParticle(sx, sy, true));
+      }
+      for (let k = 0; k < 14; k++) {
+        for (const p of particles) {
+          stepParticle(p, 0.045);
+        }
+      }
+      st = { viewKey, particles };
+      layer._streamState = st;
+    } else if (!isExport) {
+      const dt = streamFrameDt || (1 / 60);
+      for (const p of st.particles) {
+        stepParticle(p, dt);
+      }
     }
+
+    const baseAlpha = ctx.globalAlpha;
+    const baseW = Math.max(1.25, Math.min(4.2, 2.05 * vScale));
+    const haloCol = (colorMode === 'black') ? 'rgba(255, 255, 255, 0.28)' : 'rgba(6, 11, 22, 0.42)';
+    const arrowSize = Math.max(6.5, Math.min(16, 8.2 * vScale));
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (const p of st.particles) {
+      const pts = p.trail;
+      const n = pts.length;
+      if (n < 2) continue;
+
+      const fadeIn = Math.min(1, p.age / 0.35);
+      const fadeOut = Math.min(1, (p.maxAge - p.age) / 0.65);
+      const lifeAlpha = Math.max(0, Math.min(1, fadeIn * fadeOut));
+      if (lifeAlpha < 0.03) continue;
+
+      const col = (colorMode === 'speed') ? speedToColor(p.spd) : fixedColor;
+      const i1 = Math.max(1, Math.floor((n - 1) * 0.35));
+      const i2 = Math.max(i1, Math.floor((n - 1) * 0.7));
+
+      // Subtle contrast casing on the brighter leading portion for legibility
+      ctx.globalAlpha = baseAlpha * lifeAlpha * 0.55;
+      ctx.strokeStyle = haloCol;
+      ctx.lineWidth = baseW + 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pts[i1].x, pts[i1].y);
+      for (let i = i1 + 1; i < n; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      // Band 1: faint tapered tail
+      if (i1 > 0) {
+        ctx.globalAlpha = baseAlpha * lifeAlpha * 0.25;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = baseW * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i <= i1; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+
+      // Band 2: mid body
+      if (i2 > i1) {
+        ctx.globalAlpha = baseAlpha * lifeAlpha * 0.62;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = baseW * 0.82;
+        ctx.beginPath();
+        ctx.moveTo(pts[i1].x, pts[i1].y);
+        for (let i = i1 + 1; i <= i2; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+
+      // Band 3: bright leading head
+      ctx.globalAlpha = baseAlpha * lifeAlpha * 0.96;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = baseW * 1.05;
+      ctx.beginPath();
+      ctx.moveTo(pts[i2].x, pts[i2].y);
+      for (let i = i2 + 1; i < n; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      if (showArrows) {
+        const head = pts[n - 1];
+        const prev = pts[Math.max(0, n - 3)];
+        const adx = head.x - prev.x;
+        const ady = head.y - prev.y;
+        const aLen = Math.hypot(adx, ady);
+        if (aLen > 1.5) {
+          ctx.globalAlpha = baseAlpha * lifeAlpha * 0.98;
+          _drawStreamArrowhead(ctx, head.x, head.y, adx / aLen, ady / aLen, arrowSize, col, haloCol);
+        }
+      }
+    }
+    ctx.globalAlpha = baseAlpha;
+  }
+
+  function drawStaticStreamlines(ctx, layer, W, H, uScale, colorMode, fixedColor) {
+    const disc = _getDiscGeometry(W, H);
+    const spacing = Math.max(18, Number(layer.spacing || 36));
+    const vScale = Math.max(0.4, Number(layer.vectorScale ?? 1.0));
+    const showArrows = Boolean(layer.streamArrows);
+    const viewKey = _streamViewKey(W, H);
+    const timeKey = `${(layer.blend || 0).toFixed(3)}|${uScale.toFixed(4)}|${vScale}|${spacing}|` +
+      [...layer.windA, ...layer.windB].map(frame => frame.key).join('|');
+    const cacheKey = `${viewKey}|${timeKey}`;
+    const prevCache = layer._staticStreamCache;
+
+    let curves = (prevCache && prevCache.key === cacheKey)
+      ? prevCache.curves
+      : null;
+
+    if (!curves) {
+      curves = [];
+      const sepCell = Math.max(10, Math.round(spacing * 0.52));
+      const gCols = Math.ceil(W / sepCell) + 1;
+      const gRows = Math.ceil(H / sepCell) + 1;
+      const occupied = new Uint8Array(gCols * gRows);
+
+      const inBounds = (x, y) => {
+        if (x < 0 || x > W || y < 0 || y > H) return false;
+        if (disc.isDisc && Math.hypot(x - disc.cx, y - disc.cy) > disc.rimR) return false;
+        return true;
+      };
+      const cellIdx = (x, y) => {
+        const cx = Math.floor(x / sepCell);
+        const cy = Math.floor(y / sepCell);
+        if (cx < 0 || cx >= gCols || cy < 0 || cy >= gRows) return -1;
+        return cy * gCols + cx;
+      };
+
+      const stepPx = 4.5;
+      const maxHalfSteps = 85;
+
+      const traceDir = (sx, sy, dirSign, localVisited) => {
+        const pts = [];
+        let x = sx;
+        let y = sy;
+        let prevCell = cellIdx(x, y);
+        for (let k = 0; k < maxHalfSteps; k++) {
+          const st = _rk2WindStep(layer, x, y, W, H, uScale, () => stepPx, dirSign);
+          if (!st || !inBounds(st.nx, st.ny)) break;
+          x = st.nx;
+          y = st.ny;
+          const ci = cellIdx(x, y);
+          if (ci < 0) break;
+          if (ci !== prevCell) {
+            if (occupied[ci] || localVisited.has(ci)) break;
+            localVisited.add(ci);
+            prevCell = ci;
+          }
+          pts.push({ x, y, spd: st.spd });
+        }
+        return pts;
+      };
+
+      for (let sy = spacing * 0.5; sy < H; sy += spacing) {
+        for (let sx = spacing * 0.5; sx < W; sx += spacing) {
+          if (!inBounds(sx, sy)) continue;
+          const startCell = cellIdx(sx, sy);
+          if (startCell < 0 || occupied[startCell]) continue;
+          const w0 = _sampleWindScreen(layer, sx, sy, W, H, uScale);
+          if (!w0 || w0.spdRaw < 0.15) continue;
+
+          const localVisited = new Set([startCell]);
+          const backPts = traceDir(sx, sy, -1, localVisited);
+          const fwdPts = traceDir(sx, sy, 1, localVisited);
+          backPts.reverse();
+          const full = backPts.concat([{ x: sx, y: sy, spd: w0.spd }], fwdPts);
+          if (full.length < 4) continue;
+
+          for (const ci of localVisited) occupied[ci] = 1;
+          curves.push(full);
+        }
+      }
+      layer._staticStreamCache = {
+        key: cacheKey,
+        curves,
+      };
+    }
+
+    const baseAlpha = ctx.globalAlpha;
+    const lineW = Math.max(1.2, Math.min(3.8, 1.75 * vScale));
+    const haloCol = (colorMode === 'black') ? 'rgba(255, 255, 255, 0.28)' : 'rgba(6, 11, 22, 0.42)';
+    const arrowSize = Math.max(6.5, Math.min(16, 8.0 * vScale));
+    const arrowGap = Math.max(58, spacing * 2.2);
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (const pts of curves) {
+      const n = pts.length;
+      if (n < 2) continue;
+
+      // Subtle contrast casing
+      ctx.globalAlpha = baseAlpha * 0.45;
+      ctx.strokeStyle = haloCol;
+      ctx.lineWidth = lineW + 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < n; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      // Main streamline stroke
+      ctx.globalAlpha = baseAlpha * 0.94;
+      ctx.lineWidth = lineW;
+      if (colorMode === 'speed') {
+        for (let i = 1; i < n; i++) {
+          ctx.strokeStyle = speedToColor(pts[i].spd);
+          ctx.beginPath();
+          ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+          ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.stroke();
+        }
+      } else {
+        ctx.strokeStyle = fixedColor;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < n; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+
+      if (showArrows) {
+        let totalLen = 0;
+        const cum = [0];
+        for (let i = 1; i < n; i++) {
+          totalLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+          cum.push(totalLen);
+        }
+        if (totalLen >= 20) {
+          const targets = [];
+          if (totalLen < arrowGap * 1.15) {
+            targets.push(totalLen * 0.55);
+          } else {
+            for (let d = arrowGap * 0.5; d < totalLen - 12; d += arrowGap) {
+              targets.push(d);
+            }
+          }
+          ctx.globalAlpha = baseAlpha * 0.98;
+          let idx = 1;
+          for (const td of targets) {
+            while (idx < n - 1 && cum[idx] < td) idx++;
+            const p0 = pts[Math.max(0, idx - 1)];
+            const p1 = pts[idx];
+            const dx = p1.x - p0.x;
+            const dy = p1.y - p0.y;
+            const dLen = Math.hypot(dx, dy);
+            if (dLen > 0.5) {
+              const col = (colorMode === 'speed') ? speedToColor(p1.spd) : fixedColor;
+              _drawStreamArrowhead(ctx, p1.x, p1.y, dx / dLen, dy / dLen, arrowSize, col, haloCol);
+            }
+          }
+        }
+      }
+    }
+    ctx.globalAlpha = baseAlpha;
   }
 
   // ---------------- 7. Main WebGL + Overlay Render ----------------
-  function render(skipOverlay = false, overrideW = null, overrideH = null) {
-    if (!gl) return;
+  function render(skipOverlay = false, overrideW = null, overrideH = null, timed = false) {
+    if (!gl) {
+      if (!skipOverlay) renderOverlay();
+      return;
+    }
     let viewW, viewH;
     if (overrideW && overrideH) {
       viewW = Math.max(1, Math.round(overrideW));
@@ -4065,7 +4567,7 @@
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, layer.cmapTex);
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, layer.texB || layer.texA);
+      gl.bindTexture(gl.TEXTURE_2D, layer.blend > 0.0005 ? layer.texB : layer.texA);
 
       gl.uniform1f(uniforms.u_blend, layer.blend || 0.0);
       gl.uniform1f(uniforms.u_scale, Number(layer.scale ?? 1.0));
@@ -4139,7 +4641,29 @@
       }
     }
 
-    if (!skipOverlay) renderOverlay();
+    if (!skipOverlay) {
+      const winds = layers.filter(l => l.visible && l.hasData && usesGpuWind(l));
+      if (winds.length) {
+        drawWindGlyphs(winds, viewW, viewH, {
+          mercator: [tl.lng, br.lng, viewMercTop, viewMercBot],
+          projection: [projState.centerLon, projState.centerLat, projState.scale, _polarRhoMax()],
+          pan: [projState.panX || 0, projState.panY || 0],
+          mode: projModeInt,
+        }, _acquireGpuTex);
+      }
+      if (!timed) renderOverlay();
+    }
+  }
+
+  function renderPlaybackOverlay(now) {
+    const animated = layers.some(l => l.visible && l.windA && l.vectorStyle === 'streamlines');
+    const interval = 1000 / (animated ? 30 : 15);
+    if (now - playback.overlayTs < interval - 1) return;
+    if (!animated && !playback.overlayPending) return;
+    if (animated) advanceStreamlines(now);
+    playback.overlayTs = now;
+    playback.overlayPending = false;
+    renderOverlay();
   }
 
   map.on('render', () => {
@@ -4169,7 +4693,7 @@
     for (const layer of layers) {
       if (!layer.visible || !layer.hasData) continue;
       if (layer.type === 'scalar') {
-        const raw = sampleLayerCPU(layer.gridA, layer.gridB, layer.blend || 0, layer.meta, lat, lon);
+        const raw = sampleScalarLayer(layer, lat, lon);
         if (raw !== null) {
           const val = raw * Number(layer.scale ?? 1.0) + Number(layer.offset ?? 0.0);
           const un = layer.displayUnit || (layer.meta ? layer.meta.units : '');
@@ -4177,8 +4701,8 @@
           parts.push(`${nm}: ${val.toFixed(2)}${un ? ' ' + un : ''}`);
         }
       } else if (layer.type === 'wind') {
-        const uRaw = sampleLayerCPU(layer.uA, layer.uB, layer.blend || 0, layer.meta, lat, lon);
-        const vRaw = sampleLayerCPU(layer.vA, layer.vB, layer.blend || 0, layer.meta, lat, lon);
+        const uRaw = sampleWindComponent(layer, 0, lat, lon);
+        const vRaw = sampleWindComponent(layer, 1, lat, lon);
         if (uRaw !== null && vRaw !== null) {
           const sc = Number(layer.scale ?? 1.0);
           const u = uRaw * sc, v = vRaw * sc;
@@ -4193,100 +4717,184 @@
   }
 
   // ---------------- 9. Multi-Layer Frame Loading & 60 FPS Sync ----------------
-  let lastPrefetchedIdx = -1;
+  let loadGeneration = 0;
+  let loadingTime = false;
+  let mirrorTime = null;
+  let mirroringTime = false;
+  let exportingFrames = false;
+  let lastRenderedFrames = '';
 
-  function prefetchAllLayers(fromIdx, count = 4, force = false) {
-    if (numTimes <= 1) return;
-    if (!force && fromIdx === lastPrefetchedIdx) return;
-
-    const isLargeGrid = lastFrameBytes > 4 * 1024 * 1024;
-    const ahead = isLargeGrid ? 6 : Math.max(count, 8);
-    const maxInflight = isLargeGrid ? 6 : 10;
-    let throttled = false;
-
-    for (let k = 1; k <= ahead; k++) {
-      for (const layer of layers) {
-        if (!layer.visible) continue;
-        const lMax = Math.max(1, layer.numTimes || numTimes);
-        const idx = (fromIdx + k) % lMax;
-        const { stride, crop } = computeDesiredLod(layer.meta);
-        if (layer.type === 'scalar' && layer.varKey) {
-          const fk = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
-          if (frameCache.has(fk) || inflightFetches.has(fk)) continue;
-          if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-          fetchFrameCached(layer.varKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
-        } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-          const fku = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
-          if (!frameCache.has(fku) && !inflightFetches.has(fku)) {
-            if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-            fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
-          }
-          const fkv = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, idx, stride, crop);
-          if (!frameCache.has(fkv) && !inflightFetches.has(fkv)) {
-            if (inflightFetches.size >= maxInflight) { throttled = true; break; }
-            fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, idx, layer.dimIndices, stride, crop).catch(() => {});
-          }
-        }
-      }
-      if (throttled) break;
+  function frameSources(moving, native = false) {
+    const sources = [];
+    for (const layer of layers) {
+      if (!layer.visible) continue;
+      const keys = layer.type === 'scalar' ? [layer.varKey] : [layer.uVarKey, layer.vVarKey];
+      if (!keys.every(Boolean)) continue;
+      sources.push({ layer, keys, lod: computeDesiredLod(layer, moving, native) });
     }
-    if (!throttled) {
-      lastPrefetchedIdx = fromIdx;
-    }
+    return sources;
   }
 
-  async function loadAllLayersAtTime(tFloat, fitBounds = false) {
-    const maxIdx = Math.max(0, numTimes - 1);
-    currentT = Math.max(0, Math.min(maxIdx, Number(tFloat)));
-    const idxA = Math.floor(currentT);
-    const frac = playback.smooth ? (currentT - idxA) : 0.0;
-    const idxB = (frac > 0.0005 && idxA < maxIdx) ? (idxA + 1) : idxA;
+  function resolveLayerTimeIdx(layer, masterIdx) {
+    const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
+    const mi = Math.max(0, Math.round(masterIdx));
+    if (Array.isArray(layer.timeMap) && layer.timeMap.length > 0) {
+      const clampedM = Math.min(layer.timeMap.length - 1, mi);
+      const mapped = Number(layer.timeMap[clampedM]);
+      if (Number.isFinite(mapped)) return Math.max(0, Math.min(lMax, mapped));
+    }
+    return Math.min(mi, lMax);
+  }
 
-    let firstMeta = null;
-    let timeLblA = '', timeLblB = '';
+  function planFrame(source, idx) {
+    const { layer, keys, dims = layer.dimIndices, lod: { stride, crop } } = source;
+    const step = resolveLayerTimeIdx(layer, idx);
+    return keys.map(key => {
+      const args = [key, layer.levelIdx || 0, step, dims, stride, crop];
+      return { args, key: frameKey(...args) };
+    });
+  }
 
-    await Promise.all(layers.map(async (layer) => {
-      if (!layer.visible) return;
-      const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-      const a = Math.min(idxA, lMax);
-      const b = Math.min(idxB, lMax);
-      const blend = (a === b) ? 0.0 : frac;
+  function planStep(sources, idxA, idxB) {
+    const frames = new Map();
+    const updates = sources.map(source => {
+      const a = planFrame(source, idxA);
+      const b = idxB === idxA ? a : planFrame(source, idxB);
+      for (const frame of [...a, ...b]) frames.set(frame.key, frame);
+      return { source, a, b };
+    });
+    return { frames, updates };
+  }
 
-      const { stride, crop } = computeDesiredLod(layer.meta);
-      if (layer.type === 'scalar' && layer.varKey) {
-        const eA = await fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop);
-        const eB = (b !== a) ? await fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop) : eA;
+  async function fetchPlannedFrames(plan) {
+    return new Map(await Promise.all([...plan.frames.values()].map(async req =>
+      [req.key, await fetchFrameCached(...req.args)])));
+  }
+
+  function setWindFrames(layer, uA, vA, uB, vB, blend) {
+    layer.windA = [uA, vA];
+    layer.windB = uA === uB && vA === vB ? layer.windA : [uB, vB];
+    layer.meta = uA.meta;
+    layer.blend = blend;
+    layer.hasData = true;
+  }
+
+  function applyStep(plan, entries, frac) {
+    let first = null, labelA = '', labelB = '', hasClockLabel = false;
+    for (const { source: { layer, lod }, a, b } of plan.updates) {
+      const [eA, vA] = a.map(f => entries.get(f.key));
+      const [eB, vB] = b.map(f => entries.get(f.key));
+      const blend = eA === eB && vA === vB ? 0 : frac;
+      layer.requestedStride = lod.stride;
+      if (vA) {
+        setWindFrames(layer, eA, vA, eB, vB, blend);
+      } else {
         layer.gridA = eA.arr;
         layer.gridB = eB.arr;
-        layer.blend = blend;
         layer.meta = eA.meta;
+        layer.metaB = eB.meta;
+        layer.blend = blend;
         layer.hasData = true;
         uploadLayerTex(layer, 'A', eA);
         if (blend > 0.0005) uploadLayerTex(layer, 'B', eB);
-        if (!firstMeta) firstMeta = eA.meta;
-        if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
-      } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const [uA, vA] = await Promise.all([
-          fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop),
-          fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop),
-        ]);
-        const [uB, vB] = (b !== a)
-          ? await Promise.all([
-              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop),
-              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop),
-            ])
-          : [uA, vA];
-        layer.uA = uA.arr; layer.uB = uB.arr;
-        layer.vA = vA.arr; layer.vB = vB.arr;
-        layer.blend = blend;
-        layer.meta = uA.meta;
-        layer.hasData = true;
-        if (!firstMeta) firstMeta = uA.meta;
-        if (!timeLblA) { timeLblA = uA.meta.timeLabel; timeLblB = uB.meta.timeLabel; }
       }
-    }));
+      if (!first) first = eA.meta;
+      if (layer.isClockDriver) {
+        labelA = eA.meta.timeLabel;
+        labelB = eB.meta.timeLabel;
+        hasClockLabel = true;
+      } else if (!hasClockLabel && (!labelA || (labelA === labelB && eA.meta.timeLabel !== eB.meta.timeLabel))) {
+        labelA = eA.meta.timeLabel;
+        labelB = eB.meta.timeLabel;
+      }
+    }
+    for (const [key, entry] of entries) {
+      if (frameCache.delete(key)) frameCache.set(key, entry);
+    }
+    currentTimeLabel = interpolateTimeLabel(labelA, labelB, frac);
+    return first;
+  }
 
-    currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
+  function timelineBounds() {
+    const max = Math.max(0, numTimes - 1);
+    const low = Math.min(max, Math.max(0, Number(playback.trimStart || 0)));
+    return [low, Math.min(max, Math.max(low, Number(playback.trimEnd ?? max)))];
+  }
+
+  function prefetchSteps(sources, first, low, high, direction) {
+    if (!sources.length || low >= high || memoryPressure >= 2) return 0;
+    const seconds = playbackProfile.bufferSecs / (memoryPressure + 1);
+    const horizon = Math.min(high - low, Math.max(2, Math.ceil(playback.stepsPerSec * seconds)));
+    const budget = cacheBudget(playbackProfile.frameMiB) * 0.7;
+    const seen = new Set();
+    let bytes = 0, ready = 0;
+    for (let k = 1; k <= horizon; k++) {
+      let step = first + direction * k;
+      if (step < low || step > high) {
+        if (playback.loopMode === 'once') break;
+        step = playback.loopMode === 'pingpong'
+          ? (step > high ? 2 * high - step : 2 * low - step)
+          : low + ((step - low + high - low + 1) % (high - low + 1));
+      }
+      let complete = true;
+      for (const source of sources) {
+        for (const req of planFrame(source, step)) {
+          if (seen.has(req.key)) {
+            complete &&= frameCache.has(req.key);
+            continue;
+          }
+          seen.add(req.key);
+          const entry = frameCache.get(req.key);
+          const meta = source.layer.meta;
+          const stride = source.lod.stride;
+          const estimate = meta ? Math.ceil(meta.origWidth / stride) * Math.ceil(meta.origHeight / stride) *
+            (meta.dtype === 'uint16' ? 2 : 4) : 2 * MIB;
+          bytes += entry?.arr.byteLength || estimate;
+          if (bytes > budget) return ready;
+          if (!entry) {
+            if (activeFetches >= fetchLimit() - 1 || frameQueue.length) return ready;
+            if (!inflightFetches.has(req.key)) fetchFrameCached(...req.args).catch(() => {});
+            complete = false;
+          }
+        }
+      }
+      if (complete && ready === k - 1) ready++;
+    }
+    return ready;
+  }
+
+  async function loadAllLayersAtTime(tFloat, fitBounds = false, native = false, moving = playback.playing) {
+    const generation = ++loadGeneration;
+    loadingTime = true;
+    const maxIdx = Math.max(0, numTimes - 1);
+    const time = Math.max(0, Math.min(maxIdx, Number(tFloat)));
+    const idxA = Math.floor(time);
+    const frac = playback.smooth ? time - idxA : 0;
+    const idxB = frac > 0.0005 ? Math.min(maxIdx, idxA + 1) : idxA;
+    const sources = frameSources(moving, native || fitBounds);
+    const plan = planStep(sources, idxA, idxB);
+    neededFrameKeys = new Set(plan.frames.keys());
+    for (let i = frameQueue.length - 1; i >= 0; i--) {
+      if (!neededFrameKeys.has(frameQueue[i].key)) frameQueue.splice(i, 1)[0].cancel();
+    }
+    let entries;
+    try {
+      entries = await fetchPlannedFrames(plan);
+    } catch (error) {
+      if (generation !== loadGeneration) return null;
+      throw error;
+    } finally {
+      if (generation === loadGeneration) {
+        loadingTime = false;
+        neededFrameKeys.clear();
+        evictCacheIfNeeded();
+      }
+    }
+    if (generation !== loadGeneration) return null;
+    currentT = time;
+    playback.position = time;
+    lastRenderedFrames = '';
+    const firstMeta = applyStep(plan, entries, frac);
     if (trajFollowCam) centerCameraOnParcel(currentT);
     if (spaghettiState.enabled) refreshSpaghetti(false);
 
@@ -4302,7 +4910,6 @@
       });
     }
 
-    prefetchAllLayers(idxA, 6);
     updateHUD();
     render();
     if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive()) {
@@ -4312,14 +4919,34 @@
   }
 
   function notifyParentTime(nowMs, force = false) {
-    if (!force && nowMs - playback.lastNotifyTs < 32) return;
-    playback.lastNotifyTs = nowMs;
+    const syncUI = force || nowMs - playback.lastNotifyTs >= 125;
+    const mirror = (window.parent._metplotViewCount || 1) > 1 && nowMs - playback.lastMirrorTs >= 32;
+    if (!syncUI && !mirror) return;
+    if (syncUI) playback.lastNotifyTs = nowMs;
+    playback.lastMirrorTs = nowMs;
     window.parent.postMessage({
       type: 'metplot_time_sync',
       t: currentT,
       timeLabel: currentTimeLabel,
       numTimes: numTimes,
+      moving: !force,
+      syncUI,
     }, '*');
+  }
+
+  async function followPlaybackTime(time, moving) {
+    mirrorTime = { time, moving };
+    if (mirroringTime) return;
+    mirroringTime = true;
+    try {
+      while (mirrorTime) {
+        const target = mirrorTime;
+        mirrorTime = null;
+        await loadAllLayersAtTime(target.time, false, false, target.moving).catch(() => {});
+      }
+    } finally {
+      mirroringTime = false;
+    }
   }
 
   function playbackLoop(nowMs) {
@@ -4328,125 +4955,113 @@
       return;
     }
     playback.rafId = requestAnimationFrame(playbackLoop);
-    if (numTimes <= 1 || layers.length === 0) return;
+    if (numTimes <= 1 || layers.length === 0 || loadingTime || exportingFrames) {
+      playback.lastTs = nowMs;
+      return;
+    }
+    const rafGap = nowMs - (playback.lastRafTs || nowMs);
+    playback.lastRafTs = nowMs;
+    if (!playback.buffering && rafGap > 38) {
+      playback.slowTicks++;
+      playback.fastTicks = 0;
+      if (playback.slowTicks >= 3) {
+        playback.renderScale = Math.max(0.55, playback.renderScale - 0.15);
+        playback.slowTicks = 0;
+      }
+    } else if (rafGap > 0 && rafGap < 23) {
+      playback.fastTicks++;
+      playback.slowTicks = 0;
+      if (playback.fastTicks >= 150) {
+        playback.renderScale = Math.min(1, playback.renderScale + 0.15);
+        playback.fastTicks = 0;
+      }
+    }
+    const interval = Math.max(1000 / playbackProfile.fps, Math.min(1000 / 20, playback.renderMs * 2));
+    if (nowMs - playback.lastTs < interval - 1) return;
+    refreshPlaybackMemory(nowMs);
 
     const dtSec = playback.lastTs ? Math.min(0.1, (nowMs - playback.lastTs) / 1000.0) : 0.0;
     playback.lastTs = nowMs;
 
-    const maxIdx = numTimes - 1;
-    const loIdx = Math.max(0, Math.min(maxIdx, Number(playback.trimStart ?? 0)));
-    const hiIdx = (playback.trimEnd !== null && playback.trimEnd !== undefined)
-      ? Math.max(loIdx, Math.min(maxIdx, Number(playback.trimEnd)))
-      : maxIdx;
+    const [loIdx, hiIdx] = timelineBounds();
     const loopMode = playback.loopMode || 'loop';
-    if (!playback.dir) playback.dir = 1;
-
-    let nextT = currentT + playback.dir * dtSec * playback.stepsPerSec;
+    let dir = loopMode === 'pingpong' ? playback.dir || 1 : 1;
+    let position = playback.position + (playback.starting ? 0 : dir * dtSec * playback.stepsPerSec);
     let endedOnce = false;
     if (hiIdx <= loIdx) {
-      nextT = loIdx;
+      position = loIdx;
+      endedOnce = loopMode === 'once';
     } else if (loopMode === 'pingpong') {
-      if (nextT >= hiIdx) {
-        nextT = hiIdx;
-        playback.dir = -1;
-      } else if (nextT <= loIdx) {
-        nextT = loIdx;
-        playback.dir = 1;
+      if (position >= hiIdx) {
+        position = hiIdx;
+        dir = -1;
+      } else if (position <= loIdx) {
+        position = loIdx;
+        dir = 1;
       }
     } else if (loopMode === 'once') {
-      playback.dir = 1;
-      if (nextT >= hiIdx) {
-        nextT = hiIdx;
+      if (position >= hiIdx) {
+        position = hiIdx;
         endedOnce = true;
-      } else if (nextT < loIdx) {
-        nextT = loIdx;
       }
     } else {
-      playback.dir = 1;
-      const span = hiIdx - loIdx;
-      if (nextT >= hiIdx) nextT = loIdx + ((nextT - loIdx) % span);
-      else if (nextT < loIdx) nextT = loIdx;
+      const span = hiIdx - loIdx + 1;
+      if (position >= hiIdx + 1) position = loIdx + ((position - loIdx) % span);
     }
 
+    position = Math.max(loIdx, position);
+    const nextT = Math.min(hiIdx, position);
     const idxA = Math.floor(nextT);
-    const idxB = Math.min(maxIdx, idxA + 1);
-    const frac = playback.smooth ? (nextT - idxA) : 0.0;
-
-    // Check if all visible layers have cached A & B (allowing cached global fallback if a new crop is still loading)
-    let allReady = true;
-    const stepLods = new Map();
-    for (const layer of layers) {
-      if (!layer.visible) continue;
-      const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-      const a = Math.min(idxA, lMax);
-      const b = Math.min(idxB, lMax);
-      const needB = (frac > 0.0005 && b !== a);
-      const { stride, crop } = computeDesiredLod(layer.meta);
-      stepLods.set(layer.id, { stride, crop });
-
-      if (layer.type === 'scalar' && layer.varKey) {
-        const kA = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
-        const kB = frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
-        if (!frameCache.has(kA)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kB)) { fetchFrameCached(layer.varKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-      } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const kuA = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
-        const kvA = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop);
-        const kuB = frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
-        const kvB = frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop);
-        if (!frameCache.has(kuA)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-        if (!frameCache.has(kvA)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, a, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kuB)) { fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-        if (needB && !frameCache.has(kvB)) { fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, b, layer.dimIndices, stride, crop).catch(() => {}); allReady = false; }
-      }
+    const frac = playback.smooth ? nextT - idxA : 0;
+    const idxB = frac > 0.0005 ? Math.min(hiIdx, idxA + 1) : idxA;
+    const sources = frameSources(true);
+    const plan = planStep(sources, idxA, idxB);
+    neededFrameKeys = new Set(plan.frames.keys());
+    const entries = new Map();
+    for (const req of plan.frames.values()) {
+      const entry = frameCache.get(req.key);
+      if (entry) entries.set(req.key, entry);
+      else if (!inflightFetches.has(req.key)) fetchFrameCached(...req.args).catch(() => {});
     }
-
-    prefetchAllLayers(idxA, 8);
-    if (!allReady) return;
-
+    const buffered = prefetchSteps(sources, idxA, loIdx, hiIdx, dir);
+    playback.buffered = buffered;
+    const stepsLeft = loopMode === 'once' ? hiIdx - idxA : hiIdx - loIdx;
+    const warmup = Math.min(stepsLeft, Math.ceil(playback.stepsPerSec / 6), 2);
+    const ready = entries.size === plan.frames.size && (!playback.starting || buffered >= warmup ||
+      performance.now() >= playback.startDeadline || memoryPressure > 0 || !sources.length);
+    if (stats) {
+      stats.textContent = `${ready ? playback.stepsPerSec + '×' : 'Buffering'} · ${Math.round(playback.fps)} FPS · ${buffered} steps buffered · ` +
+        `${Math.round(playback.renderScale * 100)}% draw resolution · ` +
+        `${Math.round(cacheBytes / MIB)}/${Math.round(gpuTexBytes / MIB)} MiB frame/GPU` +
+        (measuredRss ? ` · ${(measuredRss / 1e9).toFixed(2)}/${playbackProfile.ramGB} GB RAM (RSS)` : '');
+    }
+    playback.buffering = !ready;
+    if (!ready) {
+      renderPlaybackOverlay(nowMs);
+      return;
+    }
+    playback.starting = false;
+    playback.dir = dir;
+    playback.position = position;
     currentT = nextT;
-    let timeLblA = '', timeLblB = '';
-
-    for (const layer of layers) {
-      if (!layer.visible) continue;
-      const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-      const a = Math.min(idxA, lMax);
-      const b = Math.min(idxB, lMax);
-      const blend = (a === b) ? 0.0 : frac;
-      const { stride, crop } = stepLods.get(layer.id) || computeDesiredLod(layer.meta);
-
-      if (layer.type === 'scalar' && layer.varKey) {
-        const eA = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
-        const eB = (b !== a) ? frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : eA;
-        layer.gridA = eA.arr; layer.gridB = eB.arr;
-        layer.blend = blend; layer.meta = eA.meta; layer.hasData = true;
-        uploadLayerTex(layer, 'A', eA);
-        if (blend > 0.0005) uploadLayerTex(layer, 'B', eB);
-        if (lMax > 0) {
-          const nextIdx = (b + 1) <= lMax ? (b + 1) : 0;
-          const eC = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, layer.dimIndices, nextIdx, stride, crop));
-          if (eC && layer.uploadedKeyC !== eC.key && layer.uploadedKeyA !== eC.key && layer.uploadedKeyB !== eC.key) {
-            uploadLayerTex(layer, 'C', eC);
-          }
-        }
-        if (!timeLblA) { timeLblA = eA.meta.timeLabel; timeLblB = eB.meta.timeLabel; }
-      } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-        const uA = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
-        const vA = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a, stride, crop));
-        const uB = (b !== a) ? frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : uA;
-        const vB = (b !== a) ? frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, b, stride, crop)) : vA;
-        layer.uA = uA.arr; layer.uB = uB.arr;
-        layer.vA = vA.arr; layer.vB = vB.arr;
-        layer.blend = blend; layer.meta = uA.meta; layer.hasData = true;
-        if (!timeLblA) { timeLblA = uA.meta.timeLabel; timeLblB = uB.meta.timeLabel; }
-      }
+    const frameSignature = [...plan.frames.keys()].join('\n');
+    const changed = frameSignature !== lastRenderedFrames;
+    const drawStart = performance.now();
+    if (changed || playback.smooth || getActiveTrajectories().length) {
+      lastRenderedFrames = frameSignature;
+      applyStep(plan, entries, frac);
+      if (trajFollowCam) centerCameraOnParcel(currentT);
+      if (spaghettiState.enabled) refreshSpaghetti(false);
+      updateHUD();
+      render(false, null, null, true);
+      playback.overlayPending = true;
+      const sinceDraw = (nowMs - (playback.lastDrawTs || nowMs)) / 1000;
+      if (sinceDraw > 0) playback.fps = playback.fps * 0.8 + 0.2 / sinceDraw;
+      playback.lastDrawTs = nowMs;
     }
-
-    currentTimeLabel = interpolateTimeLabel(timeLblA, timeLblB, frac);
-    if (trajFollowCam) centerCameraOnParcel(currentT);
-    if (spaghettiState.enabled) refreshSpaghetti(false);
-    updateHUD();
-    render();
+    renderPlaybackOverlay(nowMs);
+    playback.renderMs = playback.renderMs * 0.8 + (performance.now() - drawStart) * 0.2;
+    evictCacheIfNeeded();
     if (window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive() && playback._lastFbIdx !== idxA) {
       playback._lastFbIdx = idxA;
       window.MetPlotFigureBuilder.onTimeOrLayerChanged();
@@ -4458,6 +5073,8 @@
         cancelAnimationFrame(playback.rafId);
         playback.rafId = null;
       }
+      neededFrameKeys.clear();
+      loadAllLayersAtTime(currentT).catch(() => {});
       window.parent.postMessage({ type: 'metplot_playback_ended', t: currentT }, '*');
     }
   }
@@ -4468,26 +5085,34 @@
     if (cfg.numTimes !== undefined) numTimes = Math.max(1, Number(cfg.numTimes));
     if (cfg.loopMode !== undefined) {
       playback.loopMode = String(cfg.loopMode || 'loop');
-      if (playback.loopMode !== 'pingpong') playback.dir = 1;
+      if (playback.loopMode !== 'pingpong') {
+        playback.dir = 1;
+        playback.position = currentT;
+      }
     }
     if (cfg.trimStart !== undefined) playback.trimStart = Math.max(0, Number(cfg.trimStart || 0));
     if (cfg.trimEnd !== undefined) playback.trimEnd = (cfg.trimEnd === null ? null : Math.max(0, Number(cfg.trimEnd)));
     if (cfg.playing !== undefined) {
       const wantPlay = Boolean(cfg.playing);
       if (wantPlay && !playback.playing) {
-        const maxIdx = Math.max(0, numTimes - 1);
-        const loIdx = Math.max(0, Math.min(maxIdx, Number(playback.trimStart ?? 0)));
-        const hiIdx = (playback.trimEnd !== null && playback.trimEnd !== undefined)
-          ? Math.max(loIdx, Math.min(maxIdx, Number(playback.trimEnd)))
-          : maxIdx;
+        const [loIdx, hiIdx] = timelineBounds();
         if ((playback.loopMode || 'loop') === 'once' && currentT >= hiIdx - 0.001) {
           currentT = loIdx;
         } else if (currentT < loIdx || currentT > hiIdx) {
           currentT = loIdx;
         }
         playback.playing = true;
+        playback.starting = true;
+        playback.startDeadline = performance.now() + 750;
+        playback.lastDrawTs = 0;
+        playback.lastRafTs = 0;
+        playback.buffering = false;
+        playback.slowTicks = 0;
+        playback.fastTicks = 0;
+        playback.fps = 0;
+        playback.position = currentT;
+        lastRenderedFrames = '';
         playback.lastTs = performance.now();
-        prefetchAllLayers(Math.floor(currentT), 8);
         playback.rafId = requestAnimationFrame(playbackLoop);
       } else if (!wantPlay && playback.playing) {
         playback.playing = false;
@@ -4495,6 +5120,8 @@
           cancelAnimationFrame(playback.rafId);
           playback.rafId = null;
         }
+        neededFrameKeys.clear();
+        if (cfg.restoreQuality !== false) loadAllLayersAtTime(currentT).catch(() => {});
         notifyParentTime(performance.now(), true);
       }
     }
@@ -4584,12 +5211,12 @@
 
   let exportViewportSaved = null;
 
-  function setExportViewport(targetW, targetH) {
+  function setExportViewport(targetW, targetH, bbox = null) {
     const W = Math.max(0, Math.round(Number(targetW || 0)));
     const H = Math.max(0, Math.round(Number(targetH || 0)));
-    if (W < 64 || H < 64) return null;
+    const hasBbox = Array.isArray(bbox) && bbox.length === 4;
+    if ((W < 64 || H < 64) && !hasBbox) return null;
     const mapEl = document.getElementById('map');
-    const r = mapEl.getBoundingClientRect();
     const curBounds = map.getBounds();
     exportViewportSaved = {
       styleW: mapEl.style.width,
@@ -4603,17 +5230,27 @@
       targetW: W,
       targetH: H,
     };
+    const resize = W >= 64 && H >= 64;
     if (projState.mode === 'mercator') {
-      mapEl.style.position = 'fixed';
-      mapEl.style.width = W + 'px';
-      mapEl.style.height = H + 'px';
-      map.invalidateSize({ animate: false });
-      map.fitBounds(curBounds, { animate: false, padding: [0, 0] });
+      if (resize) {
+        mapEl.style.position = 'fixed';
+        mapEl.style.width = W + 'px';
+        mapEl.style.height = H + 'px';
+        map.invalidateSize({ animate: false });
+      }
+      if (hasBbox) {
+        const [top, bottom, left, right] = bbox;
+        map.fitBounds([[bottom, left], [top, right]], { animate: false, padding: [0, 0] });
+      } else if (resize) {
+        map.fitBounds(curBounds, { animate: false, padding: [0, 0] });
+      }
     }
-    canvas.width = W;
-    canvas.height = H;
-    if (gl) gl.viewport(0, 0, W, H);
-    return { width: W, height: H };
+    if (resize) {
+      canvas.width = W;
+      canvas.height = H;
+      if (gl) gl.viewport(0, 0, W, H);
+    }
+    return { width: canvas.width, height: canvas.height };
   }
 
   function restoreExportViewport() {
@@ -4634,15 +5271,31 @@
     render();
   }
 
-  async function compositeFrameToBlob(includeHud, cropDataOnly = false, cropBbox = null) {
+  async function compositeFrameToBlob(includeHud, cropDataOnly = false, cropBbox = null, hudScaleMult = 1.0) {
+    const alreadyExporting = exportingFrames;
+    exportingFrames = true;
+    try {
+      if (!alreadyExporting && layers.some(l => l.visible && l.meta &&
+          (l.meta.stride > 1 || l.meta.crop || l.windA?.some(f => f.meta.stride > 1 || f.meta.crop)))) {
+        await loadAllLayersAtTime(currentT, false, true);
+      }
+      return await capturePlotFrame(includeHud, cropDataOnly, cropBbox, hudScaleMult);
+    } finally {
+      exportingFrames = alreadyExporting;
+      if (!alreadyExporting && !exportViewportSaved) render();
+    }
+  }
+
+  async function capturePlotFrame(includeHud, cropDataOnly, cropBbox, hudScaleMult = 1.0) {
     const fbActive = Boolean(window.MetPlotFigureBuilder && window.MetPlotFigureBuilder.isActive());
     if (fbActive) {
       await window.MetPlotFigureBuilder.evaluateLabelsNow();
     }
     const mapEl = document.getElementById('map');
     const mapRect = mapEl.getBoundingClientRect();
-    const W = exportViewportSaved ? exportViewportSaved.targetW : Math.max(2, Math.round(mapRect.width));
-    const H = exportViewportSaved ? exportViewportSaved.targetH : Math.max(2, Math.round(mapRect.height));
+    const hasExpSize = Boolean(exportViewportSaved && exportViewportSaved.targetW > 0 && exportViewportSaved.targetH > 0);
+    const W = hasExpSize ? exportViewportSaved.targetW : Math.max(2, Math.round(mapRect.width));
+    const H = hasExpSize ? exportViewportSaved.targetH : Math.max(2, Math.round(mapRect.height));
     const isLight = (projState.theme === 'light' && projState.mode !== 'mercator');
 
     const off = document.createElement('canvas');
@@ -4665,7 +5318,7 @@
     }
 
     // 2. All scalar/contour layers (rendered at exact target W x H!)
-    render(true, exportViewportSaved ? W : null, exportViewportSaved ? H : null);
+    render(true, hasExpSize ? W : null, hasExpSize ? H : null);
     ctx.save();
     if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
       ctx.globalCompositeOperation = renderQuality.blendMode;
@@ -4690,9 +5343,12 @@
       finalCanvas = c2;
     }
 
-    const hudScale = Math.max(0.75, Math.min(1.6, outW / 1280));
+    const diagScale = Math.hypot(outW, outH) / 1180;
+    const widthCap = outW / 680;
+    const userHudMult = Math.max(0.5, Math.min(2.5, Number(hudScaleMult || 1.0)));
+    const hudScale = Math.max(0.85, Math.min(3.2, Math.min(diagScale, widthCap) * userHudMult));
     const dockBottom = Boolean(includeHud && !fbActive && hudConfig.showColorbar && hudConfig.colorbarPos === 'dock-bottom');
-    const extraH = dockBottom ? Math.round(64 * hudScale) : 0;
+    const extraH = dockBottom ? Math.round(74 * hudScale) : 0;
     if (extraH > 0) {
       const c3 = document.createElement('canvas');
       c3.width = outW;
@@ -4706,13 +5362,15 @@
     const fctx = finalCanvas.getContext('2d');
 
     if (includeHud && !fbActive) {
-      const pad = Math.round(14 * hudScale);
+      const pad = Math.round(16 * hudScale);
+      const boxRadius = Math.round(8 * hudScale);
+      fctx.lineWidth = Math.max(1, hudScale);
       if (hudConfig.showTitle) {
         const titleText = document.getElementById('hud-var-title').textContent || '';
         const subText = document.getElementById('hud-time-sub').textContent || '';
         if (titleText) {
-          const f1 = Math.round(15 * hudScale);
-          const f2 = Math.round(12 * hudScale);
+          const f1 = Math.round(16 * hudScale);
+          const f2 = Math.round(12.5 * hudScale);
           const maxBoxW = Math.max(160, outW - pad * 2);
           const innerPad = Math.round(14 * hudScale);
 
@@ -4728,38 +5386,38 @@
           const t1 = fitText(titleText, f1, true);
           const t2 = subText ? fitText(subText, f2, false) : { text: '', w: 0 };
           const boxW = Math.min(maxBoxW, Math.max(t1.w, t2.w) + innerPad * 2);
-          const boxH = t2.text ? Math.round(52 * hudScale) : Math.round(34 * hudScale);
+          const boxH = t2.text ? Math.round(54 * hudScale) : Math.round(36 * hudScale);
 
           fctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.84)';
-          fctx.beginPath(); fctx.roundRect(pad, pad, boxW, boxH, 8); fctx.fill();
+          fctx.beginPath(); fctx.roundRect(pad, pad, boxW, boxH, boxRadius); fctx.fill();
           fctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; fctx.stroke();
 
           fctx.fillStyle = isLight ? '#0f172a' : '#f3f4f6';
           fctx.font = `bold ${f1}px "Segoe UI", sans-serif`;
-          fctx.fillText(t1.text, pad + innerPad, pad + Math.round(21 * hudScale));
+          fctx.fillText(t1.text, pad + innerPad, pad + Math.round(22 * hudScale));
           if (t2.text) {
             fctx.fillStyle = isLight ? '#475569' : '#cbd5e1';
             fctx.font = `${f2}px "Segoe UI", sans-serif`;
-            fctx.fillText(t2.text, pad + innerPad, pad + Math.round(41 * hudScale));
+            fctx.fillText(t2.text, pad + innerPad, pad + Math.round(43 * hudScale));
           }
         }
       }
 
       if (hudConfig.watermark && hudConfig.watermark.trim()) {
-        fctx.font = `bold ${Math.round(12 * hudScale)}px "Segoe UI", sans-serif`;
+        fctx.font = `bold ${Math.round(13 * hudScale)}px "Segoe UI", sans-serif`;
         fctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.65)' : 'rgba(255, 255, 255, 0.72)';
         fctx.fillText(hudConfig.watermark.trim(), pad, outH - Math.round(14 * hudScale));
       }
 
       const primary = getPrimaryScalarLayer();
       if (primary && hudConfig.showColorbar) {
-        const barW = Math.min(Math.round(280 * hudScale), Math.max(150, outW - pad * 4));
-        const cbW = barW + Math.round(24 * hudScale);
-        const cbH = Math.round(56 * hudScale);
+        const barW = Math.min(Math.round(310 * hudScale), Math.max(160, outW - pad * 4));
+        const cbW = barW + Math.round(26 * hudScale);
+        const cbH = Math.round(62 * hudScale);
         let cbX = outW - cbW - pad, cbY = outH - cbH - pad;
         if (hudConfig.colorbarPos === 'dock-bottom') {
           cbX = Math.round((outW - cbW) / 2);
-          cbY = outH + Math.round(5 * hudScale);
+          cbY = outH + Math.round(6 * hudScale);
         } else if (hudConfig.colorbarPos === 'bottom-center') {
           cbX = Math.round((outW - cbW) / 2);
           cbY = outH - cbH - pad;
@@ -4769,31 +5427,32 @@
         }
         if (!dockBottom) {
           fctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.90)' : 'rgba(18, 18, 24, 0.86)';
-          fctx.beginPath(); fctx.roundRect(cbX, cbY, cbW, cbH, 8); fctx.fill();
+          fctx.beginPath(); fctx.roundRect(cbX, cbY, cbW, cbH, boxRadius); fctx.fill();
           fctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255,255,255,0.18)'; fctx.stroke();
         }
 
         const cbTitle = document.getElementById('colorbar-title').textContent;
-        fctx.fillStyle = isLight ? '#0f172a' : '#cbd5e1';
-        fctx.font = `${Math.round(11 * hudScale)}px "Segoe UI", sans-serif`;
+        fctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+        fctx.font = `600 ${Math.round(12 * hudScale)}px "Segoe UI", sans-serif`;
         fctx.textAlign = 'center';
-        fctx.fillText(cbTitle, cbX + cbW / 2, cbY + Math.round(15 * hudScale));
+        fctx.fillText(cbTitle, cbX + cbW / 2, cbY + Math.round(16 * hudScale));
 
-        const barX = cbX + Math.round(12 * hudScale);
-        const barY = cbY + Math.round(21 * hudScale);
-        const barH = Math.round(14 * hudScale);
+        const barX = cbX + Math.round(13 * hudScale);
+        const barY = cbY + Math.round(23 * hudScale);
+        const barH = Math.round(16 * hudScale);
         fctx.drawImage(document.getElementById('colorbar-canvas'), barX, barY, barW, barH);
 
         fctx.fillStyle = isLight ? '#334155' : '#e2e8f0';
-        fctx.font = `${Math.round(10.5 * hudScale)}px "Segoe UI", sans-serif`;
+        fctx.font = `${Math.round(11.5 * hudScale)}px "Segoe UI", sans-serif`;
         const span = primary.vmax - primary.vmin;
         for (let i = 0; i < 5; i++) {
           const tx = barX + (barW * i) / 4;
           fctx.textAlign = i === 0 ? 'left' : (i === 4 ? 'right' : 'center');
-          fctx.fillText(formatNum(primary.vmin + span * (i / 4)), tx, cbY + Math.round(48 * hudScale));
+          fctx.fillText(formatNum(primary.vmin + span * (i / 4)), tx, cbY + Math.round(53 * hudScale));
         }
         fctx.textAlign = 'left';
       }
+      fctx.lineWidth = 1;
     }
 
     if (fbActive) {
@@ -4804,7 +5463,7 @@
   }
 
   async function runExport(opts) {
-    setPlayback({ playing: false });
+    setPlayback({ playing: false, restoreQuality: false });
     regionBounds = null;
 
     if (opts.exportWidth && opts.exportHeight) {
@@ -4822,17 +5481,23 @@
     const subframes = Math.max(1, Math.round(opts.subframes || 1));
     const prevSmooth = playback.smooth;
     playback.smooth = subframes > 1;
+    exportingFrames = true;
     let frameNum = 0;
 
     try {
       for (let t = opts.startIdx; t <= opts.endIdx; t++) {
         const kMax = (t < opts.endIdx) ? subframes : 1;
         for (let k = 0; k < kMax; k++) {
-          await loadAllLayersAtTime(t + (k / subframes), false);
+          await loadAllLayersAtTime(t + (k / subframes), false, true);
           if (trajFollowCam && projState.mode === 'mercator') {
             await waitForTiles(450);
           }
-          const blob = await compositeFrameToBlob(opts.includeHud, Boolean(opts.cropDataOnly), opts.bbox || null);
+          const blob = await compositeFrameToBlob(
+            opts.includeHud,
+            Boolean(opts.cropDataOnly),
+            opts.bbox || null,
+            Number(opts.hudScale || 1.0)
+          );
           const resp = await fetch(
             `/api/plot/export/frame?sid=${encodeURIComponent(opts.sessionId)}&idx=${frameNum}`,
             { method: 'POST', body: blob }
@@ -4842,8 +5507,10 @@
         }
       }
     } finally {
+      exportingFrames = false;
       playback.smooth = prevSmooth;
       restoreExportViewport();
+      render();
     }
     return frameNum;
   }
@@ -5144,17 +5811,23 @@
       ? `${opts.baseTitle || 'Panel Grid'} — ${opts.dimName || 'Dim'} Panels @ ${tLabel}`
       : (opts.gridTitle || 'Panel Grid');
     pgTitleEl.textContent = titleNow;
-    pgStatusEl.textContent = `Fetching ${panelSpecs.length} panels in parallel...`;
+    pgStatusEl.textContent = `Loading ${panelSpecs.length} panels...`;
 
     const primary = layers.find(l => l.id === activeLayerId && l.visible) || layers.find(l => l.visible && l.type === 'scalar') || layers[0];
     drawPanelSharedColorbar(primary);
 
-    // Phase 1: Prefetch ALL panels & ALL visible layers concurrently in ONE parallel burst!
-    const panelPlans = [];
-    const fetchJobs = [];
+    const sources = frameSources(false, true);
+    const dimsByLayer = new Map(savedDims.map(item => [item.id, item.dimIndices]));
+    const hasDynOverlay = spaghettiState.enabled || layers.some(
+      l => l.visible && (l.type === 'wind' || l.type === 'trajectory' || l.showContourLabels || l.showHL)
+    );
+    const renderedPanels = [];
+
+    const mapSize = map.getSize();
+    const srcW = Math.max(1, mapSize.x);
+    const srcH = Math.max(1, mapSize.y);
     for (let i = 0; i < panelSpecs.length; i++) {
       const spec = panelSpecs[i];
-      const overrides = spec.dimOverrides || {};
       let panelT = Number(spec.timeIdx || 0);
       if (liveTime) {
         panelT = activeT;
@@ -5162,148 +5835,62 @@
         const delta = activeT - Number(opts.anchorTimeIdx || 0);
         panelT = Math.max(0, Math.min(numTimes - 1, panelT + delta));
       }
-
-      const layerDims = layers.map((l, li) => {
-        const baseD = (savedDims[li] && savedDims[li].dimIndices) ? savedDims[li].dimIndices : {};
-        return { ...baseD, ...overrides };
-      });
-      panelPlans.push({ spec, panelT, layerDims });
-
-      for (let li = 0; li < layers.length; li++) {
-        const layer = layers[li];
-        if (!layer.visible) continue;
-        const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-        const ti = Math.min(panelT, lMax);
-        const dims = layerDims[li];
-        if (layer.type === 'scalar' && layer.varKey) {
-          fetchJobs.push(fetchFrameCached(layer.varKey, layer.levelIdx || 0, ti, dims));
-        } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-          fetchJobs.push(fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, ti, dims));
-          fetchJobs.push(fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, ti, dims));
-        }
+      const plan = planStep(sources.map(source => ({
+        ...source, dims: { ...dimsByLayer.get(source.layer.id), ...spec.dimOverrides },
+      })), panelT, panelT);
+      let entries;
+      try {
+        entries = await fetchPlannedFrames(plan);
+      } catch (error) {
+        if (!panelGridActive || myGen !== panelGridGen) return null;
+        throw error;
       }
-    }
+      if (!panelGridActive || myGen !== panelGridGen) return null;
+      applyStep(plan, entries, 0);
 
-    await Promise.all(fetchJobs);
-    if (!panelGridActive || myGen !== panelGridGen) return null;
+      render(true);
 
-    // Phase 2: Synchronous single-frame GPU stamp (static borders already snapshotted ONCE!)
-    const prevSmooth = playback.smooth;
-    playback.smooth = false;
-    const hasDynOverlay = spaghettiState.enabled || layers.some(
-      l => l.visible && (l.type === 'wind' || l.type === 'trajectory' || l.showContourLabels || l.showHL)
-    );
-    const renderedPanels = [];
-
-    try {
-      const mapSize = map.getSize();
-      const srcW = Math.max(1, mapSize.x);
-      const srcH = Math.max(1, mapSize.y);
-      for (let i = 0; i < panelPlans.length; i++) {
-        const { spec, panelT, layerDims } = panelPlans[i];
-        for (let li = 0; li < layers.length; li++) {
-          const layer = layers[li];
-          if (!layer.visible) continue;
-          const lMax = Math.max(0, (layer.numTimes || numTimes) - 1);
-          const ti = Math.min(panelT, lMax);
-          const dims = layerDims[li];
-          layer.dimIndices = dims;
-          if (layer.type === 'scalar' && layer.varKey) {
-            const entry = frameCache.get(frameKey(layer.varKey, layer.levelIdx || 0, dims, ti));
-            if (entry) {
-              layer.gridA = entry.arr;
-              layer.gridB = entry.arr;
-              layer.blend = 0.0;
-              layer.meta = entry.meta;
-              layer.hasData = true;
-              uploadLayerTex(layer, 'A', entry);
-            }
-          } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-            const uE = frameCache.get(frameKey(layer.uVarKey, layer.levelIdx || 0, dims, ti));
-            const vE = frameCache.get(frameKey(layer.vVarKey, layer.levelIdx || 0, dims, ti));
-            if (uE && vE) {
-              layer.uA = uE.arr; layer.uB = uE.arr;
-              layer.vA = vE.arr; layer.vB = vE.arr;
-              layer.blend = 0.0;
-              layer.meta = uE.meta;
-              layer.hasData = true;
-            }
-          }
-        }
-
-        render(true);
-
-        const ctx = cardCanvases[i].getContext('2d');
-        ctx.drawImage(basemapSnap, 0, 0, tileW, tileH);
+      const ctx = cardCanvases[i].getContext('2d');
+      ctx.drawImage(basemapSnap, 0, 0, tileW, tileH);
+      ctx.save();
+      if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
+        ctx.globalCompositeOperation = renderQuality.blendMode;
+      }
+      ctx.drawImage(canvas, 0, 0, tileW, tileH);
+      ctx.restore();
+      if (topOvSnap) {
+        ctx.drawImage(topOvSnap, 0, 0, tileW, tileH);
+      }
+      if (staticOvSnap) {
+        ctx.drawImage(staticOvSnap, 0, 0, tileW, tileH);
+      }
+      if (hasDynOverlay) {
         ctx.save();
-        if (renderQuality.blendMode === 'multiply' || renderQuality.blendMode === 'screen') {
-          ctx.globalCompositeOperation = renderQuality.blendMode;
-        }
-        ctx.drawImage(canvas, 0, 0, tileW, tileH);
+        ctx.scale(tileW / srcW, tileH / srcH);
+        renderOverlay(ctx, srcW, srcH, 'dynamic');
         ctx.restore();
-        if (topOvSnap) {
-          ctx.drawImage(topOvSnap, 0, 0, tileW, tileH);
-        }
-        if (staticOvSnap) {
-          ctx.drawImage(staticOvSnap, 0, 0, tileW, tileH);
-        }
-        if (hasDynOverlay) {
-          ctx.save();
-          ctx.scale(tileW / srcW, tileH / srcH);
-          renderOverlay(ctx, srcW, srcH, 'dynamic');
-          ctx.restore();
-        }
-
-        if (!liveTime && overrideTimeIdx !== null && opts.anchorTimeIdx !== undefined && cardHeaders[i]) {
-          const pLbl = timesList[panelT] || `Step ${panelT + 1}`;
-          cardHeaders[i].textContent = spec.dimPrefix ? `${spec.dimPrefix} • ${pLbl}` : `[${panelT + 1}] ${pLbl}`;
-        }
-        const cardTitle = cardHeaders[i] ? cardHeaders[i].textContent : (spec.title || `Panel ${i + 1}`);
-        renderedPanels.push({ title: cardTitle, canvas: cardCanvases[i] });
       }
 
-      const requestedCols = Number(opts.cols || 0);
-      const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
-      const computedCols = (lastPanelGridData && lastPanelGridData.cols)
-        ? lastPanelGridData.cols
-        : (requestedCols > 0
-          ? requestedCols
-          : Math.max(1, Math.floor((pgContainer.clientWidth || 1200) / (minW + 10))));
-      lastPanelGridData = {
-        cols: computedCols,
-        panels: renderedPanels,
-        gridTitle: titleNow,
-        primary,
-      };
-      pgStatusEl.textContent = `${renderedPanels.length} panels ready — scrub bottom time bar to update live`;
-
-      // Quietly prefetch next time step in background for smooth playback
-      if (liveTime && numTimes > 1) {
-        const nextT = (activeT + 1) % numTimes;
-        for (let i = 0; i < panelPlans.length; i++) {
-          const { layerDims } = panelPlans[i];
-          for (let li = 0; li < layers.length; li++) {
-            const layer = layers[li];
-            if (!layer.visible) continue;
-            const ti = Math.min(nextT, Math.max(0, (layer.numTimes || numTimes) - 1));
-            if (layer.type === 'scalar' && layer.varKey) {
-              fetchFrameCached(layer.varKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
-            } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
-              fetchFrameCached(layer.uVarKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
-              fetchFrameCached(layer.vVarKey, layer.levelIdx || 0, ti, layerDims[li]).catch(() => {});
-            }
-          }
-        }
+      if (!liveTime && overrideTimeIdx !== null && opts.anchorTimeIdx !== undefined && cardHeaders[i]) {
+        const pLbl = timesList[panelT] || `Step ${panelT + 1}`;
+        cardHeaders[i].textContent = spec.dimPrefix ? `${spec.dimPrefix} • ${pLbl}` : `[${panelT + 1}] ${pLbl}`;
       }
-    } finally {
-      playback.smooth = prevSmooth;
+      const cardTitle = cardHeaders[i] ? cardHeaders[i].textContent : (spec.title || `Panel ${i + 1}`);
+      renderedPanels.push({ title: cardTitle, canvas: cardCanvases[i] });
     }
+
+    const requestedCols = Number(opts.cols || 0);
+    const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
+    const computedCols = lastPanelGridData?.cols || requestedCols ||
+      Math.max(1, Math.floor((pgContainer.clientWidth || 1200) / (minW + 10)));
+    lastPanelGridData = { cols: computedCols, panels: renderedPanels, gridTitle: titleNow, primary };
+    pgStatusEl.textContent = `${renderedPanels.length} panels ready — scrub bottom time bar to update live`;
     return { timeLabel: tLabel, count: renderedPanels.length };
   }
 
   async function renderPanelGrid(panelSpecs, opts = {}) {
     if (!panelSpecs || !panelSpecs.length || !layers.length) return 0;
-    setPlayback({ playing: false });
+    setPlayback({ playing: false, restoreQuality: false });
     stopPanelGridPlayback();
 
     const minW = Math.max(200, Math.round(opts.minPanelWidth || 340));
@@ -5386,13 +5973,36 @@
 
   // ---------------- 11. Public API exposed to NiceGUI parent ----------------
   window.MetPlotGL = {
-    syncLayers(layerSpecs, activeId, maxTimes, fitBounds = false) {
+    getPlaybackStats,
+    followPlaybackTime,
+    syncLayers(layerSpecs, activeId, maxTimes, fitBounds = false, generation = frameGeneration) {
+      if (generation !== frameGeneration) {
+        frameGeneration = generation;
+        frameCache.clear();
+        cacheBytes = 0;
+        neededFrameKeys.clear();
+        clearGpuTexCache();
+        for (const layer of layers) {
+          if (layer.cmapTex && gl) gl.deleteTexture(layer.cmapTex);
+        }
+        layers = [];
+        currentT = 0;
+      }
       // Preserve GPU textures & cached grids for existing layer IDs
       const byId = new Map(layers.map(l => [l.id, l]));
       const nextLayers = [];
       for (const spec of layerSpecs) {
         const prev = byId.get(spec.id) || {};
         const merged = { ...prev, ...spec };
+        if (!merged.visible) {
+          merged.hasData = false;
+          merged.gridA = null;
+          merged.gridB = null;
+          merged.windA = null;
+          merged.windB = null;
+          merged._streamState = null;
+          merged._staticStreamCache = null;
+        }
         if (merged.type === 'scalar') {
           const prevStopsJson = prev._stopsJson || '';
           const newStopsJson = JSON.stringify(spec.cmapStops || []);
@@ -5414,6 +6024,8 @@
         clearGpuTexCache();
       }
       layers = nextLayers;
+      evictCacheIfNeeded();
+      trimGpuTexCache();
       activeLayerId = activeId;
       numTimes = Math.max(1, Number(maxTimes || 1));
       return loadAllLayersAtTime(currentT, fitBounds);
@@ -5445,11 +6057,11 @@
       }
     },
 
-    loadTime(tFloat, fitBounds = false) {
+    loadTime(tFloat, fitBounds = false, native = false) {
       if (panelGridActive) {
         return renderPanelGridPass(Math.round(tFloat));
       }
-      return loadAllLayersAtTime(tFloat, fitBounds);
+      return loadAllLayersAtTime(tFloat, fitBounds, native);
     },
 
     setPlayback(cfg) {

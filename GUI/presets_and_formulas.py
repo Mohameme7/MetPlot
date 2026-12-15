@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from theme import normalize_theme, read_custom_themes, validate_custom_theme
+
 logger = logging.getLogger(__name__)
 
 PRESETS_PATH = Path.home() / ".metplot_cache" / "user_presets.json"
@@ -445,6 +447,7 @@ class PresetStore:
             "map_layers": json.loads(json.dumps(DEFAULT_MAP_LAYERS)),
             "figure_layouts": {},
             "custom_colormaps": {},
+            "custom_themes": {},
             "settings": {"estimate_download_size": True},
         }
         self.load()
@@ -455,6 +458,8 @@ class PresetStore:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            custom_themes = raw.get("custom_themes")
+            self.data["custom_themes"] = read_custom_themes(custom_themes) if isinstance(custom_themes, dict) else {}
             for section in (
                 "unified_ids",
                 "download_bundles",
@@ -601,6 +606,28 @@ class PresetStore:
     def get_setting(self, key: str, default: Any = None) -> Any:
         """Read an application setting from user_presets.json."""
         return self.data.setdefault("settings", {}).get(key, default)
+
+    @property
+    def custom_themes(self) -> dict[str, dict[str, str]]:
+        """Return the stored custom application palettes."""
+        return self.data["custom_themes"]
+
+    def save_custom_theme(self, name: str, palette: dict, original: str | None = None) -> str:
+        """Save and activate a custom palette without replacing another theme."""
+        name = name.strip()
+        colors = validate_custom_theme(name, palette)
+        if any(key.casefold() == name.casefold() for key in self.custom_themes if key != original):
+            raise ValueError("A custom theme with that name already exists.")
+        if original is not None:
+            self.custom_themes.pop(original, None)
+        self.custom_themes[name] = colors
+        self.set_setting("theme", name)
+        return name
+
+    def delete_custom_theme(self, name: str) -> None:
+        """Delete a custom palette and reset the active theme if necessary."""
+        self.custom_themes.pop(name, None)
+        self.set_setting("theme", normalize_theme(self.get_setting("theme"), self.custom_themes))
 
     def set_setting(self, key: str, value: Any) -> None:
         """Persist an application setting into user_presets.json."""
@@ -845,6 +872,7 @@ class PresetStore:
             "map_layers": json.loads(json.dumps(DEFAULT_MAP_LAYERS)),
             "figure_layouts": {},
             "custom_colormaps": {},
+            "custom_themes": {},
             "settings": {"estimate_download_size": True},
         }
         sections = (
@@ -855,12 +883,15 @@ class PresetStore:
             "map_layers",
             "figure_layouts",
             "custom_colormaps",
+            "custom_themes",
             "settings",
         )
         counts: dict[str, int] = {}
         for sec in sections:
             incoming = raw.get(sec)
             if isinstance(incoming, dict):
+                if sec == "custom_themes":
+                    incoming = read_custom_themes(incoming)
                 if merge:
                     self.data.setdefault(sec, {}).update(incoming)
                 else:

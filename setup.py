@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="MetPlot",
-    version="0.2.0a1",
+    version="0.2.0a2",
     author="Mohameme7",
     author_email="mohameme7@gmail.com",
     description="Meteorological plotting and NWP/satellite downloading toolkit",
@@ -29,6 +29,7 @@ setup(
             "customtkinter>=5.2",
             "nicegui>=3.16,<4",
             "opencv-python-headless>=4.9",
+            "psutil>=5.9",
             "pywebview==5.4",
         ],
     },

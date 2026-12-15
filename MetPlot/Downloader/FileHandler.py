@@ -1,9 +1,49 @@
+import bz2
 import os
 import shutil
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+
+
+def stream_append_file(
+    src_path: str | Path,
+    dst_fh,
+    *,
+    decompress_bz2: bool = False,
+    buf_size: int = 1024 * 1024,
+) -> int:
+    """Stream bytes from src_path into an open binary file handle, optionally decompressing bz2."""
+    written = 0
+    with open(src_path, "rb") as src_fh:
+        first = src_fh.read(buf_size)
+        if not first:
+            return 0
+        if decompress_bz2 and first.startswith(b"BZh"):
+            decompressor = bz2.BZ2Decompressor()
+            out = decompressor.decompress(first)
+            if out:
+                dst_fh.write(out)
+                written += len(out)
+            while True:
+                block = src_fh.read(buf_size)
+                if not block:
+                    break
+                out = decompressor.decompress(block)
+                if out:
+                    dst_fh.write(out)
+                    written += len(out)
+        else:
+            dst_fh.write(first)
+            written += len(first)
+            while True:
+                block = src_fh.read(buf_size)
+                if not block:
+                    break
+                dst_fh.write(block)
+                written += len(block)
+    return written
 
 
 class GribCreation:
@@ -13,13 +53,41 @@ class GribCreation:
         self.merge_grib_files()
 
     def merge_grib_files(self) -> str:
-        """Merge multiple GRIB byte chunks directly into one GRIB file.
-        """
+        """Merge multiple GRIB byte chunks directly into one GRIB file."""
         with open(self.FileName, "wb") as outfile:
             for grib_content in self.Data:
                 if grib_content:
                     outfile.write(grib_content)
         return self.FileName
+
+    @staticmethod
+    def merge_files(
+        paths: list[str | Path | None],
+        filename: str | Path,
+        *,
+        decompress_bz2: bool = False,
+        unlink_sources: bool = False,
+        buf_size: int = 1024 * 1024,
+    ) -> str:
+        """Stream-concatenate downloaded chunk files on disk into one output file."""
+        out_path = Path(filename)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "wb") as outfile:
+            for item in paths:
+                if not item:
+                    continue
+                src = Path(item)
+                if not src.is_file():
+                    continue
+                try:
+                    stream_append_file(src, outfile, decompress_bz2=decompress_bz2, buf_size=buf_size)
+                finally:
+                    if unlink_sources:
+                        try:
+                            src.unlink()
+                        except OSError:
+                            pass
+        return str(out_path)
 
 
 def _resolve_wgrib2(base_dir: Path) -> Path:

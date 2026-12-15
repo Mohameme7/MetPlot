@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import json
+import os
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -180,6 +183,74 @@ def get_model(
     return spec._factory(html=html, timeout=timeout)
 
 
+def download_urls_to_file(
+    parser: WeatherModel,
+    urls: list[Any],
+    selection: Selection,
+    output_path: str | Path,
+    *,
+    cancel_event: Any = None,
+    stats_callback: Callable[[int], None] | None = None,
+    strict: bool = False,
+) -> bool:
+    """Stream URLs for a Selection directly to disk, assemble, and finalize output_path."""
+    from MetPlot.Downloader.MemoryDownload import Downloader
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = out.parent / f".{out.name}.{uuid.uuid4().hex[:8]}.part"
+
+    try:
+        if parser.can_stream_concat():
+            with Downloader(
+                urls,
+                selection.queue,
+                cancel_event=cancel_event,
+                stats_callback=stats_callback,
+            ) as dl:
+                succeeded, failed = dl.download_to_file(
+                    staging,
+                    decompress_bz2=parser.decompress_bz2_chunks,
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if strict and failed:
+                raise RuntimeError(
+                    f"{failed} of {len(urls)} download requests failed; no output was written"
+                )
+            if succeeded == 0:
+                raise RuntimeError("No valid data chunks were downloaded")
+        else:
+            with tempfile.TemporaryDirectory(prefix=".metplot_dl_", dir=str(out.parent)) as tmp_dir:
+                with Downloader(
+                    urls,
+                    selection.queue,
+                    cancel_event=cancel_event,
+                    stats_callback=stats_callback,
+                ) as dl:
+                    chunk_paths = dl.download_to_dir(tmp_dir)
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                failed = sum(1 for p in chunk_paths if p is None)
+                if strict and failed:
+                    raise RuntimeError(
+                        f"{failed} of {len(chunk_paths)} download requests failed; no output was written"
+                    )
+                wrote = parser.assemble_files(chunk_paths, staging, sel=selection)
+                if not wrote:
+                    raise RuntimeError("No valid data chunks remained after postprocessing")
+
+        os.replace(str(staging), str(out))
+        parser.finalize(str(out), selection)
+        return True
+    finally:
+        if staging.exists():
+            try:
+                staging.unlink()
+            except OSError:
+                pass
+
+
 def download(
     model: str | WeatherModel,
     selection: Selection,
@@ -190,28 +261,20 @@ def download(
     stats_callback: Callable[[int], None] | None = None,
     strict: bool = True,
 ) -> Path:
-    """Download a Selection for a model, run postprocess/finalize, and return the output Path."""
-    from MetPlot.Downloader.FileHandler import GribCreation
-    from MetPlot.Downloader.MemoryDownload import Downloader
-
+    """Download a Selection for a model by streaming to disk, and return the output Path."""
     parser = model if isinstance(model, WeatherModel) else get_model(model, html=html)
     links = parser.build_urls(selection)
     if not links:
         raise ValueError("Selection produced no download URLs")
 
-    with Downloader(links, cancel_event=cancel_event, stats_callback=stats_callback) as dl:
-        raw_chunks = dl.submit_downloads()
-
-    failed = sum(1 for chunk in raw_chunks if not chunk)
-    if strict and failed:
-        raise RuntimeError(f"{failed} of {len(raw_chunks)} download requests failed; no output was written")
-
-    chunks = parser.postprocess(raw_chunks)
-    if not chunks or all(not chunk for chunk in chunks):
-        raise RuntimeError("No valid data chunks remained after postprocessing")
-
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    GribCreation(chunks, str(out))
-    parser.finalize(str(out), selection)
+    download_urls_to_file(
+        parser,
+        links,
+        selection,
+        out,
+        cancel_event=cancel_event,
+        stats_callback=stats_callback,
+        strict=strict,
+    )
     return out

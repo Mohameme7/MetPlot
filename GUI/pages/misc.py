@@ -15,6 +15,7 @@ from typing import Callable
 from nicegui import run as run_nc, ui
 
 from components.navbar import global_navbar
+from playback_cache import DEFAULT_DISK_GB, PROFILES, disk_limit_gb
 from plotting_backend import (
     BUILTIN_COLORMAPS,
     build_stops_from_editor,
@@ -24,8 +25,8 @@ from plotting_backend import (
     reverse_cmap_stops,
     stops_to_editor_points,
 )
-from state import custom_colormaps, file_select_open, file_select_save, preset_store
-from theme import THEMES, normalize_theme, theme_css
+from state import configure_plot_playback, custom_colormaps, dataset_mgr, file_select_open, file_select_save, preset_store
+from components.theme_editor import build_theme_panel
 
 
 def _render_cmap_preview_js(
@@ -824,9 +825,11 @@ def settings_page() -> None:
                     "font-size: 12px; color: #94a3b8; word-break: break-all; flex: 1; min-width: 220px;"
                 )
 
-                def _reload_presets() -> None:
-                    preset_store.load()
+                async def _reload_presets() -> None:
+                    await run_nc.io_bound(preset_store.load)
+                    await run_nc.io_bound(configure_plot_playback)
                     render_all_tabs()
+                    await refresh_themes()
                     ui.notify("Reloaded presets from disk.", type="positive")
 
                 def _open_presets_folder() -> None:
@@ -870,8 +873,10 @@ def settings_page() -> None:
                                 counts = await run_nc.io_bound(
                                     preset_store.import_backup, src, mode_sel.value == "merge"
                                 )
+                                await run_nc.io_bound(configure_plot_playback)
                                 idlg.close()
                                 render_all_tabs()
+                                await refresh_themes()
                                 total = sum(counts.values())
                                 ui.notify(f"Imported backup ({total} entries across {len(counts)} sections).", type="positive")
                             except Exception as exc:
@@ -915,6 +920,52 @@ def settings_page() -> None:
                     ),
                 ).props("dense")
 
+        with ui.card().classes("w-full").style(
+            "padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px;"
+        ):
+            ui.label("PLOT PLAYBACK").style("font-size: 11px; font-weight: 700; color: #f87171;")
+
+            def save_playback_settings(profile_name: str, enabled: bool, limit: int, stats: bool) -> None:
+                preset_store.set_setting("playback_profile", profile_name)
+                preset_store.set_setting("playback_disk_enabled", enabled)
+                preset_store.set_setting("playback_disk_gb", limit)
+                preset_store.set_setting("playback_stats", stats)
+                configure_plot_playback()
+
+            async def apply_playback_settings() -> None:
+                await run_nc.io_bound(
+                    save_playback_settings, profile.value, disk_enabled.value,
+                    disk_limit_gb(disk_size.value), playback_stats.value,
+                )
+                ui.notify("Playback settings saved. Reopen the plot for the new display profile.", type="positive")
+
+            async def clear_playback_cache() -> None:
+                try:
+                    await run_nc.io_bound(dataset_mgr.playback_disk_cache.clear)
+                    ui.notify("Playback disk cache cleared.", type="positive")
+                except OSError as exc:
+                    ui.notify(str(exc), type="negative")
+
+            chosen_profile = str(preset_store.get_setting("playback_profile", "balanced"))
+            with ui.row().classes("items-center gap-4 flex-wrap"):
+                profile = ui.select(
+                    {name: f"{name.title()} ({options['ramGB']:g} GB RAM target)" for name, options in PROFILES.items()},
+                    value=chosen_profile if chosen_profile in PROFILES else "balanced",
+                    label="Performance profile",
+                ).props("outlined dense").classes("min-w-64")
+                disk_enabled = ui.switch("Cache decoded frames on disk", value=bool(
+                    preset_store.get_setting("playback_disk_enabled", True)
+                )).props("dense")
+                disk_size = ui.number("Disk limit (GB)", min=1, max=100, step=1, precision=0, value=disk_limit_gb(
+                    preset_store.get_setting("playback_disk_gb", DEFAULT_DISK_GB)
+                )).props("outlined dense").classes("w-32")
+                ui.button("Apply", on_click=apply_playback_settings).props("dense no-caps")
+                ui.button("Clear playback cache", icon="delete_outline", on_click=clear_playback_cache).props("dense no-caps flat")
+            playback_stats = ui.switch("Show playback statistics", value=bool(
+                preset_store.get_setting("playback_stats", False)
+            )).props("dense")
+            ui.label(f"Decoded frames are cached on demand in {dataset_mgr.playback_disk_cache.directory}.").classes("text-xs opacity-75")
+
         with ui.card().style(
             "width: 100%; padding: 16px 18px; background: #18181b; border: 1px solid #27272a; border-radius: 10px;"
         ):
@@ -928,51 +979,7 @@ def settings_page() -> None:
 
             with ui.tab_panels(stabs, value=t_formulas).classes("w-full").style("background: transparent;"):
                 with ui.tab_panel(t_themes).style("padding: 12px 2px;"):
-                    ui.label("Application theme").style("font-size: 17px; font-weight: 700;")
-                    ui.label("Choose an interface color scheme. Your selection is saved and applied immediately.").style(
-                        "font-size: 12px; color: #94a3b8;"
-                    )
-
-                    theme_buttons = {}
-                    theme_icons = {}
-
-                    async def _change_theme(selected: str) -> None:
-                        preset_store.set_setting("theme", selected)
-                        await ui.run_javascript(
-                            f"window.__metplotSetTheme({json.dumps(selected)}, {json.dumps(theme_css(selected))})"
-                        )
-                        for name, button in theme_buttons.items():
-                            if name == selected:
-                                button.classes(add="mp-theme-selected")
-                            else:
-                                button.classes(remove="mp-theme-selected")
-                            theme_icons[name].set_visibility(name == selected)
-                        ui.notify(f"{selected} theme applied.", type="positive")
-
-                    active_theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
-                    with ui.row().classes("w-full flex-wrap gap-3 q-mt-md"):
-                        for theme_name, palette in THEMES.items():
-                            with ui.button(on_click=lambda name=theme_name: _change_theme(name)).props(
-                                "unelevated no-caps"
-                            ).classes("mp-theme-preview" + (" mp-theme-selected" if theme_name == active_theme else "")).style(
-                                f"--mp-preview-surface: {palette['surface']}; --mp-preview-text: {palette['text']}; "
-                                f"--mp-preview-accent: {palette['accent']}; --mp-preview-bg: {palette['bg']}; "
-                                "width: 160px; min-height: 88px; padding: 12px; border-radius: 10px; "
-                                "border: 1px solid var(--mp-preview-border);"
-                            ) as theme_button:
-                                with ui.column().classes("w-full gap-2"):
-                                    with ui.row().classes("w-full items-center justify-between no-wrap"):
-                                        ui.label(theme_name).style("font-size: 13px; font-weight: 700;")
-                                        selected_icon = ui.icon("check_circle", size="18px").style(
-                                            "color: var(--mp-preview-accent);"
-                                        )
-                                    ui.element("div").classes("w-full").style(
-                                        "height: 8px; border-radius: 99px; "
-                                        "background: linear-gradient(90deg, var(--mp-preview-bg), var(--mp-preview-accent));"
-                                    )
-                            theme_buttons[theme_name] = theme_button
-                            theme_icons[theme_name] = selected_icon
-                            selected_icon.set_visibility(theme_name == active_theme)
+                    refresh_themes = build_theme_panel(preset_store)
 
                 with ui.tab_panel(t_formulas).style("padding: 12px 2px;"):
                     with ui.row().classes("w-full items-center gap-2 mb-2 flex-wrap"):

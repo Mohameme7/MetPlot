@@ -23,7 +23,7 @@ from state import (
     script_library,
     script_runner,
 )
-from theme import normalize_theme
+from theme import theme_scheme
 
 
 async def open_script_studio_dialog(ctx: SimpleNamespace) -> None:
@@ -60,8 +60,8 @@ async def open_script_studio_dialog(ctx: SimpleNamespace) -> None:
     default_tpl = script_library.list_builtin_names()[0]
     init_name, init_code, _ = script_library.load_script(f"builtin:{default_tpl}")
 
-    cur_theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
-    cm_theme = "basicLight" if cur_theme == "Light" else "vscodeDark"
+    scheme = theme_scheme(preset_store.get_setting("theme"), preset_store.custom_themes)
+    cm_theme = "basicLight" if scheme == "light" else "vscodeDark"
 
     dlg_state: dict[str, Any] = {
         "script_id": f"builtin:{default_tpl}",

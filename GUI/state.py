@@ -11,6 +11,7 @@ import webview
 from nicegui import app, ui
 
 from figure_builder import FigureLayoutStore, LabelFormulaEngine
+from playback_cache import DEFAULT_DISK_GB, disk_limit_gb
 from plotting_backend import DatasetManager, ExportSessionManager, GridWebSocketServer
 from presets_and_formulas import PresetStore
 from script_engine import ScriptLibrary, ScriptRunner
@@ -31,6 +32,18 @@ except Exception as exc:
 dataset_mgr = DatasetManager()
 export_mgr = ExportSessionManager()
 preset_store = PresetStore()
+
+
+def configure_plot_playback() -> None:
+    """Apply the persisted playback settings to the shared frame pipeline."""
+    limit = disk_limit_gb(preset_store.get_setting("playback_disk_gb", DEFAULT_DISK_GB))
+    dataset_mgr.configure_playback(
+        str(preset_store.get_setting("playback_profile", "balanced")),
+        limit if preset_store.get_setting("playback_disk_enabled", True) else 0,
+    )
+
+
+configure_plot_playback()
 figure_layout_store = FigureLayoutStore(preset_store)
 label_formula_engine = LabelFormulaEngine()
 script_library = ScriptLibrary()

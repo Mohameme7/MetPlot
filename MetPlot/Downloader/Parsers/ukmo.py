@@ -220,6 +220,46 @@ class UKMOUSE(UKMO, WeatherModel):
                     ds = ds.sel(longitude=slice(lon_lo, lon_hi))
         return ds
 
+    def _open_chunk_path(self, path: str | os.PathLike[str], catalog_var: str, sel: Selection | None) -> xr.Dataset | None:
+        """Open a single downloaded UKMO NetCDF file from disk, subsetting levels and bbox."""
+        with xr.open_dataset(str(path)) as raw:
+            drop_cols = [c for c in _DROP_AUX_VARS if c in raw.variables]
+            ds = raw.drop_vars(drop_cols, errors="ignore")
+
+            data_var_names = [
+                name
+                for name, da in ds.data_vars.items()
+                if "latitude" in da.dims and "longitude" in da.dims
+            ]
+            if not data_var_names:
+                return None
+
+            primary_name = data_var_names[0]
+            ds = ds[[primary_name]]
+
+            if sel is not None and sel.levels and "pressure" in ds.dims:
+                wanted_pa = self._parse_pressure_levels_pa(sel.levels)
+                if wanted_pa:
+                    avail_pa = np.asarray(ds.coords["pressure"].values, dtype=float)
+                    matched = [
+                        float(p)
+                        for p in avail_pa
+                        if any(abs(float(p) - w) <= 1.0 for w in wanted_pa)
+                    ]
+                    if matched:
+                        ds = ds.sel(pressure=matched)
+
+            if sel is not None and sel.subregion and len(sel.subregion) == 4:
+                ds = self._crop_dataset(ds, sel.subregion)
+
+            if "time" in ds.coords and "time" not in ds.dims:
+                ds = ds.expand_dims("time")
+
+            if primary_name != catalog_var:
+                ds = ds.rename({primary_name: catalog_var})
+
+            return ds.load()
+
     def _open_chunk_dataset(self, chunk: bytes, catalog_var: str, sel: Selection | None) -> xr.Dataset | None:
         if not chunk:
             return None
@@ -228,48 +268,71 @@ class UKMOUSE(UKMO, WeatherModel):
         try:
             tmp_in.write(chunk)
             tmp_in.close()
-            with xr.open_dataset(tmp_in.name) as raw:
-                drop_cols = [c for c in _DROP_AUX_VARS if c in raw.variables]
-                ds = raw.drop_vars(drop_cols, errors="ignore")
-
-                data_var_names = [
-                    name
-                    for name, da in ds.data_vars.items()
-                    if "latitude" in da.dims and "longitude" in da.dims
-                ]
-                if not data_var_names:
-                    return None
-
-                primary_name = data_var_names[0]
-                ds = ds[[primary_name]]
-
-                if sel is not None and sel.levels and "pressure" in ds.dims:
-                    wanted_pa = self._parse_pressure_levels_pa(sel.levels)
-                    if wanted_pa:
-                        avail_pa = np.asarray(ds.coords["pressure"].values, dtype=float)
-                        matched = [
-                            float(p)
-                            for p in avail_pa
-                            if any(abs(float(p) - w) <= 1.0 for w in wanted_pa)
-                        ]
-                        if matched:
-                            ds = ds.sel(pressure=matched)
-
-                if sel is not None and sel.subregion and len(sel.subregion) == 4:
-                    ds = self._crop_dataset(ds, sel.subregion)
-
-                if "time" in ds.coords and "time" not in ds.dims:
-                    ds = ds.expand_dims("time")
-
-                if primary_name != catalog_var:
-                    ds = ds.rename({primary_name: catalog_var})
-
-                return ds.load()
+            return self._open_chunk_path(tmp_in.name, catalog_var, sel)
         finally:
             try:
                 os.remove(tmp_in.name)
             except OSError:
                 pass
+
+    @staticmethod
+    def _merge_and_write_netcdf(by_var: dict[str, list[xr.Dataset]], output_path: str | os.PathLike[str]) -> bool:
+        """Concatenate per-variable datasets along time, merge them, and write directly to output_path."""
+        if not by_var:
+            return False
+
+        per_var_merged: list[xr.Dataset] = []
+        for dsets in by_var.values():
+            if len(dsets) == 1:
+                per_var_merged.append(dsets[0])
+            else:
+                combined = xr.concat(dsets, dim="time")
+                if "time" in combined.coords:
+                    combined = combined.sortby("time")
+                per_var_merged.append(combined)
+
+        merged = (
+            per_var_merged[0]
+            if len(per_var_merged) == 1
+            else xr.merge(per_var_merged, compat="override", join="outer")
+        )
+        try:
+            merged.to_netcdf(str(output_path))
+            return True
+        finally:
+            merged.close()
+
+    def assemble_files(
+        self,
+        chunk_paths,
+        output_path,
+        sel: Selection | None = None,
+    ) -> bool:
+        """Merge downloaded UKMO NetCDF files directly from disk into output_path."""
+        active_sel = sel if sel is not None else self._last_sel
+        by_var: dict[str, list[xr.Dataset]] = defaultdict(list)
+        try:
+            for i, path in enumerate(chunk_paths):
+                if not path or not os.path.isfile(path):
+                    continue
+                catalog_var = self._last_url_vars[i] if i < len(self._last_url_vars) else f"var_{i}"
+                try:
+                    ds = self._open_chunk_path(path, catalog_var, active_sel)
+                    if ds is not None:
+                        by_var[catalog_var].append(ds)
+                finally:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            if not by_var:
+                return False
+            os.makedirs(os.path.dirname(os.path.abspath(str(output_path))), exist_ok=True)
+            return self._merge_and_write_netcdf(by_var, output_path)
+        finally:
+            for ds_list in by_var.values():
+                for ds in ds_list:
+                    ds.close()
 
     def postprocess(self, chunks: list[bytes]) -> list[bytes]:
         """Merges downloaded UKMO NetCDF chunks into a single valid NetCDF byte stream."""
@@ -290,31 +353,14 @@ class UKMOUSE(UKMO, WeatherModel):
         if not by_var:
             return []
 
-        per_var_merged: list[xr.Dataset] = []
-        for dsets in by_var.values():
-            if len(dsets) == 1:
-                per_var_merged.append(dsets[0])
-            else:
-                combined = xr.concat(dsets, dim="time")
-                if "time" in combined.coords:
-                    combined = combined.sortby("time")
-                per_var_merged.append(combined)
-
-        merged = (
-            per_var_merged[0]
-            if len(per_var_merged) == 1
-            else xr.merge(per_var_merged, compat="override", join="outer")
-        )
-
         tmp_out = tempfile.NamedTemporaryFile(suffix=".nc", delete=False)
         tmp_out_path = tmp_out.name
         tmp_out.close()
         try:
-            merged.to_netcdf(tmp_out_path)
+            self._merge_and_write_netcdf(by_var, tmp_out_path)
             with open(tmp_out_path, "rb") as fh:
                 return [fh.read()]
         finally:
-            merged.close()
             for ds_list in by_var.values():
                 for ds in ds_list:
                     ds.close()

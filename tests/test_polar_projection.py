@@ -256,5 +256,5 @@ def test_plotmap_template_polar_shader_and_api_contracts() -> None:
     assert "function drawNonMercatorGraticule(" in html
     assert "function drawDiscRimAndLabels(" in html
     assert "function getProjectionState(" in html
-    assert "render(true, exportViewportSaved ? W : null, exportViewportSaved ? H : null);" in html
+    assert "render(true, hasExpSize ? W : null, hasExpSize ? H : null);" in html
     assert html.count("<script") == html.count("</script>")

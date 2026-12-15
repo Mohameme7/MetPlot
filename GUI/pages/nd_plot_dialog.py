@@ -24,7 +24,7 @@ from nd_plotter import (
     suggest_presets,
 )
 from state import custom_colormaps, dataset_mgr, file_select_save, preset_store
-from theme import normalize_theme
+from theme import theme_scheme
 
 LINE_COLOR_OPTIONS: dict[str, str] = {
     "#ffffff": "White",
@@ -106,8 +106,7 @@ async def open_nd_plot_dialog(ctx: SimpleNamespace) -> None:
     init_presets = suggest_presets(init_dim_info)
     first_preset = init_presets[0] if init_presets else None
 
-    cur_theme = normalize_theme(preset_store.get_setting("theme", "Dark"))
-    init_dark = cur_theme != "Light"
+    init_dark = theme_scheme(preset_store.get_setting("theme"), preset_store.custom_themes) == "dark"
     cmap_list = list_all_nd_colormaps(custom_colormaps)
 
     dims_list = init_dim_info["dims"]

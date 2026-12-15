@@ -12,10 +12,9 @@ from typing import Any, Callable
 import webview
 from nicegui import app, run as run_nc, ui
 
-from MetPlot.Downloader.FileHandler import GribCreation
-from MetPlot.Downloader.MemoryDownload import Downloader
 from MetPlot.Downloader.Parsers.ModelAbstract import Selection, WeatherModel
 from MetPlot.Interpolation import GribInterpolator
+from MetPlot.models import download_urls_to_file
 
 
 class _SizeTracker:
@@ -233,16 +232,21 @@ def download(
     stats_callback: Callable[[int], None] | None = None,
     estimate_size: bool = True,
 ) -> None:
-    """Download a single Selection, concatenate chunks, and finalize the output file."""
+    """Download a single Selection by streaming directly to disk and finalizing the output file."""
     urls = model.build_urls(sel)
     if estimate_size and sel.size_var is not None:
         sel.size_var.value = model.estimate_size(urls, sel)
-    chunks = Downloader(urls, sel.queue, cancel_event=cancel_event, stats_callback=stats_callback).submit_downloads()
     if cancel_event is not None and cancel_event.is_set():
         return
-    chunks = model.postprocess(chunks)
-    GribCreation(chunks, filename)
-    model.finalize(filename, sel)
+    download_urls_to_file(
+        model,
+        urls,
+        sel,
+        filename,
+        cancel_event=cancel_event,
+        stats_callback=stats_callback,
+        strict=False,
+    )
 
 
 def download_multi_runs(
@@ -254,7 +258,7 @@ def download_multi_runs(
     stats_callback: Callable[[int], None] | None = None,
     estimate_size: bool = True,
 ) -> str:
-    """Download one or more (run_date, run) selections, streaming run-by-run to keep RAM low."""
+    """Download one or more (run_date, run) selections, streaming directly to disk to keep RAM low."""
     if len(selections) == 1:
         download(
             model,
@@ -285,14 +289,17 @@ def download_multi_runs(
                     break
                 tmp_run_file = str(parent / f".{stem}_run{idx}_{sel.run_date}_{sel.run}.tmp{suffix}")
                 try:
-                    chunks = Downloader(
-                        urls, sel.queue, cancel_event=cancel_event, stats_callback=stats_callback
-                    ).submit_downloads()
-                    if cancel_event is not None and cancel_event.is_set():
+                    ok = download_urls_to_file(
+                        model,
+                        urls,
+                        sel,
+                        tmp_run_file,
+                        cancel_event=cancel_event,
+                        stats_callback=stats_callback,
+                        strict=False,
+                    )
+                    if not ok or (cancel_event is not None and cancel_event.is_set()):
                         break
-                    chunks = model.postprocess(chunks)
-                    GribCreation(chunks, tmp_run_file)
-                    model.finalize(tmp_run_file, sel)
                     if os.path.exists(tmp_run_file):
                         with open(tmp_run_file, "rb") as rf:
                             while True:
@@ -316,14 +323,17 @@ def download_multi_runs(
         run_out = str(parent / f"{stem}_{tag}{suffix}")
         if idx == 0:
             first_out = run_out
-        chunks = Downloader(
-            urls, sel.queue, cancel_event=cancel_event, stats_callback=stats_callback
-        ).submit_downloads()
-        if cancel_event is not None and cancel_event.is_set():
+        ok = download_urls_to_file(
+            model,
+            urls,
+            sel,
+            run_out,
+            cancel_event=cancel_event,
+            stats_callback=stats_callback,
+            strict=False,
+        )
+        if not ok or (cancel_event is not None and cancel_event.is_set()):
             break
-        chunks = model.postprocess(chunks)
-        GribCreation(chunks, run_out)
-        model.finalize(run_out, sel)
     return first_out
 
 

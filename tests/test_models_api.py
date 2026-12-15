@@ -73,15 +73,57 @@ def test_download_helper_runs_full_pipeline(tmp_path: Path):
     sel = Selection(hours=[0, 6], variables=["t2m"], levels=[], run="00", run_date="20261213")
     out_file = tmp_path / "nested" / "test.grib2"
 
+    def _fake_download_to_dir(dest_dir):
+        p1 = Path(dest_dir) / "chunk_000000.part"
+        p2 = Path(dest_dir) / "chunk_000001.part"
+        p1.write_bytes(b"chunk1")
+        p2.write_bytes(b"chunk2")
+        return [p1, p2]
+
     fake_dl = MagicMock()
     fake_dl.__enter__.return_value = fake_dl
-    fake_dl.submit_downloads.return_value = [b"chunk1", b"chunk2"]
+    fake_dl.download_to_dir.side_effect = _fake_download_to_dir
 
     with patch("MetPlot.Downloader.MemoryDownload.Downloader", return_value=fake_dl):
         result = MetPlot.download(FakeModel(), sel, out_file)
 
     assert result == out_file
     assert out_file.read_bytes() == b"GRIBchunk1GRIBchunk2"
+    assert finalized == [(str(out_file), sel)]
+
+
+def test_download_helper_streams_directly_for_standard_model(tmp_path: Path):
+    finalized: list[tuple[str, Selection]] = []
+
+    class StandardModel(WeatherModel):
+        def build_urls(self, sel: Selection):
+            return ["https://example.test/a", "https://example.test/b"]
+
+        def run_options(self):
+            return {"20261213": ["00"]}
+
+        def forecast_hours(self, run_date, run):
+            return [0, 6]
+
+        def finalize(self, filename, sel):
+            finalized.append((filename, sel))
+
+    sel = Selection(hours=[0, 6], variables=["t2m"], levels=[], run="00", run_date="20261213")
+    out_file = tmp_path / "streamed" / "test.grib2"
+
+    def _fake_download_to_file(dest_path, **_kwargs):
+        Path(dest_path).write_bytes(b"GRIB1GRIB2")
+        return (2, 0)
+
+    fake_dl = MagicMock()
+    fake_dl.__enter__.return_value = fake_dl
+    fake_dl.download_to_file.side_effect = _fake_download_to_file
+
+    with patch("MetPlot.Downloader.MemoryDownload.Downloader", return_value=fake_dl):
+        result = MetPlot.download(StandardModel(), sel, out_file)
+
+    assert result == out_file
+    assert out_file.read_bytes() == b"GRIB1GRIB2"
     assert finalized == [(str(out_file), sel)]
 
 
@@ -99,9 +141,13 @@ def test_download_helper_raises_on_failed_chunks_by_default(tmp_path: Path):
     sel = Selection(hours=[0], variables=["t2m"], levels=[], run="00", run_date="20261213")
     out_file = tmp_path / "fail.grib2"
 
+    def _fake_partial_download(dest_path, **_kwargs):
+        Path(dest_path).write_bytes(b"GRIBok")
+        return (1, 1)
+
     fake_dl = MagicMock()
     fake_dl.__enter__.return_value = fake_dl
-    fake_dl.submit_downloads.return_value = [b"GRIBok", b""]
+    fake_dl.download_to_file.side_effect = _fake_partial_download
 
     with patch("MetPlot.Downloader.MemoryDownload.Downloader", return_value=fake_dl):
         with pytest.raises(RuntimeError, match="1 of 2 download requests failed"):
