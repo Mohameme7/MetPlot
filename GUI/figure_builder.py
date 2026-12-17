@@ -663,15 +663,24 @@ def _split_expr_and_format(token: str) -> tuple[str, str]:
 
 
 def _normalize_slice_geo(da: xr.DataArray, lat_dim: str, lon_dim: str) -> xr.DataArray:
-    """Normalize a 2D DataArray so longitudes are [-180, 180] ascending and latitudes ascending."""
+    """Normalize a 2D DataArray so longitudes are contiguous ascending and latitudes ascending."""
+    try:
+        from plotting_backend import normalize_longitude_axis
+    except ImportError:
+        from GUI.plotting_backend import normalize_longitude_axis
+
     out = da
     if lon_dim in out.coords:
         lons = np.asarray(out.coords[lon_dim].values, dtype=np.float64)
-        if lons.size > 0 and np.nanmax(lons) > 180.001:
-            lons = ((lons + 180.0) % 360.0) - 180.0
-            out = out.assign_coords({lon_dim: lons})
-        if lons.size > 1:
-            out = out.sortby(lon_dim)
+        lons_norm, lon_split, lon_order, flip_lon = normalize_longitude_axis(lons)
+        if lon_split is not None:
+            ord_lon = (np.arange(lons_norm.size) + lon_split) % lons_norm.size
+            out = out.isel({lon_dim: ord_lon})
+        elif lon_order is not None:
+            out = out.isel({lon_dim: lon_order})
+        elif flip_lon:
+            out = out.isel({lon_dim: slice(None, None, -1)})
+        out = out.assign_coords({lon_dim: lons_norm})
     if lat_dim in out.coords and out.sizes.get(lat_dim, 0) > 1:
         out = out.sortby(lat_dim)
     return out

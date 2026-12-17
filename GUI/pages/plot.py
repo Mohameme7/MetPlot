@@ -729,18 +729,52 @@ async def plot_page():
         if persist:
             _save_session_snapshot(persist_disk=False)
 
-    busy_ui: dict = {"row": None, "lbl": None}
+    busy_ui: dict = {
+        "row": None,
+        "lbl": None,
+        "bar": None,
+        "overlay": None,
+        "ov_lbl": None,
+        "ov_bar": None,
+        "ov_det": None,
+    }
 
-    def set_busy(msg: str | None) -> None:
+    def set_busy(msg: str | None, progress: float | None = None, detail: str | None = None) -> None:
+        """Show or hide the toolbar busy pill and optional floating progress bar overlay."""
         row = busy_ui.get("row")
         lbl = busy_ui.get("lbl")
+        bar = busy_ui.get("bar")
+        ov = busy_ui.get("overlay")
+        ov_lbl = busy_ui.get("ov_lbl")
+        ov_bar = busy_ui.get("ov_bar")
+        ov_det = busy_ui.get("ov_det")
         if row is None or lbl is None:
             return
         if msg:
             lbl.set_text(msg)
             row.set_visibility(True)
+            if progress is not None:
+                frac = max(0.0, min(1.0, float(progress)))
+                if bar is not None:
+                    bar.set_value(frac)
+                    bar.set_visibility(True)
+                if ov is not None and ov_lbl is not None and ov_bar is not None and ov_det is not None:
+                    ov_lbl.set_text(msg)
+                    ov_bar.set_value(frac)
+                    ov_det.set_text(detail or "")
+                    ov_det.set_visibility(bool(detail))
+                    ov.set_visibility(True)
+            else:
+                if bar is not None:
+                    bar.set_visibility(False)
+                if ov is not None:
+                    ov.set_visibility(False)
         else:
             row.set_visibility(False)
+            if bar is not None:
+                bar.set_visibility(False)
+            if ov is not None:
+                ov.set_visibility(False)
 
     def _all_cmap_names():
         return list(BUILTIN_COLORMAPS.keys()) + list(custom_colormaps.keys())
@@ -1135,7 +1169,28 @@ async def plot_page():
             cfg = ps.traj_cfg
             vi_clicked = int(data.get("viewIdx", 0))
             use_3d = bool(cfg.get("use_3d") and cfg.get("w_key"))
-            set_busy("Tracing 3D Omega RK4 air parcel trajectory..." if use_3d else "Tracing RK4 air parcel trajectory...")
+            mode_lbl = "3D Omega RK4 Trajectory" if use_3d else "2D RK4 Trajectory"
+            prog_state = {"done": 0, "total": 1, "detail": "Initializing..."}
+
+            def _on_traj_progress(done: int, total: int, detail: str) -> None:
+                prog_state["done"] = int(done)
+                prog_state["total"] = max(1, int(total))
+                prog_state["detail"] = str(detail)
+
+            def _poll_traj_progress() -> None:
+                dn = prog_state["done"]
+                tot = prog_state["total"]
+                frac = max(0.0, min(1.0, dn / tot))
+                pct = int(round(frac * 100))
+                det = prog_state["detail"]
+                set_busy(
+                    f"Tracing {mode_lbl}... {pct}%",
+                    progress=frac,
+                    detail=f"Step {dn}/{tot} • {det}" if det else f"Step {dn}/{tot}",
+                )
+
+            set_busy(f"Tracing {mode_lbl}... 0%", progress=0.0, detail="Initializing...")
+            prog_timer = ui.timer(0.1, _poll_traj_progress)
             try:
                 res = await run_nc.io_bound(
                     dataset_mgr.compute_air_trajectory,
@@ -1153,6 +1208,7 @@ async def plot_page():
                     cfg.get("start_pressure_hpa") if use_3d else None,
                     cfg.get("level_dim") if use_3d else None,
                     bool(cfg.get("vertical_cluster", False)) if use_3d else False,
+                    _on_traj_progress,
                 )
                 lid = f"traj_{ps.next_layer_num}"
                 ps.next_layer_num += 1
@@ -1192,6 +1248,7 @@ async def plot_page():
             except Exception as exc:
                 ui.notify(f"Trajectory failed: {exc}", type="negative")
             finally:
+                prog_timer.cancel()
                 set_busy(None)
 
     async def _on_xsec_picked(e):
@@ -1709,23 +1766,48 @@ async def plot_page():
                 "color_mode": "pressure",
             }
 
-            traj_res = await run_nc.io_bound(
-                dataset_mgr.compute_air_trajectory,
-                demo_cfg["u_key"],
-                demo_cfg["v_key"],
-                demo_cfg["start_lat"],
-                demo_cfg["start_lon"],
-                demo_cfg["start_time_idx"],
-                demo_cfg["direction"],
-                {"isobaricInhPa": 2},
-                6,
-                bool(demo_cfg["cluster"]),
-                float(demo_cfg["max_days"]),
-                demo_cfg["w_key"],
-                demo_cfg["start_pressure_hpa"],
-                "isobaricInhPa",
-                bool(demo_cfg["vertical_cluster"]),
-            )
+            demo_prog = {"done": 0, "total": 1, "detail": "Tracing 3D Omega Demo..."}
+
+            def _on_demo_progress(done: int, total: int, detail: str) -> None:
+                demo_prog["done"] = int(done)
+                demo_prog["total"] = max(1, int(total))
+                demo_prog["detail"] = str(detail)
+
+            def _poll_demo_progress() -> None:
+                dn = demo_prog["done"]
+                tot = demo_prog["total"]
+                frac = max(0.0, min(1.0, dn / tot))
+                pct = int(round(frac * 100))
+                det = demo_prog["detail"]
+                set_busy(
+                    f"Tracing 3D Omega Demo... {pct}%",
+                    progress=frac,
+                    detail=f"Step {dn}/{tot} • {det}" if det else f"Step {dn}/{tot}",
+                )
+
+            set_busy("Tracing 3D Omega Demo... 0%", progress=0.0, detail="Initializing...")
+            demo_timer = ui.timer(0.1, _poll_demo_progress)
+            try:
+                traj_res = await run_nc.io_bound(
+                    dataset_mgr.compute_air_trajectory,
+                    demo_cfg["u_key"],
+                    demo_cfg["v_key"],
+                    demo_cfg["start_lat"],
+                    demo_cfg["start_lon"],
+                    demo_cfg["start_time_idx"],
+                    demo_cfg["direction"],
+                    {"isobaricInhPa": 2},
+                    6,
+                    bool(demo_cfg["cluster"]),
+                    float(demo_cfg["max_days"]),
+                    demo_cfg["w_key"],
+                    demo_cfg["start_pressure_hpa"],
+                    "isobaricInhPa",
+                    bool(demo_cfg["vertical_cluster"]),
+                    _on_demo_progress,
+                )
+            finally:
+                demo_timer.cancel()
             lid = f"traj_{ps.next_layer_num}"
             ps.next_layer_num += 1
             ps.layers.append({
@@ -4115,9 +4197,12 @@ async def plot_page():
                     with ui.row().style("align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35);") as _busy_row:
                         ui.spinner("dots", size="xs", color="red-4")
                         _busy_lbl = ui.label("Working...").style("font-size: 11px; color: #fca5a5; font-weight: 600;")
+                        _busy_bar = ui.linear_progress(value=0.0, show_value=False, color="cyan-4").props("instant-feedback rounded").style("width: 72px; height: 5px;")
+                        _busy_bar.set_visibility(False)
                     _busy_row.set_visibility(False)
                     busy_ui["row"] = _busy_row
                     busy_ui["lbl"] = _busy_lbl
+                    busy_ui["bar"] = _busy_bar
 
                     def _toggle_figure_studio():
                         ctrl = studio_ref.get("ctrl")
@@ -4148,6 +4233,32 @@ async def plot_page():
                     "flex: 1; width: 100%; min-height: 0; display: grid; grid-template-columns: 1fr; "
                     "grid-template-rows: 1fr; gap: 0; background: #060b16; overflow: hidden;"
                 )
+
+                with ui.element("div").style(
+                    "position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 30; "
+                    "pointer-events: none; width: min(380px, calc(100% - 32px));"
+                ) as _prog_overlay:
+                    with ui.card().style(
+                        "background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px); "
+                        "border: 1px solid rgba(34, 211, 238, 0.45); border-radius: 10px; "
+                        "padding: 10px 14px; gap: 6px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);"
+                    ).classes("w-full"):
+                        with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                            ui.spinner("dots", size="xs", color="cyan-4")
+                            _ov_lbl = ui.label("Working...").style(
+                                "font-size: 12px; color: #f8fafc; font-weight: 700;"
+                            )
+                        _ov_bar = ui.linear_progress(
+                            value=0.0, show_value=False, color="cyan-5"
+                        ).props("instant-feedback rounded").classes("w-full")
+                        _ov_det = ui.label("").style(
+                            "font-size: 11px; color: #94a3b8; font-weight: 500;"
+                        )
+                _prog_overlay.set_visibility(False)
+                busy_ui["overlay"] = _prog_overlay
+                busy_ui["ov_lbl"] = _ov_lbl
+                busy_ui["ov_bar"] = _ov_bar
+                busy_ui["ov_det"] = _ov_det
 
                 with ui.column().style(
                     "position: absolute; inset: 0; z-index: 20; align-items: center; justify-content: center; "

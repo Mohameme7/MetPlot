@@ -185,3 +185,112 @@ def test_load_trajectory_demo_and_wcb_ascent():
     assert res["maxAscentOmega"] < -0.2
     primary_pts = res["tracks"][0]["points"]
     assert all("pressure" in pt and "omega" in pt and "altKm" in pt for pt in primary_pts)
+
+
+class _Strict2DSlabBackend(xr.backends.BackendArray):
+    """Lazy 4D array wrapper that fails on any >2D bulk read and records accessed (t, p) slabs."""
+
+    def __init__(self, data: np.ndarray) -> None:
+        self._data = data
+        self.dtype = data.dtype
+        self.shape = data.shape
+        self.reads: list[tuple[int, int]] = []
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        return xr.core.indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            xr.core.indexing.IndexingSupport.BASIC,
+            self._raw_indexing_method,
+        )
+
+    def _raw_indexing_method(self, raw_key: tuple[object, ...]) -> np.ndarray:
+        if len(raw_key) != 4:
+            raise AssertionError(f"Expected 4D key, got {raw_key!r}")
+        t_sel, p_sel, _, _ = raw_key
+        if not (isinstance(t_sel, (int, np.integer)) and isinstance(p_sel, (int, np.integer))):
+            raise AssertionError(f"Bulk 3D/4D read forbidden; got index {raw_key!r}")
+        self.reads.append((int(t_sel), int(p_sel)))
+        return np.asarray(self._data[raw_key])
+
+
+def test_3d_trajectory_streams_2d_slabs_without_loading_4d_array():
+    """3D trajectory reads only needed (time, level) 2D slabs once each, never loading the 4D array."""
+    times = np.array(
+        [np.datetime64("2026-01-01T00:00", "m") + np.timedelta64(3 * i, "h") for i in range(8)]
+    )
+    plevs = np.array([1000.0, 850.0, 700.0, 500.0, 300.0, 200.0], dtype=np.float64)
+    lats = np.linspace(-30.0, 30.0, 15, dtype=np.float64)
+    lons = np.linspace(-60.0, 20.0, 17, dtype=np.float64)
+    shape = (len(times), len(plevs), len(lats), len(lons))
+    dims = ("time", "isobaricInhPa", "latitude", "longitude")
+
+    u_backend = _Strict2DSlabBackend(np.full(shape, 10.0, dtype=np.float32))
+    v_backend = _Strict2DSlabBackend(np.full(shape, 0.0, dtype=np.float32))
+    w_backend = _Strict2DSlabBackend(np.full(shape, 0.0, dtype=np.float32))
+
+    ds = xr.Dataset(
+        data_vars={
+            "u": xr.Variable(dims, xr.core.indexing.LazilyIndexedArray(u_backend), {"units": "m s**-1"}),
+            "v": xr.Variable(dims, xr.core.indexing.LazilyIndexedArray(v_backend), {"units": "m s**-1"}),
+            "w": xr.Variable(dims, xr.core.indexing.LazilyIndexedArray(w_backend), {"units": "Pa s**-1"}),
+        },
+        coords={
+            "time": times,
+            "isobaricInhPa": ("isobaricInhPa", plevs, {"units": "hPa"}),
+            "latitude": lats,
+            "longitude": lons,
+        },
+    )
+    mgr = DatasetManager()
+    mgr.datasets = [ds]
+    for vn in ("u", "v", "w"):
+        mgr._register_dataarray(0, "test", vn, ds[vn], multi_group=False, key_override=vn)
+
+    res = mgr.compute_air_trajectory(
+        "u",
+        "v",
+        start_lat=0.0,
+        start_lon=-30.0,
+        start_time_idx=0,
+        direction="forward",
+        cluster=True,
+        max_days=0.25,
+        w_key="w",
+        start_pressure_hpa=850.0,
+    )
+    assert res["is3D"] is True
+    assert len(res["tracks"]) == 5
+
+    for backend in (u_backend, v_backend, w_backend):
+        accessed_times = {t for t, _ in backend.reads}
+        accessed_levels = {p for _, p in backend.reads}
+        assert accessed_times == {0, 1, 2}
+        assert accessed_levels == {1}
+        assert len(backend.reads) == len(set(backend.reads))
+
+
+def test_trajectory_progress_callback_both_directions():
+    """progress_cb reports monotonic step counts from 0 to total across forward and backward runs."""
+    mgr = _make_uniform_4d_manager(u_val=10.0, v_val=2.0, w_val=-0.5)
+    events: list[tuple[int, int, str]] = []
+
+    res = mgr.compute_air_trajectory(
+        "u",
+        "v",
+        start_lat=10.0,
+        start_lon=-20.0,
+        start_time_idx=2,
+        direction="both",
+        w_key="w",
+        start_pressure_hpa=700.0,
+        progress_cb=lambda done, total, detail: events.append((done, total, detail)),
+    )
+    assert len(res["tracks"]) == 2
+    assert events[0][0] == 0
+    assert events[-1][0] == events[-1][1]
+    assert events[-1][1] == 4
+    dones = [e[0] for e in events]
+    assert dones == sorted(dones)
+    assert any("Forward" in e[2] for e in events)
+    assert any("Backward" in e[2] for e in events)

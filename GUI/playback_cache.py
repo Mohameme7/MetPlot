@@ -68,7 +68,7 @@ class PlaybackDiskCache:
     @staticmethod
     def key(*parts: Any) -> str:
         """Hash source identity, selection and packing format version."""
-        return hashlib.sha256(repr((1, parts)).encode("utf-8")).hexdigest()
+        return hashlib.sha256(repr((2, parts)).encode("utf-8")).hexdigest()
 
     def _ensure_index(self) -> bool:
         if self._entries is not None:

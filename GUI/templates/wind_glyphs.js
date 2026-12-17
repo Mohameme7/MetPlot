@@ -75,7 +75,7 @@
         if (ll.x < area.x || ll.x > area.y) return -9.99e30;
       }
       vec2 xy = clamp(vec2(ll.x - area.x, area.w - ll.y) / max(span, vec2(1e-6)), 0.0, 1.0) * vec2(size - 1);
-      if (periodic) xy.x = (ll.x - area.x) * float(size.x) / 360.0;
+      if (periodic) xy.x = mod((ll.x - area.x) * float(size.x) / 360.0, float(size.x));
       ivec2 a = min(ivec2(xy), size - 1);
       ivec2 b = min(a + 1, size - 1);
       if (periodic) b.x = (a.x + 1) % size.x;
@@ -250,10 +250,10 @@
         const rows = Math.max(0, Math.ceil(height / spacing - 0.5));
         if (!cols || !rows) continue;
         const frames = [...layer.windA, ...layer.windB];
+        const items = frames.map((frame, i) => acquireTexture(frame, gl.TEXTURE0 + i));
         for (let i = 0; i < frames.length; i++) {
-          const frame = frames[i], meta = frame.meta;
+          const meta = frames[i].meta, item = items[i];
           const unit = gl.TEXTURE0 + i;
-          const item = acquireTexture(frame, unit);
           gl.activeTexture(unit);
           gl.bindTexture(gl.TEXTURE_2D, item.tex);
           bounds.set([meta.lonMin, meta.lonMax, meta.latMin, meta.latMax], 4 * i);

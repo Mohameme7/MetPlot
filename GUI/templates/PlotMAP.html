@@ -2634,12 +2634,18 @@
           layer.blend = 0.0;
           layer.meta = fb.meta;
           layer.metaB = fb.meta;
+          layer.requestedStride = Number(fb.meta.stride || 1);
+          layer._fallbackActive = true;
           uploadLayerTex(layer, 'A', fb);
         }
       } else if (layer.type === 'wind' && layer.uVarKey && layer.vVarKey) {
         const fbU = findCachedGlobalFallback(layer.uVarKey, layer.levelIdx || 0, layer.dimIndices, a);
         const fbV = findCachedGlobalFallback(layer.vVarKey, layer.levelIdx || 0, layer.dimIndices, a);
-        if (fbU && fbV) setWindFrames(layer, fbU, fbV, fbU, fbV, 0);
+        if (fbU && fbV) {
+          layer.requestedStride = Math.max(Number(fbU.meta.stride || 1), Number(fbV.meta.stride || 1));
+          layer._fallbackActive = true;
+          setWindFrames(layer, fbU, fbV, fbU, fbV, 0);
+        }
       }
     }
   }
@@ -2654,7 +2660,7 @@
       if (origPx < MIN_LOD_PIXELS) continue;
       const want = computeDesiredLod(layer);
       const curCropTag = cropTag(layer.meta.crop);
-      if (want.stride !== (layer.requestedStride || layer.meta.stride || 1) || cropTag(want.crop) !== curCropTag) {
+      if (layer._fallbackActive || want.stride !== (layer.requestedStride || layer.meta.stride || 1) || cropTag(want.crop) !== curCropTag) {
         needsRefresh = true;
         break;
       }
@@ -2772,8 +2778,8 @@
   function uploadLayerCmap(layer) {
     if (!gl || layer.type !== 'scalar' || !layer.cmapStops) return;
     layer.cmapLUT = buildLUTArray(layer.cmapStops);
-    if (!layer.cmapTex) layer.cmapTex = makeCmapTex();
     gl.activeTexture(gl.TEXTURE1);
+    if (!layer.cmapTex) layer.cmapTex = makeCmapTex();
     gl.bindTexture(gl.TEXTURE_2D, layer.cmapTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, layer.cmapLUT);
   }
@@ -2838,8 +2844,8 @@
     const spec = `${w}x${h}:${texKind}`;
     const needBytes = entry.arr.byteLength;
     const recycledTex = trimGpuTexCache(needBytes, spec);
-    const tex = recycledTex || makeDataTex();
     gl.activeTexture(unit);
+    const tex = recycledTex || makeDataTex();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     if (texKind === 2) {
@@ -4540,8 +4546,11 @@
     const size = map.getSize();
     const tl = map.containerPointToLatLng([0, 0]);
     const br = map.containerPointToLatLng([size.x, size.y]);
-    const viewMercTop = mercY(tl.lat);
-    const viewMercBot = mercY(br.lat);
+    const worldSize = 512 * Math.pow(2, glMap.getZoom());
+    const center = glMap.getCenter();
+    const cy = (0.5 - _mlMercY(center.lat) / (2 * Math.PI)) * worldSize;
+    const viewMercTop = Math.PI * (1 - 2 * ((cy - size.y * 0.5) / worldSize));
+    const viewMercBot = Math.PI * (1 - 2 * ((cy + size.y * 0.5) / worldSize));
 
     const projModeInt = PROJ_MODES[projState.mode] || 0;
     gl.useProgram(program);
@@ -4786,6 +4795,7 @@
       const [eB, vB] = b.map(f => entries.get(f.key));
       const blend = eA === eB && vA === vB ? 0 : frac;
       layer.requestedStride = lod.stride;
+      layer._fallbackActive = false;
       if (vA) {
         setWindFrames(layer, eA, vA, eB, vB, blend);
       } else {

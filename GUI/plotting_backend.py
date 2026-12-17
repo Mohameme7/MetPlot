@@ -567,6 +567,80 @@ def _resolve_time_labels(da: xr.DataArray, time_dim: str | None) -> list[str]:
     return [_format_time_label(v) for v in vals]
 
 
+def normalize_longitude_axis(
+    raw_lons: np.ndarray,
+) -> tuple[np.ndarray, int | None, np.ndarray | None, bool]:
+    """Normalize a 1D longitude axis into a contiguous ascending array without artificial wrap gaps.
+
+    Global grids are cut at -180 degrees ([-180, 180)) to match world-wrapping shaders.
+    Regional grids are unwrapped across their largest circular gap so domains touching
+    +180 degrees (such as [-40, 180] stored in 0..360) or crossing the antimeridian
+    stay contiguous instead of introducing a large gap that stretches coordinates.
+    """
+    lons = np.asarray(raw_lons, dtype=np.float64)
+    n = int(lons.size)
+    if n <= 1:
+        return np.ascontiguousarray(lons, dtype=np.float64), None, None, False
+
+    diffs = np.diff(lons)
+    mono_inc = bool(np.all(diffs >= 0.0))
+    mono_dec = bool(np.all(diffs <= 0.0))
+    min_lon = float(np.nanmin(lons))
+    max_lon = float(np.nanmax(lons))
+
+    if (mono_inc or mono_dec) and min_lon >= -180.0 - 1e-6 and max_lon <= 180.0 + 1e-6:
+        abs_steps = np.abs(diffs)
+        pos_steps = abs_steps[abs_steps > 1e-9]
+        if pos_steps.size == 0:
+            return np.ascontiguousarray(lons, dtype=np.float64), None, None, False
+        med_step = float(np.median(pos_steps))
+        if float(np.max(abs_steps)) <= max(1.0, 2.5 * med_step):
+            if mono_dec and lons[0] > lons[-1]:
+                return np.ascontiguousarray(lons[::-1], dtype=np.float64), None, None, True
+            return np.ascontiguousarray(lons, dtype=np.float64), None, None, False
+
+    lons_mod = np.mod(lons, 360.0)
+    mod_order = np.argsort(lons_mod, kind="mergesort")
+    sorted_mod = lons_mod[mod_order]
+    circ_gaps = np.empty(n, dtype=np.float64)
+    circ_gaps[:-1] = np.diff(sorted_mod)
+    circ_gaps[-1] = (sorted_mod[0] + 360.0) - sorted_mod[-1]
+
+    pos_gaps = circ_gaps[circ_gaps > 1e-9]
+    med_step = float(np.median(pos_gaps)) if pos_gaps.size > 0 else 0.0
+    max_gap_idx = int(np.argmax(circ_gaps))
+    max_gap = float(circ_gaps[max_gap_idx])
+
+    is_global = (360.0 - max_gap) >= 359.0 or max_gap <= max(1.0, 2.5 * med_step)
+    if is_global:
+        if mono_inc and min_lon >= -180.0 - 1e-6 and max_lon <= 180.0 + 1e-6:
+            return np.ascontiguousarray(lons, dtype=np.float64), None, None, False
+        if mono_dec and min_lon >= -180.0 - 1e-6 and max_lon <= 180.0 + 1e-6:
+            return np.ascontiguousarray(lons[::-1], dtype=np.float64), None, None, True
+        target = ((lons + 180.0) % 360.0) - 180.0
+        order = np.argsort(target, kind="mergesort")
+        norm = target[order]
+    else:
+        cut = (float(sorted_mod[max_gap_idx]) + 0.5 * max_gap) % 360.0
+        unwrapped = cut + np.mod(lons - cut, 360.0)
+        u_min = float(np.min(unwrapped))
+        u_max = float(np.max(unwrapped))
+        if u_min >= 180.0 - 1e-6 or (u_max > 180.0 + 1e-6 and (u_min - 360.0) >= -180.0 - 1e-6):
+            unwrapped = unwrapped - 360.0
+        order = np.argsort(unwrapped, kind="mergesort")
+        norm = unwrapped[order]
+
+    arange_n = np.arange(n)
+    if np.array_equal(order, arange_n):
+        return np.ascontiguousarray(norm, dtype=np.float64), None, None, False
+    if np.array_equal(order, arange_n[::-1]):
+        return np.ascontiguousarray(norm, dtype=np.float64), None, None, True
+    k0 = int(order[0])
+    if np.array_equal(order, (arange_n + k0) % n):
+        return np.ascontiguousarray(norm, dtype=np.float64), k0, None, False
+    return np.ascontiguousarray(norm, dtype=np.float64), None, order, False
+
+
 @dataclass
 class VariableEntry:
     key: str
@@ -1307,15 +1381,16 @@ class DatasetManager:
     def _normalize_geo_array(
         arr: np.ndarray, lats: np.ndarray, lons: np.ndarray, lat_ascending: bool = True
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Normalize a (..., lat, lon) array so lons are [-180, 180] ascending and lats are ordered."""
-        if np.nanmax(lons) > 180.001:
-            lons = ((lons + 180.0) % 360.0) - 180.0
-            ord_lon = np.argsort(lons)
-            lons = lons[ord_lon]
+        """Normalize a (..., lat, lon) array so lons are contiguous ascending and lats are ordered."""
+        lons_norm, lon_split, lon_order, flip_lon = normalize_longitude_axis(lons)
+        if lon_split is not None:
+            ord_lon = (np.arange(lons_norm.size) + lon_split) % lons_norm.size
             arr = arr[..., :, ord_lon]
-        elif lons.size > 1 and lons[0] > lons[-1]:
-            lons = lons[::-1]
+        elif lon_order is not None:
+            arr = arr[..., :, lon_order]
+        elif flip_lon:
             arr = arr[..., :, ::-1]
+        lons = lons_norm
         if lats.size > 1 and ((lat_ascending and lats[0] > lats[-1]) or (not lat_ascending and lats[0] < lats[-1])):
             lats = lats[::-1]
             arr = arr[..., ::-1, :]
@@ -1340,13 +1415,17 @@ class DatasetManager:
             da_b = self._slice_extra_dims(self.datasets[eb.ds_index][eb.var_name], eb, dim_b)
 
             def _norm_geo(da: xr.DataArray, lat_d: str, lon_d: str) -> xr.DataArray:
-                # Normalize longitude to [-180, 180] and sort both lat & lon ascending
                 if lon_d in da.coords:
                     lons = np.asarray(da[lon_d].values, dtype=np.float64)
-                    if np.nanmax(lons) > 180.001:
-                        lons = ((lons + 180.0) % 360.0) - 180.0
-                        da = da.assign_coords({lon_d: lons})
-                    da = da.sortby(lon_d)
+                    lons_norm, lon_split, lon_order, flip_lon = normalize_longitude_axis(lons)
+                    if lon_split is not None:
+                        ord_lon = (np.arange(lons_norm.size) + lon_split) % lons_norm.size
+                        da = da.isel({lon_d: ord_lon})
+                    elif lon_order is not None:
+                        da = da.isel({lon_d: lon_order})
+                    elif flip_lon:
+                        da = da.isel({lon_d: slice(None, None, -1)})
+                    da = da.assign_coords({lon_d: lons_norm})
                 if lat_d in da.coords:
                     da = da.sortby(lat_d)
                 return da
@@ -1768,10 +1847,92 @@ class DatasetManager:
         start_pressure_hpa: float | None = None,
         level_dim: str | None = None,
         vertical_cluster: bool = False,
+        progress_cb: Any = None,
     ) -> dict[str, Any]:
-        """Compute forward/backward 2D or 3D (Omega) Lagrangian air parcel trajectories using RK4."""
+        """Compute forward/backward 2D or 3D (Omega) air parcel trajectories via streaming 2D slabs."""
         R_EARTH = 6371000.0
         use_3d = bool(w_key and str(w_key).strip())
+
+        def _report(done: int, total: int, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(done), max(1, int(total)), str(detail))
+                except Exception:
+                    pass
+
+        def _geo_norm_plan(
+            lats_a: np.ndarray, lons_a: np.ndarray
+        ) -> tuple[np.ndarray, np.ndarray, int | None, np.ndarray | None, bool, bool]:
+            lons_a, lon_split, lon_order, flip_lon = normalize_longitude_axis(lons_a)
+            flip_lat = bool(lats_a.size > 1 and lats_a[0] > lats_a[-1])
+            if flip_lat:
+                lats_a = lats_a[::-1]
+            return lats_a, lons_a, lon_split, lon_order, flip_lon, flip_lat
+
+        class _SlabWindow:
+            """On-demand 2D (lat, lon) slab loader retaining only the active time-step window."""
+
+            def __init__(
+                self,
+                da: xr.DataArray,
+                entry: VariableEntry,
+                ds_lock: threading.Lock,
+                lon_split: int | None,
+                lon_order: np.ndarray | None,
+                flip_lon: bool,
+                flip_lat: bool,
+                p_dim: str | None = None,
+                ord_p: np.ndarray | None = None,
+            ) -> None:
+                self.da = da
+                self.entry = entry
+                self.ds_lock = ds_lock
+                self.lon_split = lon_split
+                self.lon_order = lon_order
+                self.flip_lon = flip_lon
+                self.flip_lat = flip_lat
+                self.p_dim = p_dim
+                self.ord_p = ord_p
+                self.cache: dict[tuple[int, int], np.ndarray] = {}
+
+            def get_slab(self, t_idx: int, p_idx: int = 0) -> np.ndarray:
+                key = (int(t_idx), int(p_idx))
+                cached = self.cache.get(key)
+                if cached is not None:
+                    return cached
+                isel_map: dict[str, int] = {self.entry.time_dim: int(t_idx)}
+                if self.p_dim is not None and self.ord_p is not None:
+                    isel_map[self.p_dim] = int(self.ord_p[int(p_idx)])
+                with self.ds_lock:
+                    slab_da = self.da.isel(isel_map)
+                    for d in slab_da.dims:
+                        if d not in (self.entry.lat_dim, self.entry.lon_dim):
+                            slab_da = slab_da.isel({d: 0})
+                    slab = np.asarray(
+                        slab_da.transpose(self.entry.lat_dim, self.entry.lon_dim).values,
+                        dtype=np.float32,
+                    )
+                if self.lon_split is not None:
+                    k0 = self.lon_split
+                    slab = np.concatenate((slab[:, k0:], slab[:, :k0]), axis=1)
+                elif self.lon_order is not None:
+                    slab = slab[:, self.lon_order]
+                elif self.flip_lon:
+                    slab = slab[:, ::-1]
+                if self.flip_lat:
+                    slab = slab[::-1, :]
+                self.cache[key] = slab
+                return slab
+
+            def retain_times(self, keep_times: set[int]) -> None:
+                if not self.cache:
+                    return
+                stale = [k for k in self.cache if k[0] not in keep_times]
+                for k in stale:
+                    del self.cache[k]
+
+            def clear(self) -> None:
+                self.cache.clear()
 
         with self._lock:
             eu = self.variables.get(u_key)
@@ -1785,6 +1946,10 @@ class DatasetManager:
             raw_u = self.datasets[eu.ds_index][eu.var_name]
             raw_v = self.datasets[ev.ds_index][ev.var_name]
             raw_w = self.datasets[ew.ds_index][ew.var_name] if ew is not None else None
+
+            lock_u = self._ds_locks.setdefault(eu.ds_index, threading.Lock())
+            lock_v = self._ds_locks.setdefault(ev.ds_index, threading.Lock())
+            lock_w = self._ds_locks.setdefault(ew.ds_index, threading.Lock()) if ew is not None else None
 
             if use_3d and ew is not None and raw_w is not None:
                 p_dim_u = self._detect_pressure_dim(raw_u, eu, preferred=level_dim)
@@ -1806,63 +1971,73 @@ class DatasetManager:
             if not eu.time_dim or eu.time_dim not in dau.dims or dau.sizes[eu.time_dim] < 2:
                 raise ValueError("Wind variables need at least 2 time steps to compute a trajectory.")
 
-            if use_3d and ew is not None and daw is not None and p_dim_u and p_dim_v and p_dim_w:
-                def _extract_4d(
-                    da: xr.DataArray, e: VariableEntry, p_dim: str
-                ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-                    lats_a = np.asarray(da[e.lat_dim].values, dtype=np.float64)
-                    lons_a = np.asarray(da[e.lon_dim].values, dtype=np.float64)
-                    p_hpa = self._pressure_values_hpa(da, p_dim)
-                    arr = np.asarray(
-                        da.transpose(e.time_dim, p_dim, e.lat_dim, e.lon_dim).values,
-                        dtype=np.float32,
-                    )
-                    ord_p = np.argsort(p_hpa)
-                    p_hpa = p_hpa[ord_p]
-                    arr = arr[:, ord_p, :, :]
-                    arr, lats_a, lons_a = self._normalize_geo_array(arr, lats_a, lons_a, lat_ascending=True)
-                    return arr, p_hpa, lats_a, lons_a
-
-                u_arr, p_u, lats, lons = _extract_4d(dau, eu, p_dim_u)
-                v_arr, p_v, _, _ = _extract_4d(dav, ev, p_dim_v)
-                w_arr, p_w, _, _ = _extract_4d(daw, ew, p_dim_w)
-                omega_to_hpa_s = self._omega_to_hpa_per_sec(daw, ew)
-                n_t = min(u_arr.shape[0], v_arr.shape[0], w_arr.shape[0])
-                u_arr = u_arr[:n_t]
-                v_arr = v_arr[:n_t]
-                w_arr = w_arr[:n_t]
-                p_min = float(max(p_u[0], p_v[0], p_w[0]))
-                p_max = float(min(p_u[-1], p_v[-1], p_w[-1]))
-                if p_max <= p_min:
-                    p_min = float(min(p_u[0], p_v[0], p_w[0]))
-                    p_max = float(max(p_u[-1], p_v[-1], p_w[-1]))
-                if start_pressure_hpa is not None and np.isfinite(start_pressure_hpa):
-                    p0_init = float(start_pressure_hpa)
-                elif dim_indices and p_dim_u in dim_indices:
-                    raw_p = self._pressure_values_hpa(raw_u, p_dim_u)
-                    idx_p = max(0, min(len(raw_p) - 1, int(dim_indices[p_dim_u])))
-                    p0_init = float(raw_p[idx_p])
-                else:
-                    p0_init = float(np.clip(700.0, p_min, p_max))
-                p0_init = float(np.clip(p0_init, p_min, p_max))
+            if use_3d and ew is not None and daw is not None:
+                n_t = min(int(dau.sizes[eu.time_dim]), int(dav.sizes[ev.time_dim]), int(daw.sizes[ew.time_dim]))
             else:
-                def _extract_3d(da: xr.DataArray, e: VariableEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-                    lats_a = np.asarray(da[e.lat_dim].values, dtype=np.float64)
-                    lons_a = np.asarray(da[e.lon_dim].values, dtype=np.float64)
-                    arr = np.asarray(da.transpose(e.time_dim, e.lat_dim, e.lon_dim).values, dtype=np.float32)
-                    return self._normalize_geo_array(arr, lats_a, lons_a, lat_ascending=True)
+                n_t = min(int(dau.sizes[eu.time_dim]), int(dav.sizes[ev.time_dim]))
 
-                u_arr, lats, lons = _extract_3d(dau, eu)
-                v_arr, _, _ = _extract_3d(dav, ev)
-                w_arr = None
-                p_u = p_v = p_w = None
-                omega_to_hpa_s = 0.01
-                p_min = p_max = p0_init = None
-                n_t = min(u_arr.shape[0], v_arr.shape[0])
-                u_arr = u_arr[:n_t]
-                v_arr = v_arr[:n_t]
+            if n_t < 2:
+                raise ValueError("Wind variables need at least 2 time steps to compute a trajectory.")
 
             times_lbl = list(eu.times[:n_t])
+
+        def _build_window(
+            da: xr.DataArray,
+            e: VariableEntry,
+            ds_lock: threading.Lock,
+            p_dim: str | None = None,
+        ) -> tuple[_SlabWindow, np.ndarray, np.ndarray, np.ndarray | None]:
+            with ds_lock:
+                lats_a = np.asarray(da[e.lat_dim].values, dtype=np.float64)
+                lons_a = np.asarray(da[e.lon_dim].values, dtype=np.float64)
+                p_raw = self._pressure_values_hpa(da, p_dim) if p_dim is not None else None
+            lats_n, lons_n, lon_split, lon_order, flip_lon, flip_lat = _geo_norm_plan(lats_a, lons_a)
+            ord_p: np.ndarray | None = None
+            p_sorted: np.ndarray | None = None
+            if p_raw is not None:
+                ord_p = np.argsort(p_raw)
+                p_sorted = p_raw[ord_p]
+            win = _SlabWindow(
+                da=da,
+                entry=e,
+                ds_lock=ds_lock,
+                lon_split=lon_split,
+                lon_order=lon_order,
+                flip_lon=flip_lon,
+                flip_lat=flip_lat,
+                p_dim=p_dim,
+                ord_p=ord_p,
+            )
+            return win, lats_n, lons_n, p_sorted
+
+        if use_3d and ew is not None and daw is not None and lock_w is not None and p_dim_u and p_dim_v and p_dim_w:
+            u_win, lats, lons, p_u = _build_window(dau, eu, lock_u, p_dim_u)
+            v_win, _, _, p_v = _build_window(dav, ev, lock_v, p_dim_v)
+            w_win, _, _, p_w = _build_window(daw, ew, lock_w, p_dim_w)
+            assert p_u is not None and p_v is not None and p_w is not None
+            omega_to_hpa_s = self._omega_to_hpa_per_sec(daw, ew)
+            p_min = float(max(p_u[0], p_v[0], p_w[0]))
+            p_max = float(min(p_u[-1], p_v[-1], p_w[-1]))
+            if p_max <= p_min:
+                p_min = float(min(p_u[0], p_v[0], p_w[0]))
+                p_max = float(max(p_u[-1], p_v[-1], p_w[-1]))
+            if start_pressure_hpa is not None and np.isfinite(start_pressure_hpa):
+                p0_init = float(start_pressure_hpa)
+            elif dim_indices and p_dim_u in dim_indices:
+                with lock_u:
+                    raw_p = self._pressure_values_hpa(raw_u, p_dim_u)
+                idx_p = max(0, min(len(raw_p) - 1, int(dim_indices[p_dim_u])))
+                p0_init = float(raw_p[idx_p])
+            else:
+                p0_init = float(np.clip(700.0, p_min, p_max))
+            p0_init = float(np.clip(p0_init, p_min, p_max))
+        else:
+            u_win, lats, lons, _ = _build_window(dau, eu, lock_u, None)
+            v_win, _, _, _ = _build_window(dav, ev, lock_v, None)
+            w_win = None
+            p_u = p_v = p_w = None
+            omega_to_hpa_s = 0.01
+            p_min = p_max = p0_init = None
 
         dt_steps = self._parse_time_step_seconds(times_lbl)
 
@@ -1910,12 +2085,17 @@ class DatasetManager:
             return (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy) + (v10 * (1.0 - fx) + v11 * fx) * fy
 
         def _trilinear(
-            grid3d: np.ndarray,
+            win: _SlabWindow,
+            t_idx: int,
             log_p_axis: np.ndarray,
             p_hpa: float,
             la: float,
             lo: float,
         ) -> float | None:
+            if la < lat_min or la > lat_max:
+                return None
+            if not is_global_lon and (lo < lon_min or lo > lon_max):
+                return None
             lp = float(np.log(max(1e-3, p_hpa)))
             lp = max(float(log_p_axis[0]), min(float(log_p_axis[-1]), lp))
             n_p = len(log_p_axis)
@@ -1924,8 +2104,18 @@ class DatasetManager:
             iz1 = iz0 + 1
             fp = (lp - float(log_p_axis[iz0])) / max(1e-9, float(log_p_axis[iz1] - log_p_axis[iz0]))
             fp = max(0.0, min(1.0, fp))
-            val0 = _bilinear(grid3d[iz0], la, lo)
-            val1 = _bilinear(grid3d[iz1], la, lo)
+            if fp < 1e-9:
+                val0 = _bilinear(win.get_slab(t_idx, iz0), la, lo)
+                if val0 is not None:
+                    return val0
+                return _bilinear(win.get_slab(t_idx, iz1), la, lo)
+            if fp > 1.0 - 1e-9:
+                val1 = _bilinear(win.get_slab(t_idx, iz1), la, lo)
+                if val1 is not None:
+                    return val1
+                return _bilinear(win.get_slab(t_idx, iz0), la, lo)
+            val0 = _bilinear(win.get_slab(t_idx, iz0), la, lo)
+            val1 = _bilinear(win.get_slab(t_idx, iz1), la, lo)
             if val0 is None and val1 is None:
                 return None
             if val0 is None:
@@ -1939,35 +2129,41 @@ class DatasetManager:
             i0 = int(np.floor(tf))
             i1 = min(n_t - 1, i0 + 1)
             frac = tf - i0
-            u0 = _bilinear(u_arr[i0], la, lo)
-            v0 = _bilinear(v_arr[i0], la, lo)
+            if i1 != i0 and frac > 1.0 - 1e-6:
+                i0 = i1
+                frac = 0.0
+            u0 = _bilinear(u_win.get_slab(i0), la, lo)
+            v0 = _bilinear(v_win.get_slab(i0), la, lo)
             if u0 is None or v0 is None:
                 return None
             if i1 == i0 or frac < 1e-6:
                 return u0, v0
-            u1 = _bilinear(u_arr[i1], la, lo)
-            v1 = _bilinear(v_arr[i1], la, lo)
+            u1 = _bilinear(u_win.get_slab(i1), la, lo)
+            v1 = _bilinear(v_win.get_slab(i1), la, lo)
             if u1 is None or v1 is None:
                 return u0, v0
             return u0 * (1.0 - frac) + u1 * frac, v0 * (1.0 - frac) + v1 * frac
 
         def _sample_3d(tf: float, la: float, lo: float, p_hpa: float) -> tuple[float, float, float] | None:
-            assert w_arr is not None and log_p_u is not None and log_p_v is not None and log_p_w is not None
+            assert w_win is not None and log_p_u is not None and log_p_v is not None and log_p_w is not None
             tf = max(0.0, min(float(n_t - 1), tf))
             i0 = int(np.floor(tf))
             i1 = min(n_t - 1, i0 + 1)
             frac = tf - i0
-            u0 = _trilinear(u_arr[i0], log_p_u, p_hpa, la, lo)
-            v0 = _trilinear(v_arr[i0], log_p_v, p_hpa, la, lo)
-            w0 = _trilinear(w_arr[i0], log_p_w, p_hpa, la, lo)
+            if i1 != i0 and frac > 1.0 - 1e-6:
+                i0 = i1
+                frac = 0.0
+            u0 = _trilinear(u_win, i0, log_p_u, p_hpa, la, lo)
+            v0 = _trilinear(v_win, i0, log_p_v, p_hpa, la, lo)
+            w0 = _trilinear(w_win, i0, log_p_w, p_hpa, la, lo)
             if u0 is None or v0 is None:
                 return None
             w0_val = 0.0 if w0 is None else w0
             if i1 == i0 or frac < 1e-6:
                 return u0, v0, w0_val
-            u1 = _trilinear(u_arr[i1], log_p_u, p_hpa, la, lo)
-            v1 = _trilinear(v_arr[i1], log_p_v, p_hpa, la, lo)
-            w1 = _trilinear(w_arr[i1], log_p_w, p_hpa, la, lo)
+            u1 = _trilinear(u_win, i1, log_p_u, p_hpa, la, lo)
+            v1 = _trilinear(v_win, i1, log_p_v, p_hpa, la, lo)
+            w1 = _trilinear(w_win, i1, log_p_w, p_hpa, la, lo)
             if u1 is None or v1 is None:
                 return u0, v0, w0_val
             w1_val = w0_val if w1 is None else w1
@@ -2031,125 +2227,6 @@ class DatasetManager:
                 pt["altKm"] = round(self._pressure_to_alt_km(p_val), 2)
             return pt
 
-        def _integrate_one(
-            la0: float,
-            lo0: float,
-            p_start_val: float | None,
-            t0: int,
-            dir_mode: str,
-            is_primary: bool,
-        ) -> dict[str, Any]:
-            sign = 1.0 if dir_mode == "forward" else -1.0
-            steps = max(2, int(substeps_per_frame))
-            la, lo = float(la0), float(lo0)
-            p_cur = _clamp_p(p_start_val)
-            if is_global_lon:
-                lo = ((lo + 180.0) % 360.0) - 180.0
-            tf = float(max(0, min(n_t - 1, int(t0))))
-
-            if use_3d and p_cur is not None:
-                s0 = _sample_3d(tf, la, lo, p_cur)
-                spd0 = float(np.hypot(s0[0], s0[1])) if s0 else 0.0
-                w0_init = s0[2] if s0 else 0.0
-            else:
-                s0_2d = _sample_2d(tf, la, lo)
-                spd0 = float(np.hypot(s0_2d[0], s0_2d[1])) if s0_2d else 0.0
-                w0_init = None
-
-            pts = [_make_point(la, lo, tf, 0.0, 0, True, spd0, p_cur, w0_init)]
-
-            elapsed_sec = 0.0
-            max_sec = float(max_days) * 86400.0 if (max_days is not None and float(max_days) > 0) else None
-            last_day_bucket = 0
-            cur_idx = int(round(tf))
-
-            while True:
-                if dir_mode == "forward":
-                    if cur_idx >= n_t - 1:
-                        break
-                    frame_dt = dt_steps[cur_idx]
-                    next_idx = cur_idx + 1
-                else:
-                    if cur_idx <= 0:
-                        break
-                    frame_dt = dt_steps[cur_idx - 1]
-                    next_idx = cur_idx - 1
-
-                dt_sub = frame_dt / steps
-                dt_t = (1.0 / steps) * sign
-                stopped = False
-
-                for s in range(steps):
-                    k1 = _deriv(tf, la, lo, p_cur, sign)
-                    if k1 is None:
-                        stopped = True
-                        break
-                    p2 = _clamp_p(p_cur + 0.5 * dt_sub * k1[2]) if p_cur is not None else None
-                    k2 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k1[0], lo + 0.5 * dt_sub * k1[1], p2, sign)
-                    if k2 is None:
-                        stopped = True
-                        break
-                    p3 = _clamp_p(p_cur + 0.5 * dt_sub * k2[2]) if p_cur is not None else None
-                    k3 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k2[0], lo + 0.5 * dt_sub * k2[1], p3, sign)
-                    if k3 is None:
-                        stopped = True
-                        break
-                    p4 = _clamp_p(p_cur + dt_sub * k3[2]) if p_cur is not None else None
-                    k4 = _deriv(tf + dt_t, la + dt_sub * k3[0], lo + dt_sub * k3[1], p4, sign)
-                    if k4 is None:
-                        stopped = True
-                        break
-
-                    la += (dt_sub / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
-                    lo += (dt_sub / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
-                    if p_cur is not None:
-                        p_cur = _clamp_p(p_cur + (dt_sub / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]))
-                    la = max(-89.5, min(89.5, la))
-                    if is_global_lon:
-                        lo = ((lo + 180.0) % 360.0) - 180.0
-                    tf += dt_t
-                    elapsed_sec += dt_sub * sign
-                    hit_limit = max_sec is not None and abs(elapsed_sec) >= max_sec - 1e-3
-
-                    hrs = elapsed_sec / 3600.0
-                    day_bucket = (
-                        int((hrs + 1e-6) // 24.0)
-                        if dir_mode == "forward"
-                        else int(-(((-hrs) + 1e-6) // 24.0))
-                    )
-                    is_day = day_bucket != last_day_bucket
-                    if is_day:
-                        last_day_bucket = day_bucket
-
-                    if s == steps - 1 or is_day or hit_limit or (s % 2 == 1):
-                        if use_3d and p_cur is not None:
-                            sn = _sample_3d(tf, la, lo, p_cur)
-                            spd = float(np.hypot(sn[0], sn[1])) if sn else 0.0
-                            w_now = sn[2] if sn else 0.0
-                        else:
-                            sn2 = _sample_2d(tf, la, lo)
-                            spd = float(np.hypot(sn2[0], sn2[1])) if sn2 else 0.0
-                            w_now = None
-                        pts.append(_make_point(la, lo, tf, hrs, day_bucket, is_day, spd, p_cur, w_now))
-                    if hit_limit:
-                        stopped = True
-                        break
-
-                if stopped:
-                    break
-                cur_idx = next_idx
-
-            out_tr: dict[str, Any] = {
-                "direction": dir_mode,
-                "isPrimary": is_primary,
-                "startLat": round(float(la0), 4),
-                "startLon": round(float(lo0), 4),
-                "points": pts,
-            }
-            if use_3d and p_start_val is not None:
-                out_tr["startPressure"] = round(float(_clamp_p(p_start_val) or p_start_val), 1)
-            return out_tr
-
         seeds: list[tuple[float, float, float | None, bool]] = [(start_lat, start_lon, p0_init, True)]
         if cluster:
             d_deg = 0.6
@@ -2166,10 +2243,207 @@ class DatasetManager:
                     seeds.append((start_lat, start_lon, p_off, False))
 
         dirs = ["forward", "backward"] if direction == "both" else [direction]
-        tracks = []
-        for d_mode in dirs:
-            for la0, lo0, p0_s, is_p in seeds:
-                tracks.append(_integrate_one(la0, lo0, p0_s, start_time_idx, d_mode, is_p))
+        steps = max(2, int(substeps_per_frame))
+        max_sec = float(max_days) * 86400.0 if (max_days is not None and float(max_days) > 0) else None
+        start_idx = max(0, min(n_t - 1, int(start_time_idx)))
+
+        def _count_dir_steps(dir_mode: str) -> int:
+            idx = start_idx
+            acc = 0.0
+            cnt = 0
+            while True:
+                if dir_mode == "forward":
+                    if idx >= n_t - 1:
+                        break
+                    fdt = dt_steps[idx]
+                    idx += 1
+                else:
+                    if idx <= 0:
+                        break
+                    fdt = dt_steps[idx - 1]
+                    idx -= 1
+                cnt += 1
+                acc += fdt
+                if max_sec is not None and acc >= max_sec - 1e-3:
+                    break
+            return cnt
+
+        dir_step_counts = {dm: _count_dir_steps(dm) for dm in dirs}
+        total_steps = max(1, sum(dir_step_counts.values()))
+        steps_done = 0
+
+        def _retain_all(keep: set[int]) -> None:
+            u_win.retain_times(keep)
+            v_win.retain_times(keep)
+            if w_win is not None:
+                w_win.retain_times(keep)
+
+        def _clear_all() -> None:
+            u_win.clear()
+            v_win.clear()
+            if w_win is not None:
+                w_win.clear()
+
+        _report(0, total_steps, "Initializing air parcel trajectory...")
+        tracks: list[dict[str, Any]] = []
+        try:
+            for d_mode in dirs:
+                sign = 1.0 if d_mode == "forward" else -1.0
+                dir_lbl = "Forward" if d_mode == "forward" else "Backward"
+                cur_idx = start_idx
+                _retain_all({cur_idx})
+
+                parcels: list[dict[str, Any]] = []
+                for la0, lo0, p0_s, is_p in seeds:
+                    la = float(la0)
+                    lo = float(lo0)
+                    p_cur = _clamp_p(p0_s)
+                    if is_global_lon:
+                        lo = ((lo + 180.0) % 360.0) - 180.0
+                    tf = float(cur_idx)
+                    if use_3d and p_cur is not None:
+                        s0 = _sample_3d(tf, la, lo, p_cur)
+                        spd0 = float(np.hypot(s0[0], s0[1])) if s0 else 0.0
+                        w0_init = s0[2] if s0 else 0.0
+                    else:
+                        s0_2d = _sample_2d(tf, la, lo)
+                        spd0 = float(np.hypot(s0_2d[0], s0_2d[1])) if s0_2d else 0.0
+                        w0_init = None
+                    parcels.append({
+                        "la0": float(la0),
+                        "lo0": float(lo0),
+                        "p0_s": p0_s,
+                        "is_primary": is_p,
+                        "la": la,
+                        "lo": lo,
+                        "p_cur": p_cur,
+                        "tf": tf,
+                        "elapsed_sec": 0.0,
+                        "last_day_bucket": 0,
+                        "active": True,
+                        "pts": [_make_point(la, lo, tf, 0.0, 0, True, spd0, p_cur, w0_init)],
+                    })
+
+                dir_steps_done = 0
+                while any(p["active"] for p in parcels):
+                    if d_mode == "forward":
+                        if cur_idx >= n_t - 1:
+                            break
+                        frame_dt = dt_steps[cur_idx]
+                        next_idx = cur_idx + 1
+                    else:
+                        if cur_idx <= 0:
+                            break
+                        frame_dt = dt_steps[cur_idx - 1]
+                        next_idx = cur_idx - 1
+
+                    dt_sub = frame_dt / steps
+                    dt_t = (1.0 / steps) * sign
+
+                    for p in parcels:
+                        if not p["active"]:
+                            continue
+                        la = p["la"]
+                        lo = p["lo"]
+                        p_cur = p["p_cur"]
+                        tf = p["tf"]
+                        elapsed_sec = p["elapsed_sec"]
+                        last_day_bucket = p["last_day_bucket"]
+                        pts = p["pts"]
+                        stopped = False
+
+                        for s in range(steps):
+                            k1 = _deriv(tf, la, lo, p_cur, sign)
+                            if k1 is None:
+                                stopped = True
+                                break
+                            p2 = _clamp_p(p_cur + 0.5 * dt_sub * k1[2]) if p_cur is not None else None
+                            k2 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k1[0], lo + 0.5 * dt_sub * k1[1], p2, sign)
+                            if k2 is None:
+                                stopped = True
+                                break
+                            p3 = _clamp_p(p_cur + 0.5 * dt_sub * k2[2]) if p_cur is not None else None
+                            k3 = _deriv(tf + 0.5 * dt_t, la + 0.5 * dt_sub * k2[0], lo + 0.5 * dt_sub * k2[1], p3, sign)
+                            if k3 is None:
+                                stopped = True
+                                break
+                            p4 = _clamp_p(p_cur + dt_sub * k3[2]) if p_cur is not None else None
+                            k4 = _deriv(tf + dt_t, la + dt_sub * k3[0], lo + dt_sub * k3[1], p4, sign)
+                            if k4 is None:
+                                stopped = True
+                                break
+
+                            la += (dt_sub / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+                            lo += (dt_sub / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+                            if p_cur is not None:
+                                p_cur = _clamp_p(p_cur + (dt_sub / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]))
+                            la = max(-89.5, min(89.5, la))
+                            if is_global_lon:
+                                lo = ((lo + 180.0) % 360.0) - 180.0
+                            tf = float(next_idx) if s == steps - 1 else (tf + dt_t)
+                            elapsed_sec += dt_sub * sign
+                            hit_limit = max_sec is not None and abs(elapsed_sec) >= max_sec - 1e-3
+
+                            hrs = elapsed_sec / 3600.0
+                            day_bucket = (
+                                int((hrs + 1e-6) // 24.0)
+                                if d_mode == "forward"
+                                else int(-(((-hrs) + 1e-6) // 24.0))
+                            )
+                            is_day = day_bucket != last_day_bucket
+                            if is_day:
+                                last_day_bucket = day_bucket
+
+                            if s == steps - 1 or is_day or hit_limit or (s % 2 == 1):
+                                if use_3d and p_cur is not None:
+                                    sn = _sample_3d(tf, la, lo, p_cur)
+                                    spd = float(np.hypot(sn[0], sn[1])) if sn else 0.0
+                                    w_now = sn[2] if sn else 0.0
+                                else:
+                                    sn2 = _sample_2d(tf, la, lo)
+                                    spd = float(np.hypot(sn2[0], sn2[1])) if sn2 else 0.0
+                                    w_now = None
+                                pts.append(_make_point(la, lo, tf, hrs, day_bucket, is_day, spd, p_cur, w_now))
+                            if hit_limit:
+                                stopped = True
+                                break
+
+                        p["la"] = la
+                        p["lo"] = lo
+                        p["p_cur"] = p_cur
+                        p["tf"] = tf
+                        p["elapsed_sec"] = elapsed_sec
+                        p["last_day_bucket"] = last_day_bucket
+                        if stopped:
+                            p["active"] = False
+
+                    cur_idx = next_idx
+                    _retain_all({cur_idx})
+                    dir_steps_done += 1
+                    steps_done += 1
+                    t_lbl = times_lbl[cur_idx] if 0 <= cur_idx < len(times_lbl) else ""
+                    _report(min(steps_done, total_steps), total_steps, f"{dir_lbl} • {t_lbl}")
+
+                remaining = max(0, dir_step_counts[d_mode] - dir_steps_done)
+                if remaining:
+                    steps_done += remaining
+                    _report(min(steps_done, total_steps), total_steps, f"{dir_lbl} complete")
+
+                for p in parcels:
+                    out_tr: dict[str, Any] = {
+                        "direction": d_mode,
+                        "isPrimary": p["is_primary"],
+                        "startLat": round(float(p["la0"]), 4),
+                        "startLon": round(float(p["lo0"]), 4),
+                        "points": p["pts"],
+                    }
+                    if use_3d and p["p0_s"] is not None:
+                        out_tr["startPressure"] = round(float(_clamp_p(p["p0_s"]) or p["p0_s"]), 1)
+                    tracks.append(out_tr)
+        finally:
+            _clear_all()
+
+        _report(total_steps, total_steps, "Finalizing trajectory...")
 
         result: dict[str, Any] = {
             "startLat": round(float(start_lat), 4),
@@ -2332,21 +2606,7 @@ class DatasetManager:
             self._check_frame_entry(var_key, entry)
             lats = np.asarray(da.coords[entry.lat_dim].values, dtype=np.float64)
             lons = np.asarray(da.coords[entry.lon_dim].values, dtype=np.float64)
-        lon_split: int | None = None
-        lon_order: np.ndarray | None = None
-        flip_lon = False
-        if lons.size > 0 and float(np.nanmax(lons)) > 180.0:
-            lons_shifted = ((lons + 180.0) % 360.0) - 180.0
-            order = np.argsort(lons_shifted)
-            lons = lons_shifted[order]
-            k0 = int(order[0])
-            if lons.size > 1 and np.array_equal(order, (np.arange(lons.size) + k0) % lons.size):
-                lon_split = k0
-            else:
-                lon_order = order
-        elif lons.size > 1 and lons[0] > lons[-1]:
-            flip_lon = True
-            lons = lons[::-1]
+        lons, lon_split, lon_order, flip_lon = normalize_longitude_axis(lons)
         flip_lat = bool(lats.size > 1 and lats[0] < lats[-1])
         if flip_lat:
             lats = lats[::-1]
