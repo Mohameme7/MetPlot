@@ -504,7 +504,9 @@ def test_crop_coords_uses_relative_out_name_with_cwd(tmp_path):
     def fake_run(cmd, **kwargs):
         (Path(kwargs["cwd"]) / cmd[-1]).write_bytes(b"CROPPED")
 
-    with mock.patch.object(FileHandler.subprocess, "run", side_effect=fake_run) as run_mock:
+    fake_bin = Path("wgrib2.exe" if FileHandler.sys.platform == "win32" else "wgrib2")
+    with mock.patch.object(FileHandler, "_resolve_wgrib2", return_value=fake_bin), \
+         mock.patch.object(FileHandler.subprocess, "run", side_effect=fake_run) as run_mock:
         FileHandler.crop_coords(str(src), str(dst), 23, 73, 7, 37)
 
     cmd = run_mock.call_args.args[0]

@@ -133,7 +133,11 @@ def test_file_read_json_and_text(tmp_path):
 
 # ---------------- FileHandler ----------------
 def test_crop_coords_command(monkeypatch):
-    with mock.patch.object(FileHandler.subprocess, "run") as run:
+    from pathlib import Path
+
+    fake_bin = Path("wgrib2.exe" if sys.platform == "win32" else "wgrib2")
+    with mock.patch.object(FileHandler, "_resolve_wgrib2", return_value=fake_bin), \
+         mock.patch.object(FileHandler.subprocess, "run") as run:
         FileHandler.crop_coords("in.grib", "out.grib", 1, 2, 3, 4)
     cmd = run.call_args.args[0]
     assert cmd[0].endswith("wgrib2.exe" if sys.platform == "win32" else "wgrib2")
@@ -143,7 +147,11 @@ def test_crop_coords_command(monkeypatch):
 
 def test_crop_coords_propagates_failure():
     import subprocess
-    with mock.patch.object(FileHandler.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "x")):
+    from pathlib import Path
+
+    fake_bin = Path("wgrib2.exe" if sys.platform == "win32" else "wgrib2")
+    with mock.patch.object(FileHandler, "_resolve_wgrib2", return_value=fake_bin), \
+         mock.patch.object(FileHandler.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "x")):
         with pytest.raises(subprocess.CalledProcessError):
             FileHandler.crop_coords("a", "b", 1, 2, 3, 4)
 
