@@ -237,24 +237,26 @@ def test_periodic_global_longitude_wrap_eliminates_dateline_gap() -> None:
 def test_plotmap_template_polar_shader_and_api_contracts() -> None:
     """PlotMAP.html registers every fragment uniform, wires wind projection, polar overlays, and export aspect fix."""
     html = PLOT_HTML_PATH.read_text(encoding="utf-8")
+    plotmap_dir = PLOT_HTML_PATH.parent / "plotmap"
+    all_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(plotmap_dir.glob("*.js")))
 
-    fs_match = re.search(r"const FS_SRC = `([\s\S]*?)`;", html)
+    fs_match = re.search(r"const FS_SRC = `([\s\S]*?)`;", all_js)
     assert fs_match is not None
     fs_src = fs_match.group(1)
     declared_uniforms = set(re.findall(r"uniform\s+\w+\s+(u_\w+)\s*;", fs_src))
 
-    unames_match = re.search(r"const uNames = \[([\s\S]*?)\];", html)
+    unames_match = re.search(r"const uNames = \[([\s\S]*?)\];", all_js)
     assert unames_match is not None
     registered_uniforms = set(re.findall(r"'(u_\w+)'", unames_match.group(1)))
 
     assert declared_uniforms == registered_uniforms
     assert {"u_projExtra", "u_isBackdropPass", "u_backdropColor"}.issubset(declared_uniforms)
 
-    assert "function projectWindUV(" in html
-    assert "const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);" in html
-    assert "drawWindBarb(ctx, px, py, pu, pv, spdKt, vScale, col, ll[0] < 0)" in html
-    assert "function drawNonMercatorGraticule(" in html
-    assert "function drawDiscRimAndLabels(" in html
-    assert "function getProjectionState(" in html
-    assert "render(true, hasExpSize ? W : null, hasExpSize ? H : null);" in html
+    assert "function projectWindUV(" in all_js
+    assert "const [pu, pv] = projectWindUV(u, v, ll[0], ll[1]);" in all_js
+    assert "drawWindBarb(ctx, px, py, pu, pv, spdKt, vScale, col, ll[0] < 0)" in all_js
+    assert "function drawNonMercatorGraticule(" in all_js
+    assert "function drawDiscRimAndLabels(" in all_js
+    assert "function getProjectionState(" in all_js
+    assert "render(true, hasExpSize ? W : null, hasExpSize ? H : null);" in all_js
     assert html.count("<script") == html.count("</script>")

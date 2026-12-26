@@ -602,15 +602,23 @@ async def open_skewt_dialog(
                 ctx.setLineDash([]);
               }}
 
-              // Dewpoint curve (bold green)
-              ctx.strokeStyle = '#22c55e';
-              ctx.lineWidth = 2.5;
-              ctx.beginPath();
-              for (let i = 0; i < d.p_hpa.length; i++) {{
-                const x = xOfTP(d.td_c[i], d.p_hpa[i]), y = yOfP(d.p_hpa[i]);
-                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+              // Dewpoint curve (bold green, only when dataset has real moisture)
+              if (d.has_moisture && Array.isArray(d.td_c)) {{
+                ctx.strokeStyle = '#22c55e';
+                ctx.lineWidth = 2.5;
+                ctx.beginPath();
+                let penDown = false;
+                for (let i = 0; i < d.p_hpa.length; i++) {{
+                  const tdv = d.td_c[i];
+                  if (tdv === null || tdv === undefined || !Number.isFinite(tdv)) {{
+                    penDown = false;
+                    continue;
+                  }}
+                  const x = xOfTP(tdv, d.p_hpa[i]), y = yOfP(d.p_hpa[i]);
+                  if (!penDown) {{ ctx.moveTo(x, y); penDown = true; }} else ctx.lineTo(x, y);
+                }}
+                ctx.stroke();
               }}
-              ctx.stroke();
 
               // Faint Ensemble Member T Spread (if ensemble file)
               if (Array.isArray(d.ens_t_profiles)) {{
@@ -1112,12 +1120,29 @@ async def open_trajectory_profile_dialog(
         return
 
     is_3d = bool(traj_data.get("is3D"))
+    is_core = bool(traj_data.get("isCoreTrack"))
     cid = f"traj_prof_{uuid.uuid4().hex[:8]}"
     lat0 = float(traj_data.get("startLat", 0.0))
     lon0 = float(traj_data.get("startLon", 0.0))
 
     summary_parts: list[str] = [f"Origin: {lat0:.2f}°, {lon0:.2f}°"]
-    if is_3d:
+    if is_core:
+        unit_s = f" {traj_data.get('units')}" if traj_data.get("units") else ""
+        extr_lbl = "Min" if traj_data.get("extremum") == "min" else "Peak"
+        st_int = traj_data.get("startIntensity")
+        pk_int = traj_data.get("peakIntensity")
+        lo_int = traj_data.get("minIntensity")
+        hi_int = traj_data.get("maxIntensity")
+        m_spd = traj_data.get("meanSpeed")
+        if isinstance(st_int, (int, float)):
+            summary_parts.append(f"Start: {st_int:.1f}{unit_s}")
+        if isinstance(pk_int, (int, float)):
+            summary_parts.append(f"{extr_lbl}: {pk_int:.1f}{unit_s}")
+        if isinstance(lo_int, (int, float)) and isinstance(hi_int, (int, float)):
+            summary_parts.append(f"Range: {lo_int:.1f} → {hi_int:.1f}{unit_s}")
+        if isinstance(m_spd, (int, float)):
+            summary_parts.append(f"Mean Speed: {m_spd:.1f} m/s")
+    elif is_3d:
         p0 = traj_data.get("startPressure")
         p_min = traj_data.get("minPressure")
         p_max = traj_data.get("maxPressure")
@@ -1139,14 +1164,15 @@ async def open_trajectory_profile_dialog(
         "padding: 18px; width: 1020px; max-width: 97vw; background: #111827;"
     ):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label(f"Trajectory Vertical Profile — {title}").style("font-size: 16px; font-weight: 700;")
+            hdr_lbl = f"Core Track Profile — {title}" if is_core else f"Trajectory Vertical Profile — {title}"
+            ui.label(hdr_lbl).style("font-size: 16px; font-weight: 700;")
             with ui.row().classes("gap-2"):
                 ui.button(
                     "Save PNG",
                     icon="download",
                     on_click=lambda: _save_canvas_png(
                         cid,
-                        "trajectory_profile.png",
+                        "core_track_profile.png" if is_core else "trajectory_profile.png",
                         pending_png_saves,
                         run_js,
                         locator_cfg=None,
@@ -1174,6 +1200,7 @@ async def open_trajectory_profile_dialog(
       const data = {json.dumps(traj_data)};
       const tracks = data.tracks || [];
       const is3D = Boolean(data.is3D);
+      const isCore = Boolean(data.isCoreTrack);
 
       ctx.fillStyle = '#0b1120';
       ctx.fillRect(0, 0, W, H);
@@ -1195,7 +1222,7 @@ async def open_trajectory_profile_dialog(
       maxAbsOmega = Math.ceil(maxAbsOmega * 5) / 5;
 
       const padL = 68, padR = 72;
-      const topT = 36, topH = is3D ? 250 : 120;
+      const topT = 36, topH = (is3D || isCore) ? 250 : 120;
       const botT = topT + topH + 44, botH = H - botT - 44;
       const pw = W - padL - padR;
 
@@ -1263,6 +1290,58 @@ async def open_trajectory_profile_dialog(
             ctx.beginPath();
             ctx.arc(x, y, i === 0 ? 5.5 : 4, 0, Math.PI * 2);
             ctx.fillStyle = i === 0 ? '#ffffff' : pressureColor(pt.pressure);
+            ctx.fill();
+            ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }}
+        }}
+      }} else if (isCore) {{
+        const iMinRaw = typeof data.minIntensity === 'number' ? data.minIntensity : 0;
+        const iMaxRaw = typeof data.maxIntensity === 'number' ? data.maxIntensity : (iMinRaw + 1);
+        const iSpan = Math.max(1e-6, iMaxRaw - iMinRaw);
+        const iLo = iMinRaw - iSpan * 0.1;
+        const iHi = iMaxRaw + iSpan * 0.1;
+        const isMinExtr = data.extremum === 'min';
+        const yOfI = (val) => isMinExtr
+          ? (topT + ((val - iLo) / Math.max(1e-6, iHi - iLo)) * topH)
+          : (topT + topH - ((val - iLo) / Math.max(1e-6, iHi - iLo)) * topH);
+        const intensityColor = (val) => {{
+          let norm = Math.max(0, Math.min(1, (val - iMinRaw) / iSpan));
+          if (isMinExtr) norm = 1 - norm;
+          const hue = Math.round(195 - norm * 190);
+          return `hsl(${{hue}}, 90%, 58%)`;
+        }};
+        const fmtI = (v) => Math.abs(v) >= 100 ? String(Math.round(v)) : (Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2));
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+        ctx.lineWidth = 1;
+        ctx.font = '11px system-ui, sans-serif';
+        for (let k = 0; k <= 4; k++) {{
+          const vTick = iLo + (iHi - iLo) * (k / 4);
+          const y = yOfI(vTick);
+          ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+          ctx.fillStyle = '#cbd5e1'; ctx.textAlign = 'right';
+          ctx.fillText(fmtI(vTick), padL - 8, y + 4);
+        }}
+        for (const tr of tracks) {{
+          if (!tr.isPrimary) continue;
+          const pts = (tr.points || []).filter(pt => typeof pt.intensity === 'number');
+          if (pts.length < 2) continue;
+          ctx.lineCap = 'round';
+          for (let i = 0; i < pts.length - 1; i++) {{
+            ctx.strokeStyle = intensityColor(0.5 * (pts[i].intensity + pts[i + 1].intensity));
+            ctx.lineWidth = 3.2;
+            ctx.beginPath();
+            ctx.moveTo(xOfHr(pts[i].hours), yOfI(pts[i].intensity));
+            ctx.lineTo(xOfHr(pts[i + 1].hours), yOfI(pts[i + 1].intensity));
+            ctx.stroke();
+          }}
+          for (let i = 0; i < pts.length; i++) {{
+            const pt = pts[i];
+            if (!pt.isDayMark && i !== 0 && i !== pts.length - 1) continue;
+            const x = xOfHr(pt.hours), y = yOfI(pt.intensity);
+            ctx.beginPath();
+            ctx.arc(x, y, i === 0 ? 5.5 : 4, 0, Math.PI * 2);
+            ctx.fillStyle = i === 0 ? '#ffffff' : intensityColor(pt.intensity);
             ctx.fill();
             ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.6;
             ctx.stroke();
@@ -1347,9 +1426,16 @@ async def open_trajectory_profile_dialog(
       }}
 
       ctx.textAlign = 'left'; ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 12.5px system-ui, sans-serif';
-      ctx.fillText(is3D ? 'Parcel Vertical Path — Pressure (hPa) & Altitude (km)' : 'Parcel Path Summary', padL, topT - 10);
+      const coreUnits = data.units ? ` (${{data.units}})` : '';
       ctx.fillText(
-        is3D ? 'Vertical Velocity ω (Pa/s, cyan=ascent / orange=subsidence)  &  Wind Speed (m/s, dashed yellow)' : 'Horizontal Wind Speed (m/s, dashed yellow)',
+        is3D ? 'Parcel Vertical Path — Pressure (hPa) & Altitude (km)' : (isCore ? `Core Intensity vs. Time${{coreUnits}}` : 'Parcel Path Summary'),
+        padL,
+        topT - 10
+      );
+      ctx.fillText(
+        is3D
+          ? 'Vertical Velocity ω (Pa/s, cyan=ascent / orange=subsidence)  &  Wind Speed (m/s, dashed yellow)'
+          : (isCore ? 'Core Translation Speed (m/s, dashed yellow)' : 'Horizontal Wind Speed (m/s, dashed yellow)'),
         padL,
         botT - 10
       );

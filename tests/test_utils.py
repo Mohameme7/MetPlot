@@ -27,7 +27,7 @@ def test_exception_hierarchy():
 
 
 def test_version():
-    assert MetPlot.__version__ == "0.2.0a2"
+    assert MetPlot.__version__ == "0.2.0a3"
 
 
 # ---- validate_coords
@@ -116,13 +116,9 @@ def test_colormap_validator_invalid_type():
         color_map_validator(123)
 
 
-def test_colormap_validator_unknown_name_returns_none():
-    # Current behaviour: unknown name that is not a file falls through and returns None
-    # (or raises ValueError depending on the matplotlib version).
-    try:
-        assert color_map_validator("definitely_not_a_cmap_xyz") is None
-    except ValueError:
-        pass
+def test_colormap_validator_unknown_name_raises():
+    with pytest.raises(InvalidColorMapFormat):
+        color_map_validator("definitely_not_a_cmap_xyz")
 
 
 # ---- bbox_percent

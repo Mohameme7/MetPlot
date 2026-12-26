@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="MetPlot",
-    version="0.2.0a2",
+    version="0.2.0a3",
     author="Mohameme7",
     author_email="mohameme7@gmail.com",
     description="Meteorological plotting and NWP/satellite downloading toolkit",
@@ -20,6 +20,7 @@ setup(
         "numpy>=1.26",
         "pandas>=2.1",
         "Pillow>=10.0",
+        "pyproj>=3.6",
         "requests>=2.31",
         "scipy>=1.12",
         "xarray>=2024.1",

@@ -329,10 +329,16 @@ def execute_job(job_path: str | Path) -> int:
 
         out_ds = _sanitize_dataset_for_netcdf(xr.Dataset(merged_dict))
         out_nc.parent.mkdir(parents=True, exist_ok=True)
-        encoding = {
-            vn: {"zlib": True, "complevel": 2, "dtype": "float32"}
-            for vn in out_ds.data_vars
-        }
+        encoding: dict[str, dict[str, Any]] = {}
+        for vn, da in out_ds.data_vars.items():
+            lat_d = _find_coord_name(da, ("latitude", "lat", "y"))
+            lon_d = _find_coord_name(da, ("longitude", "lon", "x"))
+            var_enc: dict[str, Any] = {"zlib": False, "dtype": "float32"}
+            if da.ndim >= 3 and lat_d and lon_d and tuple(da.dims[-2:]) not in ((lat_d, lon_d), (lon_d, lat_d)):
+                var_enc["chunksizes"] = tuple(
+                    int(da.sizes[d]) if d in (lat_d, lon_d) else 1 for d in da.dims
+                )
+            encoding[str(vn)] = var_enc
         try:
             out_ds.to_netcdf(str(out_nc), engine="netcdf4", encoding=encoding)
         except Exception:

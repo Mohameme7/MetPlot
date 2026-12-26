@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from multiprocessing.shared_memory import SharedMemory
+
 import numpy as np
 
 
@@ -128,21 +130,14 @@ def pack_frame_fast(
     return np.ascontiguousarray(data, dtype="<f4").tobytes(), "float32", fmin, fmax, out_w, out_h
 
 
-def decode_grib_frame(
+def _read_grib_values(
     grib_path: str,
     msg_offset: int | tuple[int, int],
     shape_hw: tuple[int, int],
     missing_value: float | None,
     transpose_hw: bool,
-    flip_lat: bool,
-    flip_lon: bool,
-    lon_split: int | None,
-    lon_order: np.ndarray | None,
-    use_uint16: bool,
-    stride: int = 1,
-    crop_rc: tuple[int, int, int, int] | None = None,
-) -> tuple[bytes, str, float, float, int, int]:
-    """Decode one GRIB message by exact 64-bit byte offset in a worker process and pack its payload."""
+) -> np.ndarray:
+    """Decode one GRIB message by exact 64-bit byte offset."""
     from cfgrib.dataset import get_values_in_order
     from cfgrib.messages import Message
     from MetPlot.utils.grib64 import decode_message_at_offset
@@ -160,7 +155,42 @@ def decode_grib_frame(
         data[data == missing_value] = np.nan
     if transpose_hw:
         data = np.ascontiguousarray(data.T)
+    return data
 
+
+def decode_grib_into(
+    name: str,
+    grib_path: str,
+    msg_offset: int | tuple[int, int],
+    shape_hw: tuple[int, int],
+    missing_value: float | None,
+    transpose_hw: bool,
+) -> None:
+    """Send full-resolution values back without pickling the array."""
+    data = _read_grib_values(grib_path, msg_offset, shape_hw, missing_value, transpose_hw)
+    shared = SharedMemory(name=name)
+    try:
+        np.ndarray(data.shape, dtype=np.float32, buffer=shared.buf)[:] = data
+    finally:
+        shared.close()
+
+
+def decode_grib_frame(
+    grib_path: str,
+    msg_offset: int | tuple[int, int],
+    shape_hw: tuple[int, int],
+    missing_value: float | None,
+    transpose_hw: bool,
+    flip_lat: bool,
+    flip_lon: bool,
+    lon_split: int | None,
+    lon_order: np.ndarray | None,
+    use_uint16: bool,
+    stride: int = 1,
+    crop_rc: tuple[int, int, int, int] | None = None,
+) -> tuple[bytes, str, float, float, int, int]:
+    """Decode and pack in a worker when the unpacked field cannot be cached."""
+    data = _read_grib_values(grib_path, msg_offset, shape_hw, missing_value, transpose_hw)
     return pack_frame_fast(
         data, flip_lat, flip_lon, lon_split, lon_order, use_uint16, stride=stride, crop_rc=crop_rc
     )
@@ -186,7 +216,7 @@ def decode_netcdf_frame(
     with netCDF4.Dataset(nc_path, "r") as root:
         grp = root.groups[group_name] if (group_name and group_name != "root" and group_name in root.groups) else root
         var = grp.variables[var_name]
-        if lon_order is None and (stride > 1 or (crop_rc is not None and lon_split is None)):
+        if lon_order is None and (stride > 1 or crop_rc is not None):
             spatial_axes = [i for i, index in enumerate(index_tuple) if isinstance(index, slice)]
             lat_axis, lon_axis = spatial_axes[::-1] if transpose_hw else spatial_axes
             h, w = var.shape[lat_axis], var.shape[lon_axis]
@@ -194,7 +224,16 @@ def decode_netcdf_frame(
             if crop_rc is not None:
                 r0, r1, c0, c1 = crop_rc
                 indices[lat_axis] = slice(h - r1, h - r0) if flip_lat else slice(r0, r1)
-                indices[lon_axis] = slice(w - c1, w - c0) if flip_lon else slice(c0, c1)
+                if lon_split is None:
+                    indices[lon_axis] = slice(w - c1, w - c0) if flip_lon else slice(c0, c1)
+                else:
+                    start = (lon_split + c0) % w
+                    stop = start + c1 - c0
+                    if stop <= w:
+                        indices[lon_axis] = slice(start, stop)
+                        lon_split = None
+                    else:
+                        crop_rc = (0, r1 - r0, c0, c1)
             else:
                 indices[lat_axis] = slice((h - 1) % stride if flip_lat else 0, None, stride)
                 if lon_split is None:
@@ -206,7 +245,9 @@ def decode_netcdf_frame(
                     indices[lat_axis] = slice(None)
             if indices[lat_axis] != slice(None):
                 index_tuple = tuple(indices)
-                stride, crop_rc = 1, None
+                stride = 1
+                if lon_split is None:
+                    crop_rc = None
         raw = var[index_tuple]
         if np.ma.isMaskedArray(raw):
             data = raw.astype(np.float32, copy=False).filled(np.nan)

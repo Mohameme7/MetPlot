@@ -28,10 +28,27 @@ hiddenimports += [
     'PIL',
     'modeldownloads',
     'MetPlot.models',
+    'MetPlot.grids',
+    'MetPlot.utils.grib64',
+    'MetPlot.utils.grib_fast',
     'MetPlot.Downloader.satellite',
     'MetPlot.Downloader.Parsers.ukmo',
     'MetPlot.verification',
     'plotting_backend',
+    'frame_worker',
+    'playback_cache',
+    'theme',
+    'time_sync',
+    'plotting',
+    'plotting.colormaps',
+    'plotting.projection',
+    'plotting.coords',
+    'plotting.dataset_manager',
+    'plotting.derived',
+    'plotting.trajectory',
+    'plotting.frames',
+    'plotting.export',
+    'plotting.ws_server',
     'presets_and_formulas',
     'meteo_analysis',
     'figure_builder',
@@ -46,11 +63,21 @@ hiddenimports += [
     'components',
     'components.navbar',
     'components.coords',
+    'components.theme_editor',
     'pages',
     'pages.home',
     'pages.download',
     'pages.satellite_panel',
     'pages.plot',
+    'pages.plot_parts',
+    'pages.plot_parts.routes',
+    'pages.plot_parts.constants',
+    'pages.plot_parts.gl_bridge',
+    'pages.plot_parts.layers',
+    'pages.plot_parts.sessions',
+    'pages.plot_parts.ui_sidebar',
+    'pages.plot_parts.ui_viewport',
+    'pages.plot_parts.controller',
     'pages.plot_dialogs',
     'pages.studio_panel',
     'pages.nd_plot_dialog',
@@ -59,7 +86,6 @@ hiddenimports += [
     'pages.process',
     'pages.verify',
     'pages.misc',
-    'EventBus_Observers',
 ]
 
 datas = []
@@ -83,7 +109,7 @@ if sys.platform == 'win32':
     for dll in wgrib_dir.glob('*.dll'):
         datas.append((str(dll), 'MetPlot/wgrib'))
 else:
-    if (wgrib_dir / 'wgrib2').exists():
+    if sys.platform.startswith('linux') and (wgrib_dir / 'wgrib2').exists():
         datas.append((str(wgrib_dir / 'wgrib2'), 'MetPlot/wgrib'))
 
 # Bundle conda eccodes definitions if present so cfgrib works in frozen builds
@@ -142,7 +168,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

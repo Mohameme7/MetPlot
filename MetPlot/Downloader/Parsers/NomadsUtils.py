@@ -67,40 +67,41 @@ class NomadsParse(ModelParse):
                   forecast_hours.append(int(fhour))
          return forecast_hours
 
-        return list(range(1, 121, 1)) + list(range(123, 385, 3))
+        return list(range(0, 121, 1)) + list(range(123, 385, 3))
 
     @staticmethod
     def create_url(hour, run_date, run_time, variables: list , levels: list ,
                  subregion: list) -> str:
-        """
-        Creates GFS Download URL.
-
-        :param hour : Forecast hour
-        :param run_date : Date of the run needed, eg: 2024-9-12
-        :param run_time : The run number, eg: 18z, 06z
-        :param variables : Needed variables, eg: [VVEL, APCP]
-        :param levels: Atmospheric layers needed, eg: [100, 200, surface]
-        :param subregion : Choose a specific subregion, eg: [toplat, bottomlat, rightlon, leftlon]
-        :returns: Download URL
-        """
-
+        """Create a NOMADS GFS GRIB-filter download URL."""
+        rt_raw = str(run_time).strip()
+        rt_fmt = f"{int(rt_raw):02d}" if rt_raw.isdigit() else rt_raw
         urlparams = {
-            'dir': f"/gfs.{run_date}/{run_time}/atmos",
-            'file': f"gfs.t{run_time}z.pgrb2.0p25.f{hour:03d}",
+            'dir': f"/gfs.{run_date}/{rt_fmt}/atmos",
+            'file': f"gfs.t{rt_fmt}z.pgrb2.0p25.f{int(hour):03d}",
         }
         for var in variables:
             urlparams[f'var_{var.strip()}'] = 'on'
 
         for level in levels:
-            #formattedlevel = NomadsParse.levelformat(level) # Not really compatible, disabled until further notice for now
-            urlparams[level] = 'on'
+            lvl_clean = str(level).strip().replace(" ", "_")
+            if lvl_clean and not lvl_clean.startswith("lev_"):
+                lvl_clean = f"lev_{lvl_clean}"
+            if lvl_clean:
+                urlparams[lvl_clean] = 'on'
 
         if subregion and len(subregion) == 4:
-            validate_coords(subregion[1], subregion[0], subregion[3], subregion[2])
+            top, bottom, left, right = [float(x) for x in subregion]
+            if left > right:
+                if not (-90 <= bottom < top <= 90 and -180 <= left <= 180 and -180 <= right <= 180):
+                    validate_coords(bottom, top, left, right)
+                right_nomads = right + 360.0
+            else:
+                validate_coords(bottom, top, left, right)
+                right_nomads = right
             urlparams['subregion'] = ''
             urlparams['toplat'] = subregion[0]
             urlparams['leftlon'] = subregion[2]
-            urlparams['rightlon'] = subregion[3]
+            urlparams['rightlon'] = right_nomads if left > right else subregion[3]
             urlparams['bottomlat'] = subregion[1]
         query_string = urllib.parse.urlencode(urlparams)
         url = f"{NomadsParse.BASEURL}?{query_string}".replace('+', '_')

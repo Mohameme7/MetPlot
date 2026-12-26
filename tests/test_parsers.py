@@ -90,7 +90,7 @@ def test_nomads_forecast_hours_latest_run():
 
 def test_nomads_forecast_hours_old_run():
     hours = NomadsParse(GFS_HTML).get_forecast_hours("00", "20250101")
-    assert hours == list(range(1, 121)) + list(range(123, 385, 3))
+    assert hours == list(range(0, 121)) + list(range(123, 385, 3))
 
 
 def test_nomads_create_url_basic():
@@ -103,10 +103,13 @@ def test_nomads_create_url_basic():
 
 
 def test_nomads_create_url_subregion():
-    url = NomadsParse.create_url(0, "20250101", "00", ["TMP"], [], [30, 10, 60, 40])
+    url = NomadsParse.create_url(0, "20250101", "00", ["TMP"], [], [30, 10, 40, 60])
     assert "toplat=30" in url and "bottomlat=10" in url
-    assert "leftlon=60" in url and "rightlon=40" in url or "rightlon" in url
+    assert "leftlon=40" in url and "rightlon=60" in url
     assert "subregion=" in url
+
+    anti = NomadsParse.create_url(0, "20250101", "00", ["TMP"], [], [30, 10, 170, -170])
+    assert "leftlon=170" in anti and "rightlon=190.0" in anti
 
 
 def test_nomads_create_url_bad_subregion():

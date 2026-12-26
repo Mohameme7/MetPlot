@@ -31,7 +31,7 @@ def _build_gfs(*, html: bytes | str | None = None, timeout: float = 30.0) -> Wea
     import httpx
     from MetPlot.Downloader.Parsers.NomadsUtils import GFSUSE, NomadsParse
 
-    if html is None:
+    if not html:
         response = httpx.get(NomadsParse.BASEURL, follow_redirects=True, timeout=timeout)
         response.raise_for_status()
         html = response.content

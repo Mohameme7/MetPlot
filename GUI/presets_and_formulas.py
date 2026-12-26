@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -439,6 +441,10 @@ class PresetStore:
 
     def __init__(self, path: Path = PRESETS_PATH) -> None:
         self.path = Path(path)
+        self._save_lock = threading.RLock()
+        self._session_lock = threading.Lock()
+        self._session_signature = ""
+        self._closing = False
         self.data: dict[str, Any] = {
             "unified_ids": json.loads(json.dumps(DEFAULT_UNIFIED_IDS)),
             "download_bundles": json.loads(json.dumps(DEFAULT_DOWNLOAD_BUNDLES)),
@@ -479,8 +485,30 @@ class PresetStore:
             logger.warning("Failed to load presets from %s: %s", self.path, exc)
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+        """Atomically persist presets to disk under a thread lock."""
+        with self._save_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.data, indent=2)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(self.path.parent),
+                    prefix=f".{self.path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_path = Path(fh.name)
+                    fh.write(payload)
+                tmp_path.replace(self.path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     # ---- Unified IDs ----
     @property
@@ -681,12 +709,12 @@ class PresetStore:
         """Clear all stored recent dataset file paths and their cached plot sessions."""
         self.data.setdefault("settings", {})["recent_files"] = []
         self.save()
-        try:
-            rpath = self._recent_sessions_path()
-            if rpath.exists():
-                rpath.unlink()
-        except OSError:
-            pass
+        with self._session_lock:
+            self._session_signature = ""
+            try:
+                self._recent_sessions_path().unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @property
     def custom_colormaps(self) -> dict[str, dict[str, Any]]:
@@ -746,15 +774,40 @@ class PresetStore:
             "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         }
 
+    def persist_plot_session(self, snapshot: dict[str, Any], *, closing: bool = False) -> None:
+        """Serialize background saves and ensure the shutdown snapshot wins."""
+        with self._session_lock:
+            if self._closing:
+                return
+            signature = json.dumps(snapshot, sort_keys=True, default=str)
+            if signature != self._session_signature:
+                self.save_last_session(snapshot)
+                files = snapshot.get("loaded_files") or []
+                if files and isinstance(files[0], str) and Path(files[0]).exists():
+                    self.save_recent_session(files[0], snapshot)
+                self._session_signature = signature
+            self._closing = closing
+
+    @staticmethod
+    def _write_session(target: Path, payload: dict[str, Any]) -> None:
+        """Publish complete JSON only; readers may restore while autosave runs."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            staged = Path(stream.name)
+        try:
+            staged.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+
     def save_last_session(self, snapshot: dict[str, Any]) -> None:
         """Persist the full /plot workspace snapshot so relaunching MetPlot restores it."""
         if not isinstance(snapshot, dict):
             return
         target = self._last_session_path()
-        target.parent.mkdir(parents=True, exist_ok=True)
         payload = dict(snapshot)
         payload["summary"] = self._summarize_snapshot(snapshot)
-        target.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        self._write_session(target, payload)
 
     def load_last_session(self) -> dict[str, Any] | None:
         """Load the full /plot workspace snapshot saved on the previous exit, if any."""
@@ -770,10 +823,10 @@ class PresetStore:
 
     def clear_last_session(self) -> None:
         """Remove the saved last plot session file."""
-        target = self._last_session_path()
-        if target.exists():
+        with self._session_lock:
+            self._session_signature = ""
             try:
-                target.unlink()
+                self._last_session_path().unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -807,9 +860,7 @@ class PresetStore:
         allowed = {self._norm_recent_key(p) for p in self.get_recent_files()}
         allowed.add(key)
         trimmed = {k: v for k, v in all_sessions.items() if k in allowed}
-        target = self._recent_sessions_path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(trimmed, indent=2, default=str), encoding="utf-8")
+        self._write_session(self._recent_sessions_path(), trimmed)
 
     def get_recent_session(self, file_path: str) -> dict[str, Any] | None:
         """Return the saved full plot snapshot for file_path, or None if not saved."""
@@ -1359,6 +1410,9 @@ def extract_formula_names(expression: str) -> set[str]:
     return set(re.findall(r"[A-Za-z0-9_\-]+", expression or ""))
 
 
+_GLOBAL_REDUCTION_FUNCS = frozenset({"mean", "std", "min", "max", "sum", "median", "var"})
+
+
 def _collect_blocked_dims(tree: ast.Expression) -> set[str]:
     """Identify dimension names that the formula reduces or slices across."""
     blocked: set[str] = set()
@@ -1366,6 +1420,10 @@ def _collect_blocked_dims(tree: ast.Expression) -> set[str]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in _TIME_DEPENDENT_FUNCS:
                 blocked.update(_DIM_ALIAS_GROUPS[0])
+            if node.func.id in _GLOBAL_REDUCTION_FUNCS:
+                has_explicit_dim = len(node.args) >= 2 or any(kw.arg == "dim" for kw in node.keywords)
+                if not has_explicit_dim:
+                    blocked.add("*")
             if node.func.id in ("sel", "isel"):
                 for kw in node.keywords:
                     if kw.arg:
@@ -1386,6 +1444,8 @@ def _collect_blocked_dims(tree: ast.Expression) -> set[str]:
 def _pick_stream_dim(tree: ast.Expression, ref_das: list[xr.DataArray]) -> tuple[str, int] | None:
     """Dynamically pick the best independent non-spatial dimension to stream along."""
     blocked = _collect_blocked_dims(tree)
+    if "*" in blocked:
+        return None
     candidates: dict[str, int] = {}
     for da in ref_das:
         for dim in da.dims:

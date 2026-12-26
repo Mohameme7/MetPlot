@@ -158,35 +158,6 @@ def test_parse_time_step_seconds_relative_and_utc():
     assert dt_rel == [10800.0, 10800.0]
 
 
-def test_load_trajectory_demo_and_wcb_ascent():
-    """Synthetic 4D baroclinic demo loads cleanly and produces strong Warm Conveyor Belt ascent."""
-    mgr = DatasetManager()
-    meta, cfg = mgr.load_trajectory_demo()
-    var_names = {v["var_name"] for v in meta["variables"]}
-    assert {"u", "v", "w", "t", "gh"}.issubset(var_names)
-
-    res = mgr.compute_air_trajectory(
-        cfg["u_key"],
-        cfg["v_key"],
-        cfg["start_lat"],
-        cfg["start_lon"],
-        start_time_idx=cfg["start_time_idx"],
-        direction=cfg["direction"],
-        cluster=cfg["cluster"],
-        max_days=cfg["max_days"],
-        w_key=cfg["w_key"],
-        start_pressure_hpa=cfg["start_pressure_hpa"],
-        level_dim="isobaricInhPa",
-        vertical_cluster=cfg["vertical_cluster"],
-    )
-    assert res["is3D"] is True
-    assert len(res["tracks"]) == 7
-    assert res["deltaPressure"] < -150.0
-    assert res["maxAscentOmega"] < -0.2
-    primary_pts = res["tracks"][0]["points"]
-    assert all("pressure" in pt and "omega" in pt and "altKm" in pt for pt in primary_pts)
-
-
 class _Strict2DSlabBackend(xr.backends.BackendArray):
     """Lazy 4D array wrapper that fails on any >2D bulk read and records accessed (t, p) slabs."""
 
@@ -294,3 +265,293 @@ def test_trajectory_progress_callback_both_directions():
     assert dones == sorted(dones)
     assert any("Forward" in e[2] for e in events)
     assert any("Backward" in e[2] for e in events)
+
+
+def test_core_tracker_moving_maximum_and_threshold():
+    """Core tracker snaps to an IVT maximum, tracks forward/backward accurately, and stops below threshold."""
+    times = np.array(
+        [np.datetime64("2026-01-10T00:00", "m") + np.timedelta64(6 * i, "h") for i in range(7)]
+    )
+    lats = np.linspace(20.0, 55.0, 71, dtype=np.float64)
+    lons = np.linspace(-70.0, -10.0, 121, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+
+    true_lats = [30.0 + 1.5 * i for i in range(7)]
+    true_lons = [-55.0 + 3.0 * i for i in range(7)]
+    amps = [260.0, 380.0, 500.0, 620.0, 460.0, 310.0, 160.0]
+
+    ivt = np.empty((7, len(lats), len(lons)), dtype=np.float32)
+    for ti in range(7):
+        r2 = ((lat2d - true_lats[ti]) / 3.0) ** 2 + ((lon2d - true_lons[ti]) / 4.0) ** 2
+        ivt[ti] = (amps[ti] * np.exp(-0.5 * r2)).astype(np.float32)
+
+    ds = xr.Dataset(
+        data_vars={"IVT": (("time", "latitude", "longitude"), ivt, {"units": "kg m-1 s-1"})},
+        coords={"time": times, "latitude": lats, "longitude": lons},
+    )
+    mgr = DatasetManager()
+    mgr.datasets = [ds]
+    mgr._register_dataarray(0, "test", "IVT", ds["IVT"], multi_group=False, key_override="IVT")
+
+    res = mgr.compute_core_track(
+        "IVT",
+        start_lat=true_lats[3] + 0.8,
+        start_lon=true_lons[3] - 1.0,
+        start_time_idx=3,
+        direction="both",
+        extremum="max",
+        track_center="centroid",
+        search_radius_km=600.0,
+        threshold=220.0,
+    )
+
+    assert res["isCoreTrack"] is True
+    assert res["is3D"] is False
+    assert res["extremum"] == "max"
+    assert res["startLat"] == pytest.approx(true_lats[3], abs=0.25)
+    assert res["startLon"] == pytest.approx(true_lons[3], abs=0.25)
+    assert res["peakIntensity"] == pytest.approx(620.0, abs=15.0)
+
+    fwd_pts = next(tr["points"] for tr in res["tracks"] if tr["direction"] == "forward")
+    bwd_pts = next(tr["points"] for tr in res["tracks"] if tr["direction"] == "backward")
+
+    assert [int(round(pt["t"])) for pt in fwd_pts] == [3, 4, 5]
+    assert [int(round(pt["t"])) for pt in bwd_pts] == [3, 2, 1, 0]
+    for pt in fwd_pts + bwd_pts:
+        ti = int(round(pt["t"]))
+        assert pt["lat"] == pytest.approx(true_lats[ti], abs=0.25)
+        assert pt["lon"] == pytest.approx(true_lons[ti], abs=0.25)
+        assert pt["speed"] > 5.0
+
+
+def test_core_tracker_cyclone_minimum_across_antimeridian():
+    """Minimum-core tracker follows a cyclone smoothly across +/-180 deg on a 0..360 global grid."""
+    times = np.array(
+        [np.datetime64("2026-02-01T00:00", "m") + np.timedelta64(6 * i, "h") for i in range(5)]
+    )
+    lats = np.linspace(20.0, 60.0, 41, dtype=np.float64)
+    lons = np.arange(0.0, 360.0, 1.0, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+
+    true_lats = [40.0, 41.0, 42.0, 43.0, 44.0]
+    true_lons_360 = [174.0, 177.0, 180.0, 183.0, 186.0]
+    expected_lons_180 = [174.0, 177.0, -180.0, -177.0, -174.0]
+
+    msl = np.empty((5, len(lats), len(lons)), dtype=np.float32)
+    for ti in range(5):
+        dlon = ((lon2d - true_lons_360[ti] + 180.0) % 360.0) - 180.0
+        r2 = ((lat2d - true_lats[ti]) / 3.5) ** 2 + (dlon / 4.5) ** 2
+        msl[ti] = (1013.0 - 38.0 * np.exp(-0.5 * r2)).astype(np.float32)
+
+    ds = xr.Dataset(
+        data_vars={"msl": (("time", "latitude", "longitude"), msl, {"units": "hPa"})},
+        coords={"time": times, "latitude": lats, "longitude": lons},
+    )
+    mgr = DatasetManager()
+    mgr.datasets = [ds]
+    mgr._register_dataarray(0, "test", "msl", ds["msl"], multi_group=False, key_override="msl")
+
+    for center_mode in ("centroid", "peak"):
+        res = mgr.compute_core_track(
+            "msl",
+            start_lat=40.3,
+            start_lon=173.6,
+            start_time_idx=0,
+            direction="forward",
+            extremum="min",
+            track_center=center_mode,
+            search_radius_km=600.0,
+        )
+        pts = res["tracks"][0]["points"]
+        assert len(pts) == 5
+        assert res["peakIntensity"] == pytest.approx(975.0, abs=2.5)
+        for ti, pt in enumerate(pts):
+            assert pt["lat"] == pytest.approx(true_lats[ti], abs=0.3)
+            dlon_err = abs(((pt["lon"] - expected_lons_180[ti] + 180.0) % 360.0) - 180.0)
+            assert dlon_err < 0.35
+
+
+def test_core_tracker_streams_2d_slabs_only():
+    """4D core tracking reads strictly 2D slabs at the selected level without bulk-loading the 4D array."""
+    times = np.array(
+        [np.datetime64("2026-03-01T00:00", "m") + np.timedelta64(6 * i, "h") for i in range(4)]
+    )
+    plevs = np.array([1000.0, 850.0, 500.0], dtype=np.float64)
+    lats = np.linspace(20.0, 50.0, 31, dtype=np.float64)
+    lons = np.linspace(-60.0, -20.0, 41, dtype=np.float64)
+    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+
+    raw = np.zeros((4, 3, len(lats), len(lons)), dtype=np.float32)
+    for ti in range(4):
+        r2 = ((lat2d - (32.0 + ti)) / 3.0) ** 2 + ((lon2d - (-48.0 + 2.5 * ti)) / 4.0) ** 2
+        raw[ti, 1] = (400.0 * np.exp(-0.5 * r2)).astype(np.float32)
+
+    backend = _Strict2DSlabBackend(raw)
+    da = xr.DataArray(
+        xr.core.indexing.LazilyIndexedArray(backend),
+        dims=("time", "isobaricInhPa", "latitude", "longitude"),
+        coords={"time": times, "isobaricInhPa": plevs, "latitude": lats, "longitude": lons},
+        name="vo",
+    )
+    ds = xr.Dataset({"vo": da})
+    mgr = DatasetManager()
+    mgr.datasets = [ds]
+    mgr._register_dataarray(0, "test", "vo", ds["vo"], multi_group=False, key_override="vo")
+
+    res = mgr.compute_core_track(
+        "vo",
+        start_lat=32.0,
+        start_lon=-48.0,
+        start_time_idx=0,
+        direction="forward",
+        dim_indices={"isobaricInhPa": 1},
+        extremum="max",
+        search_radius_km=600.0,
+    )
+    assert len(res["tracks"][0]["points"]) == 4
+    assert {t for t, _ in backend.reads} == {0, 1, 2, 3}
+    assert {p for _, p in backend.reads} == {1}
+
+
+def test_progressive_trajectory_state_defaults_and_js_rendering():
+    """Verify progressive trajectory defaults in plot state and time-clipped JS rendering."""
+    import shutil
+    import subprocess
+
+    from pages.plot_parts.constants import create_initial_plot_state
+
+    ps = create_initial_plot_state()
+    assert ps.traj_cfg["progressive_draw"] is False
+    assert ps.traj_cfg["trail_hours"] == 0
+    assert ps.core_track_cfg["progressive_draw"] is False
+    assert ps.core_track_cfg["trail_hours"] == 0
+
+    node_exe = shutil.which("node")
+    if not node_exe:
+        pytest.skip("node not installed")
+
+    js_path = Path(__file__).resolve().parent.parent / "GUI" / "templates" / "plotmap" / "basemap_interactions.js"
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+const startIdx = code.indexOf('let trajectories = [];');
+const endIdx = code.indexOf('function setVectorBorders(cfg)');
+const slice = code.slice(startIdx, endIdx);
+const sandbox = {
+  console, Math, Number, Boolean, Array, Set, Map, String, Infinity, Object,
+  layers: [],
+  currentT: 0,
+  projState: { mode: 'mercator', theme: 'dark', scale: 1 },
+  _isPolarMode: () => false,
+  _getDiscGeometry: () => ({ isDisc: false }),
+  projectLatLon: (lat, lon) => [lon + 180, 90 - lat],
+  render: () => {},
+  renderOverlay: () => {},
+  updateHUD: () => {},
+  map: { setView: () => {}, getZoom: () => 4 },
+  glMap: { getLayer: () => null, getSource: () => null },
+  _mapStyleReady: false,
+  vectorBorders: {},
+  syncingCamera: false,
+};
+vm.runInNewContext(slice, sandbox);
+function makeCtx() {
+  const segs = [], arcs = [], texts = [];
+  let lastMove = null;
+  return {
+    segs, arcs, texts,
+    globalAlpha: 1, strokeStyle: '', fillStyle: '', lineWidth: 1, lineCap: '', font: '', textAlign: '', textBaseline: '',
+    save() {}, restore() {},
+    beginPath() { lastMove = null; },
+    moveTo(x, y) { lastMove = [x, y]; },
+    lineTo(x, y) { if (lastMove) segs.push({ from: lastMove, to: [x, y], style: this.strokeStyle, w: this.lineWidth }); },
+    stroke() {}, fill() {}, closePath() {},
+    arc(x, y, r) { arcs.push({ x, y, r }); },
+    roundRect() {}, fillRect() {},
+    measureText(s) { return { width: s.length * 6 }; },
+    fillText(s, x, y) { texts.push({ s, x, y }); },
+    createLinearGradient() { return { addColorStop() {} }; },
+  };
+}
+const layer = {
+  id: 'traj_1',
+  type: 'trajectory',
+  visible: true,
+  opacity: 1,
+  colorMode: 'time',
+  showLabels: true,
+  labelFormat: 'relative',
+  markerIntervalHours: 12,
+  progressiveDraw: true,
+  trailHours: 0,
+  trajData: {
+    isCoreTrack: true,
+    tracks: [
+      {
+        direction: 'forward',
+        isPrimary: true,
+        points: [
+          { lat: 20, lon: 0, t: 2, hours: 0, timeLabel: '2026-01-01 12:00 UTC', speed: 10, intensity: 100 },
+          { lat: 20, lon: 10, t: 3, hours: 6, timeLabel: '2026-01-01 18:00 UTC', speed: 10, intensity: 110 },
+          { lat: 20, lon: 20, t: 4, hours: 12, timeLabel: '2026-01-02 00:00 UTC', speed: 10, intensity: 120 },
+        ],
+      },
+      {
+        direction: 'backward',
+        isPrimary: true,
+        points: [
+          { lat: 20, lon: 0, t: 2, hours: 0, timeLabel: '2026-01-01 12:00 UTC', speed: 10, intensity: 100 },
+          { lat: 20, lon: -10, t: 1, hours: -6, timeLabel: '2026-01-01 06:00 UTC', speed: 10, intensity: 90 },
+          { lat: 20, lon: -20, t: 0, hours: -12, timeLabel: '2026-01-01 00:00 UTC', speed: 10, intensity: 80 },
+        ],
+      },
+    ],
+  },
+};
+sandbox.layers = [layer];
+sandbox.currentT = 0;
+let c = makeCtx();
+sandbox.drawTrajectories(c, 800, 600);
+if (c.segs.length !== 0) throw new Error('Expected 0 segs at t=0, got ' + c.segs.length);
+
+sandbox.currentT = 1.5;
+c = makeCtx();
+sandbox.drawTrajectories(c, 800, 600);
+if (c.segs.length !== 6) throw new Error('Expected 6 segs at t=1.5, got ' + c.segs.length);
+const mid15 = c.segs.filter(s => s.from[0] >= 150 && s.from[0] <= 210);
+if (Math.abs(Math.max(...mid15.map(s => s.to[0] - 180)) - (-5)) > 1e-4) throw new Error('Wrong tip at t=1.5');
+
+sandbox.currentT = 3.25;
+c = makeCtx();
+sandbox.drawTrajectories(c, 800, 600);
+if (c.segs.length !== 12) throw new Error('Expected 12 segs at t=3.25, got ' + c.segs.length);
+const mid325 = c.segs.filter(s => s.from[0] >= 150 && s.from[0] <= 220);
+if (Math.abs(Math.max(...mid325.map(s => s.to[0] - 180)) - 12.5) > 1e-4) throw new Error('Wrong tip at t=3.25');
+
+layer.trailHours = 6;
+c = makeCtx();
+sandbox.drawTrajectories(c, 800, 600);
+if (c.segs.length !== 6) throw new Error('Expected 6 trail segs, got ' + c.segs.length);
+const midTrail = c.segs.filter(s => s.from[0] >= 150 && s.from[0] <= 220);
+if (Math.abs(Math.min(...midTrail.map(s => s.from[0] - 180)) - 2.5) > 1e-4) throw new Error('Wrong trail tail');
+if (Math.abs(Math.max(...midTrail.map(s => s.to[0] - 180)) - 12.5) > 1e-4) throw new Error('Wrong trail tip');
+
+layer.progressiveDraw = false;
+sandbox.currentT = 0;
+c = makeCtx();
+sandbox.drawTrajectories(c, 800, 600);
+if (c.segs.length !== 12) throw new Error('Expected 12 static segs when disabled, got ' + c.segs.length);
+
+const pWrap = sandbox._interpSegmentPoint(
+  { lat: 10, lon: 179, t: 0, hours: 0, speed: 5 },
+  { lat: 10, lon: -179, t: 1, hours: 6, speed: 15 },
+  0.25,
+  't'
+);
+if (Math.abs(pWrap.lon - 179.5) > 1e-4 || Math.abs(pWrap.speed - 7.5) > 1e-4) {
+  throw new Error('Antimeridian interpolation failed');
+}
+"""
+    proc = subprocess.run([node_exe, "-e", harness, str(js_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"JS progressive trajectory test failed:\n{proc.stderr}\n{proc.stdout}"

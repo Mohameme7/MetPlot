@@ -39,7 +39,7 @@ def _make_png_bytes(width: int, height: int, rgba: tuple[int, int, int, int]) ->
     arr[..., 2] = rgba[2]
     arr[..., 3] = rgba[3]
     buf = io.BytesIO()
-    Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+    Image.fromarray(arr).save(buf, format="PNG")
     return buf.getvalue()
 
 

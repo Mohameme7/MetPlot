@@ -10,7 +10,7 @@ from MetPlot.models import (
     load_catalog,
 )
 
-__version__ = "0.2.0a2"
+__version__ = "0.2.0a3"
 
 __all__ = [
     "MODELS",

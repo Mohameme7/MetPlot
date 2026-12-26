@@ -146,10 +146,7 @@ if multiprocessing.current_process().name == "MainProcess":
             snap = plot_app_state.saved_session
         if isinstance(snap, dict) and (snap.get("loaded_files") or snap.get("layers")):
             try:
-                preset_store.save_last_session(snap)
-                files = snap.get("loaded_files") or []
-                if files and isinstance(files[0], str):
-                    preset_store.save_recent_session(files[0], snap)
+                preset_store.persist_plot_session(snap, closing=True)
             except Exception as exc:
                 logging.warning("Failed to persist plot session on exit: %s", exc)
 

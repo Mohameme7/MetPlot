@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -200,6 +201,8 @@ def _extract_sounding_from_dm(
     """Sample a DatasetManager at the observed balloon's coordinates and auto-read GRIB/NC times."""
     raw = extract_sounding(dm, float(obs.lat), float(obs.lon), time_idx=time_idx)
     init_iso, valid_iso = _extract_times_from_dm(dm, time_idx)
+    raw_td = raw.get("td_c")
+    td_vals = [float(x) for x in raw_td] if raw_td is not None else [float("nan")] * len(raw["p_hpa"])
     return SoundingProfile(
         source=source_label,
         station_id=obs.station_id,
@@ -210,11 +213,22 @@ def _extract_sounding_from_dm(
         init_time=init_iso or fallback_init_iso,
         p_hpa=[float(x) for x in raw["p_hpa"]],
         t_c=[float(x) for x in raw["t_c"]],
-        td_c=[float(x) for x in raw["td_c"]],
+        td_c=td_vals,
         z_m=[float(x) for x in raw["z_m"]],
         u_ms=[float(x) for x in raw["u_ms"]] if raw.get("u_ms") is not None else None,
         v_ms=[float(x) for x in raw["v_ms"]] if raw.get("v_ms") is not None else None,
     )
+
+
+def _sanitize_json_numbers(obj: Any) -> Any:
+    """Replace NaN/Inf floats with None recursively so json.dumps emits strict valid JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_numbers(v) for v in obj]
+    return obj
 
 
 def _load_and_extract_model_file(
@@ -224,9 +238,12 @@ def _load_and_extract_model_file(
     time_idx: int,
 ) -> SoundingProfile:
     """Load an independent GRIB/NetCDF file into a local DatasetManager and extract its sounding."""
-    local_dm = DatasetManager()
-    local_dm.load_file(file_path)
-    return _extract_sounding_from_dm(local_dm, label, obs, time_idx=time_idx)
+    local_dm = DatasetManager(enable_disk_cache=False, register_atexit=False)
+    try:
+        local_dm.load_file(file_path)
+        return _extract_sounding_from_dm(local_dm, label, obs, time_idx=time_idx)
+    finally:
+        local_dm.close()
 
 
 def _render_canvases_js(
@@ -248,7 +265,7 @@ def _render_canvases_js(
                 "td_color": td_col,
             }
         )
-    payload = json.dumps({"obs": obs.to_dict(), "models": models_payload})
+    payload = json.dumps(_sanitize_json_numbers({"obs": obs.to_dict(), "models": models_payload}))
     return f"""
     (() => {{
       const data = {payload};

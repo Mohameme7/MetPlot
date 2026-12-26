@@ -773,12 +773,15 @@ def color_map_test() -> None:
     ui.timer(0.12, _redraw_editor_and_preview, once=True)
 
 
-async def set_panoply_path() -> None:
-    """Prompt the user to locate the Panoply executable and store PANOPLY_PATH."""
+async def set_panoply_path(lbl_ref: Any = None) -> None:
+    """Prompt the user to locate the Panoply executable and store it cross-platform in preset_store."""
     file = await file_select_open()
     if file:
         fpath = file[0] if isinstance(file, (tuple, list)) else file
-        await run_nc.io_bound(subprocess.run, ["setx", "PANOPLY_PATH", fpath], shell=True)
+        os.environ["PANOPLY_PATH"] = str(fpath)
+        await run_nc.io_bound(preset_store.set_setting, "panoply_path", str(fpath))
+        if lbl_ref is not None:
+            lbl_ref.set_text(f"Panoply Path: {fpath}")
         ui.notify("Set Panoply Path", type="positive")
 
 
@@ -816,9 +819,14 @@ def settings_page() -> None:
         ):
             ui.label("GENERAL, STORAGE & BACKUP").style("font-size: 11px; font-weight: 700; color: #f87171;")
             with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                ui.button("Set Panoply Path", icon="folder_open", on_click=set_panoply_path, color="#27272a").props("dense no-caps")
-                panoply_txt = os.getenv("PANOPLY_PATH") or "Not set"
-                ui.label(f"Panoply Path: {panoply_txt}").style("font-size: 12px; color: #cbd5e1;")
+                panoply_txt = preset_store.get_setting("panoply_path") or os.getenv("PANOPLY_PATH") or "Not set"
+                panoply_lbl = ui.label(f"Panoply Path: {panoply_txt}").style("font-size: 12px; color: #cbd5e1;")
+                ui.button(
+                    "Set Panoply Path",
+                    icon="folder_open",
+                    on_click=lambda: set_panoply_path(panoply_lbl),
+                    color="#27272a",
+                ).props("dense no-caps")
 
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 ui.label(f"Presets File: {preset_store.path}").style(
@@ -827,6 +835,8 @@ def settings_page() -> None:
 
                 async def _reload_presets() -> None:
                     await run_nc.io_bound(preset_store.load)
+                    custom_colormaps.clear()
+                    custom_colormaps.update(preset_store.custom_colormaps)
                     await run_nc.io_bound(configure_plot_playback)
                     render_all_tabs()
                     await refresh_themes()
@@ -873,6 +883,8 @@ def settings_page() -> None:
                                 counts = await run_nc.io_bound(
                                     preset_store.import_backup, src, mode_sel.value == "merge"
                                 )
+                                custom_colormaps.clear()
+                                custom_colormaps.update(preset_store.custom_colormaps)
                                 await run_nc.io_bound(configure_plot_playback)
                                 idlg.close()
                                 render_all_tabs()
@@ -925,17 +937,28 @@ def settings_page() -> None:
         ):
             ui.label("PLOT PLAYBACK").style("font-size: 11px; font-weight: 700; color: #f87171;")
 
-            def save_playback_settings(profile_name: str, enabled: bool, limit: int, stats: bool) -> None:
+            def save_playback_settings(
+                profile_name: str,
+                enabled: bool,
+                limit: int,
+                stats: bool,
+                prewarm: bool,
+            ) -> None:
                 preset_store.set_setting("playback_profile", profile_name)
                 preset_store.set_setting("playback_disk_enabled", enabled)
                 preset_store.set_setting("playback_disk_gb", limit)
                 preset_store.set_setting("playback_stats", stats)
+                preset_store.set_setting("playback_prewarm_enabled", prewarm)
                 configure_plot_playback()
 
             async def apply_playback_settings() -> None:
                 await run_nc.io_bound(
-                    save_playback_settings, profile.value, disk_enabled.value,
-                    disk_limit_gb(disk_size.value), playback_stats.value,
+                    save_playback_settings,
+                    profile.value,
+                    disk_enabled.value,
+                    disk_limit_gb(disk_size.value),
+                    playback_stats.value,
+                    prewarm_enabled.value,
                 )
                 ui.notify("Playback settings saved. Reopen the plot for the new display profile.", type="positive")
 
@@ -961,9 +984,14 @@ def settings_page() -> None:
                 )).props("outlined dense").classes("w-32")
                 ui.button("Apply", on_click=apply_playback_settings).props("dense no-caps")
                 ui.button("Clear playback cache", icon="delete_outline", on_click=clear_playback_cache).props("dense no-caps flat")
-            playback_stats = ui.switch("Show playback statistics", value=bool(
-                preset_store.get_setting("playback_stats", False)
-            )).props("dense")
+            with ui.row().classes("items-center gap-6 flex-wrap"):
+                prewarm_enabled = ui.switch(
+                    "Background pre-warm slow timelines",
+                    value=bool(preset_store.get_setting("playback_prewarm_enabled", True)),
+                ).props("dense")
+                playback_stats = ui.switch("Show playback statistics", value=bool(
+                    preset_store.get_setting("playback_stats", False)
+                )).props("dense")
             ui.label(f"Decoded frames are cached on demand in {dataset_mgr.playback_disk_cache.directory}.").classes("text-xs opacity-75")
 
         with ui.card().style(

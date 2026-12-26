@@ -92,7 +92,7 @@
         "levels": ["typeOfLevel : single-level"]
     },
     "fi": {
-        "name": "Forecast index / pressure levels",
+        "name": "Geopotential",
         "levels": ["100", "1000", "150", "200", "250", "30", "300", "400", "50", "500", "600", "70", "700", "800", "850", "900", "925", "950", "typeOfLevel : pressure-level"]
     },
     "pmsl": {
@@ -145,7 +145,7 @@
     },
     "t_so": {
         "name": "Soil temperature at various depths",
-        "levels": ["typeOfLevel : single-level"]
+        "levels": ["typeOfLevel : soil-level"]
     },
     "t_wml_lk": {
         "name": "Water mixed layer temperature (lake)",
@@ -165,7 +165,7 @@
     },
     "tke": {
         "name": "Turbulent kinetic energy",
-        "levels": ["typeOfLevel : single-level"]
+        "levels": ["typeOfLevel : model-level"]
     },
     "tmax_2m": {
         "name": "Maximum temperature at 2 meters",
@@ -197,23 +197,23 @@
     },
     "w": {
         "name": "Vertical velocity",
-        "levels": ["typeOfLevel : single-level"]
+        "levels": ["typeOfLevel : model-level"]
     },
     "w_i": {
-        "name": "Vertical ice velocity",
+        "name": "Interception water content",
         "levels": ["typeOfLevel : single-level"]
     },
     "w_snow": {
-        "name": "Snow vertical velocity",
+        "name": "Snow water equivalent",
         "levels": ["typeOfLevel : single-level"]
     },
     "w_so": {
-        "name": "Soil vertical velocity",
-        "levels": ["typeOfLevel : single-level"]
+        "name": "Soil water content",
+        "levels": ["typeOfLevel : soil-level"]
     },
     "w_so_ice": {
-        "name": "Soil ice vertical velocity",
-        "levels": ["typeOfLevel : single-level"]
+        "name": "Soil ice water content",
+        "levels": ["typeOfLevel : soil-level"]
     },
     "ww": {
         "name": "Weather type code",

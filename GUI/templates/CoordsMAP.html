@@ -1,5 +1,5 @@
-<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
-<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<link rel="stylesheet" href="/static/vendor/leaflet.css" />
+<script src="/static/vendor/leaflet.js"></script>
 <style>
   #coords-map-wrap {
     position: relative;
@@ -151,10 +151,22 @@
         if (!isDrawing || !boundingBox) return;
         isDrawing = false;
         const bounds = boundingBox.getBounds();
-        const topLat = Math.max(-90, Math.min(90, Math.round(bounds.getNorth())));
-        const bottomLat = Math.max(-90, Math.min(90, Math.round(bounds.getSouth())));
-        const leftLng = Math.max(-180, Math.min(180, Math.round(bounds.getWest())));
-        const rightLng = Math.max(-180, Math.min(180, Math.round(bounds.getEast())));
+        const wrapLon = (x) => {
+          const w = ((((x + 180) % 360) + 360) % 360) - 180;
+          return (w === -180 && x > 0) ? 180 : w;
+        };
+        const rawWest = bounds.getWest();
+        const rawEast = bounds.getEast();
+        const topLat = Number(Math.max(-90, Math.min(90, bounds.getNorth())).toFixed(2));
+        const bottomLat = Number(Math.max(-90, Math.min(90, bounds.getSouth())).toFixed(2));
+        let leftLng, rightLng;
+        if (rawEast - rawWest >= 359.5) {
+          leftLng = -180;
+          rightLng = 180;
+        } else {
+          leftLng = Number(wrapLon(rawWest).toFixed(2));
+          rightLng = Number(wrapLon(rawEast).toFixed(2));
+        }
         setDrawMode(false);
         if (topLat > bottomLat && rightLng !== leftLng) {
           if (typeof emitEvent === 'function') {
@@ -165,7 +177,6 @@
               right: rightLng,
             });
           }
-          fetch(`/update_coordinates/${topLat}/${bottomLat}/${leftLng}/${rightLng}`).catch(() => {});
         }
       }
 

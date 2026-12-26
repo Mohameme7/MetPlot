@@ -15,6 +15,7 @@ from nicegui import app, run as run_nc, ui
 from MetPlot.Downloader.Parsers.ModelAbstract import Selection, WeatherModel
 from MetPlot.Interpolation import GribInterpolator
 from MetPlot.models import download_urls_to_file
+from state import preset_store
 
 
 class _SizeTracker:
@@ -109,12 +110,13 @@ def interpolation_finished_dialog(
         with ui.row().style("gap: 10px; margin-top: 14px; flex-wrap: wrap;"):
             if on_open_in_plotter:
                 ui.button("Open in Plotter", icon="map", on_click=open_nc, color="#ef4444").props("no-caps")
-            if os.getenv("PANOPLY_PATH"):
+            panoply_exe = preset_store.get_setting("panoply_path") or os.getenv("PANOPLY_PATH")
+            if panoply_exe:
                 ui.button(
                     "Open With Panoply",
-                    on_click=lambda: (
+                    on_click=lambda exe=panoply_exe: (
                         dialog.close(),
-                        subprocess.run(f'"{os.getenv("PANOPLY_PATH")}" "{abs_nc}"', shell=True),
+                        subprocess.Popen([exe, abs_nc]),
                     ),
                 ).props("no-caps")
             ui.button("Close", on_click=dialog.close, color="#3f3f46").props("no-caps")
@@ -144,12 +146,13 @@ def finished_dialog(
         with ui.row().style("gap: 10px; margin-top: 10px; flex-wrap: wrap;"):
             if on_open_in_plotter:
                 ui.button("Open in Plotter", icon="map", on_click=open_raw, color="#ef4444").props("no-caps")
-            if os.getenv("PANOPLY_PATH"):
+            panoply_exe = preset_store.get_setting("panoply_path") or os.getenv("PANOPLY_PATH")
+            if panoply_exe:
                 ui.button(
                     "Open With Panoply",
-                    on_click=lambda: (
+                    on_click=lambda exe=panoply_exe: (
                         dialog.close(),
-                        subprocess.run(f'"{os.getenv("PANOPLY_PATH")}" "{abs_file}"', shell=True),
+                        subprocess.Popen([exe, abs_file]),
                     ),
                 ).props("no-caps")
             ui.button("Close", on_click=dialog.close, color="#3f3f46").props("no-caps")

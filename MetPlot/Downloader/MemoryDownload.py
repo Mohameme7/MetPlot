@@ -1,5 +1,7 @@
+import bz2
 import concurrent.futures
 import os
+import re
 import tempfile
 import threading
 import time
@@ -15,6 +17,18 @@ from multiprocessing import Queue
 
 _COOLDOWN_LOCK = threading.Lock()
 _HOST_COOLDOWN_UNTIL: dict[str, float] = {}
+_TRANSIENT_HTTP_STATUSES = (500, 502, 504)
+_RANGE_RE = re.compile(r"bytes=(\d+)-(\d+)", re.IGNORECASE)
+
+
+def _sleep_or_cancel(delay: float, cancel_event=None) -> bool:
+    """Sleep for delay seconds, returning True early when cancel_event is set."""
+    if delay <= 0:
+        return cancel_event is not None and cancel_event.is_set()
+    if cancel_event is not None:
+        return bool(cancel_event.wait(delay))
+    time.sleep(delay)
+    return False
 
 
 def _extract_host(url: str) -> str:
@@ -27,8 +41,40 @@ def _wait_for_host_cooldown(host: str, cancel_event=None) -> None:
     with _COOLDOWN_LOCK:
         until = _HOST_COOLDOWN_UNTIL.get(host, 0.0)
     wait = until - time.monotonic()
-    if wait > 0 and (cancel_event is None or not cancel_event.is_set()):
-        time.sleep(wait)
+    if wait > 0:
+        _sleep_or_cancel(wait, cancel_event)
+
+
+def _expected_range_length(headers) -> int | None:
+    if not headers or not isinstance(headers, dict):
+        return None
+    for k, v in headers.items():
+        if str(k).lower() == "range":
+            m = _RANGE_RE.search(str(v))
+            if m:
+                start, end = int(m.group(1)), int(m.group(2))
+                if end >= start:
+                    return end - start + 1
+    return None
+
+
+def _looks_like_html_error(buf: bytes) -> bool:
+    """Return True when a payload begins with an HTML page or NOMADS plain-text error."""
+    if not buf:
+        return False
+    head = bytes(buf[:512]).lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<head>", b"<body>")):
+        return True
+    if b"data file is not present" in head or head.startswith(b"error:"):
+        return True
+    return False
+
+
+def _is_rate_limit_html(buf: bytes) -> bool:
+    if not buf:
+        return False
+    head = bytes(buf[:512]).lstrip().lower()
+    return b"rate limit" in head or b"too many requests" in head
 
 
 def _set_host_cooldown(host: str, delay_s: float) -> None:
@@ -61,25 +107,26 @@ def _parse_retry_after(req) -> float | None:
 def _is_rate_limited(req) -> bool:
     if req.status_code in (302, 429, 503):
         return True
+    body = req.response_text if isinstance(req.response_text, (bytes, bytearray)) else b""
+    if _is_rate_limit_html(body):
+        return True
     resp = getattr(req, "response_handler", None)
     history = getattr(resp, "history", None) or []
     had_302 = any(getattr(h, "status_code", None) == 302 for h in history)
-    if had_302 and isinstance(req.response_text, (bytes, bytearray)):
-        head = req.response_text[:256].lstrip().lower()
-        if head.startswith(b"<html") or head.startswith(b"<!doctype") or b"rate limit" in head:
-            return True
+    if had_302 and _looks_like_html_error(body):
+        return True
     return False
 
 
 def _is_rate_limited_stream(resp, first_chunk: bytes = b"") -> bool:
     if resp.status_code in (302, 429, 503):
         return True
+    if _is_rate_limit_html(first_chunk):
+        return True
     history = getattr(resp, "history", None) or []
     had_302 = any(getattr(h, "status_code", None) == 302 for h in history)
-    if had_302 and first_chunk:
-        head = first_chunk[:256].lstrip().lower()
-        if head.startswith(b"<html") or head.startswith(b"<!doctype") or b"rate limit" in head:
-            return True
+    if had_302 and _looks_like_html_error(first_chunk):
+        return True
     return False
 
 
@@ -145,19 +192,39 @@ class Downloader(RequestClient):
                     retry_after = _parse_retry_after(req)
                     delay = min(60.0, retry_after if retry_after is not None else 5.0 * (2 ** (rate_limit_hits - 1)))
                     _set_host_cooldown(host, delay)
-                    time.sleep(delay)
+                    if _sleep_or_cancel(delay, self.cancel_event):
+                        break
+                    continue
+                if req.status_code in _TRANSIENT_HTTP_STATUSES:
+                    net_errors += 1
+                    if net_errors >= self.MAX_RETRIES:
+                        break
+                    if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                        break
                     continue
                 if req.success:
-                    self._notify_bytes(len(req.response_text))
+                    body = req.response_text if isinstance(req.response_text, (bytes, bytearray)) else b""
+                    if _looks_like_html_error(body):
+                        break
+                    expected_len = _expected_range_length(headers)
+                    if req.status_code == 206 and expected_len is not None and len(body) < expected_len:
+                        net_errors += 1
+                        if net_errors >= self.MAX_RETRIES:
+                            break
+                        if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                            break
+                        continue
+                    self._notify_bytes(len(body))
                     self._notify_queue()
-                    return req.response_text
+                    return body
                 break
-            except (httpx.RemoteProtocolError, httpx.ConnectError,
-                    httpx.ReadTimeout, httpx.ReadError):
+            except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ConnectTimeout,
+                    httpx.PoolTimeout, httpx.WriteTimeout, httpx.ReadTimeout, httpx.ReadError):
                 net_errors += 1
                 if net_errors >= self.MAX_RETRIES or (self.cancel_event is not None and self.cancel_event.is_set()):
                     break
-                time.sleep(2 ** (net_errors - 1))
+                if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                    break
 
         self._notify_queue()
         return b""
@@ -198,7 +265,16 @@ class Downloader(RequestClient):
                             retry_after if retry_after is not None else 5.0 * (2 ** (rate_limit_hits - 1)),
                         )
                         _set_host_cooldown(host, delay)
-                        time.sleep(delay)
+                        if _sleep_or_cancel(delay, self.cancel_event):
+                            break
+                        continue
+
+                    if resp.status_code in _TRANSIENT_HTTP_STATUSES:
+                        net_errors += 1
+                        if net_errors >= self.MAX_RETRIES:
+                            break
+                        if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                            break
                         continue
 
                     if not resp.is_success:
@@ -218,8 +294,13 @@ class Downloader(RequestClient):
                             retry_after if retry_after is not None else 5.0 * (2 ** (rate_limit_hits - 1)),
                         )
                         _set_host_cooldown(host, delay)
-                        time.sleep(delay)
+                        if _sleep_or_cancel(delay, self.cancel_event):
+                            break
                         continue
+
+                    if _looks_like_html_error(first_chunk):
+                        _safe_unlink(dest)
+                        break
 
                     written = 0
                     cancelled = False
@@ -244,18 +325,28 @@ class Downloader(RequestClient):
                     if cancelled or (self.cancel_event is not None and self.cancel_event.is_set()):
                         _safe_unlink(dest)
                         return False
+                    expected_len = _expected_range_length(headers)
+                    if resp.status_code == 206 and expected_len is not None and written < expected_len:
+                        _safe_unlink(dest)
+                        net_errors += 1
+                        if net_errors >= self.MAX_RETRIES:
+                            break
+                        if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                            break
+                        continue
                     if written > 0:
                         self._notify_queue()
                         return True
                     _safe_unlink(dest)
                     break
-            except (httpx.RemoteProtocolError, httpx.ConnectError,
-                    httpx.ReadTimeout, httpx.ReadError):
+            except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ConnectTimeout,
+                    httpx.PoolTimeout, httpx.WriteTimeout, httpx.ReadTimeout, httpx.ReadError):
                 _safe_unlink(dest)
                 net_errors += 1
                 if net_errors >= self.MAX_RETRIES or (self.cancel_event is not None and self.cancel_event.is_set()):
                     break
-                time.sleep(2 ** (net_errors - 1))
+                if _sleep_or_cancel(2 ** (net_errors - 1), self.cancel_event):
+                    break
 
         _safe_unlink(dest)
         self._notify_queue()
@@ -316,7 +407,7 @@ class Downloader(RequestClient):
                                 stream_append_file(
                                     part,
                                     out_fh,
-                                    decompress_bz2=decompress_bz2,
+                                    decompress_bz2=False,
                                     buf_size=buf_size,
                                 )
                             finally:
@@ -326,6 +417,17 @@ class Downloader(RequestClient):
                     nonlocal succeeded, failed
                     part = tmp_root / f"chunk_{idx:06d}.part"
                     ok = self.retrieve_to_file(item, part)
+                    if ok and decompress_bz2 and part.is_file():
+                        decompressed = tmp_root / f"chunk_{idx:06d}.raw"
+                        try:
+                            with open(decompressed, "wb") as raw_fh:
+                                stream_append_file(part, raw_fh, decompress_bz2=True, buf_size=buf_size)
+                            _safe_unlink(part)
+                            part = decompressed
+                        except (OSError, EOFError, bz2.BZ2Error if hasattr(bz2, "BZ2Error") else OSError):
+                            _safe_unlink(part)
+                            _safe_unlink(decompressed)
+                            ok = False
                     if not ok:
                         _safe_unlink(part)
                     with flush_lock:

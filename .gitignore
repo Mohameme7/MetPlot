@@ -2,8 +2,18 @@
 build/
 dist/
 .idea/
+.venv/
+.pytest_cache/
 *.iml
 *.log
+*.pyc
+*.pyo
+*.grib
+*.grib2
+*.grb
+*.nc
+*.npz
+*.webp
 __pycache__/
 archive/
 

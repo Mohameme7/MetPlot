@@ -19,15 +19,16 @@ RUN apt-get update && apt-get install -y \
     libxrandr2 libxtst6 libxi6 \
     libasound2 libglib2.0-0 libdbus-1-3 \
     libatk1.0-0 libatk-bridge2.0-0 libcups2 libgbm1 \
+    libeccodes0 libeccodes-tools ffmpeg \
     fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
 
-# Install PyQt5 via pip so it matches THIS interpreter
-RUN pip install --no-cache-dir pywebview PyQt5==5.15.11 PyQtWebEngine==5.15.6 pywebview[qt]
+COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE ./
+COPY MetPlot ./MetPlot
+RUN pip install --no-cache-dir -e ".[gui]"
 RUN pip install --no-cache-dir pywebview qtpy PyQt5==5.15.11 PyQtWebEngine==5.15.6
-COPY . .
+
+COPY GUI ./GUI
 ENV PYTHONPATH=/app
 
 EXPOSE 8000

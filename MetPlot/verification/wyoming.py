@@ -110,8 +110,8 @@ def parse_wyoming_text(
     station_id: str = "",
     station_name: str = "",
     valid_time: str = "",
-    lat: float = 0.0,
-    lon: float = 0.0,
+    lat: float | None = None,
+    lon: float | None = None,
 ) -> SoundingProfile:
     """Parse a University of Wyoming TEXT:LIST sounding response into a SoundingProfile."""
     pre_blocks = re.findall(r"<PRE>(.*?)</PRE>", text, flags=re.IGNORECASE | re.DOTALL)
@@ -122,11 +122,11 @@ def parse_wyoming_text(
         m_id = re.search(r"Station number:\s*(\d+)", meta_block)
         if m_id:
             station_id = m_id.group(1)
-    if lat == 0.0:
+    if lat is None:
         m_lat = re.search(r"Station latitude:\s*([-\d.]+)", meta_block)
         if m_lat:
             lat = float(m_lat.group(1))
-    if lon == 0.0:
+    if lon is None:
         m_lon = re.search(r"Station longitude:\s*([-\d.]+)", meta_block)
         if m_lon:
             lon = float(m_lon.group(1))
@@ -160,21 +160,17 @@ def parse_wyoming_text(
 
         if pres is None or temp is None or pres <= 10.0 or pres > 1100.0:
             continue
-        if hght is None:
-            hght = 0.0
-        if dwpt is None:
-            dwpt = temp - 15.0
-        if dwpt > temp:
-            dwpt = temp
+        hght_val = float(hght) if hght is not None else float("nan")
+        dwpt_val = min(float(dwpt), float(temp)) if dwpt is not None else float("nan")
         if drct is not None and sknt is not None and 0.0 <= drct <= 360.0 and 0.0 <= sknt <= 400.0:
             u, v = _wind_dir_spd_to_uv(drct, sknt)
         else:
             u, v = float("nan"), float("nan")
 
         p_list.append(pres)
-        z_list.append(hght)
+        z_list.append(hght_val)
         t_list.append(temp)
-        td_list.append(dwpt)
+        td_list.append(dwpt_val)
         u_list.append(u)
         v_list.append(v)
 
@@ -194,14 +190,14 @@ def parse_wyoming_text(
         source="Wyoming Radiosonde",
         station_id=station_id or "UNKNOWN",
         station_name=station_name or f"WMO {station_id}",
-        lat=lat,
-        lon=lon,
+        lat=0.0 if lat is None else float(lat),
+        lon=0.0 if lon is None else float(lon),
         valid_time=valid_time,
         init_time=None,
         p_hpa=[round(float(p_arr[i]), 1) for i in idx],
         t_c=[round(float(t_list[i]), 2) for i in idx],
-        td_c=[round(float(td_list[i]), 2) for i in idx],
-        z_m=[round(float(z_list[i]), 1) for i in idx],
+        td_c=[round(float(td_list[i]), 2) if np.isfinite(td_list[i]) else float("nan") for i in idx],
+        z_m=[round(float(z_list[i]), 1) if np.isfinite(z_list[i]) else float("nan") for i in idx],
         u_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in u_arr] if has_wind else None,
         v_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in v_arr] if has_wind else None,
     )
@@ -230,18 +226,15 @@ def parse_iem_json(
         sknt = row.get("sknt")
         if pres is None or temp is None or pres <= 10.0 or pres > 1100.0:
             continue
-        if dwpt is None:
-            dwpt = float(temp) - 15.0
-        if float(dwpt) > float(temp):
-            dwpt = float(temp)
+        dwpt_val = min(float(dwpt), float(temp)) if dwpt is not None else float("nan")
         if drct is not None and sknt is not None:
             u, v = _wind_dir_spd_to_uv(float(drct), float(sknt))
         else:
             u, v = float("nan"), float("nan")
         p_list.append(float(pres))
-        z_list.append(float(hght) if hght is not None else 0.0)
+        z_list.append(float(hght) if hght is not None else float("nan"))
         t_list.append(float(temp))
-        td_list.append(float(dwpt))
+        td_list.append(dwpt_val)
         u_list.append(u)
         v_list.append(v)
 
@@ -266,8 +259,8 @@ def parse_iem_json(
         init_time=None,
         p_hpa=[round(float(p_arr[i]), 1) for i in idx],
         t_c=[round(float(t_list[i]), 2) for i in idx],
-        td_c=[round(float(td_list[i]), 2) for i in idx],
-        z_m=[round(float(z_list[i]), 1) for i in idx],
+        td_c=[round(float(td_list[i]), 2) if np.isfinite(td_list[i]) else float("nan") for i in idx],
+        z_m=[round(float(z_list[i]), 1) if np.isfinite(z_list[i]) else float("nan") for i in idx],
         u_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in u_arr] if has_wind else None,
         v_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in v_arr] if has_wind else None,
     )
@@ -284,8 +277,8 @@ def parse_wyoming_csv(
     station_id: str = "",
     station_name: str = "",
     valid_time: str = "",
-    lat: float = 0.0,
-    lon: float = 0.0,
+    lat: float | None = None,
+    lon: float | None = None,
 ) -> SoundingProfile:
     """Parse a University of Wyoming WSGI TEXT:CSV response into a SoundingProfile."""
     reader = csv.DictReader(io.StringIO(csv_text.strip()))
@@ -306,11 +299,11 @@ def parse_wyoming_csv(
         if pres is None or temp is None or pres <= 10.0 or pres > 1100.0:
             continue
 
-        if lat == 0.0:
+        if lat is None:
             row_lat = _parse_float_token(norm.get("latitude", ""))
             if row_lat is not None:
                 lat = row_lat
-        if lon == 0.0:
+        if lon is None:
             row_lon = _parse_float_token(norm.get("longitude", ""))
             if row_lon is not None:
                 lon = row_lon
@@ -320,21 +313,17 @@ def parse_wyoming_csv(
         drct = _parse_float_token(norm.get("wind direction_degree", ""))
         spd_ms = _parse_float_token(norm.get("wind speed_m/s", ""))
 
-        if hght is None:
-            hght = 0.0
-        if dwpt is None:
-            dwpt = temp - 15.0
-        if dwpt > temp:
-            dwpt = temp
+        hght_val = float(hght) if hght is not None else float("nan")
+        dwpt_val = min(float(dwpt), float(temp)) if dwpt is not None else float("nan")
         if drct is not None and spd_ms is not None and 0.0 <= drct <= 360.0 and 0.0 <= spd_ms <= 200.0:
             u, v = _wind_dir_spd_ms_to_uv(drct, spd_ms)
         else:
             u, v = float("nan"), float("nan")
 
         p_list.append(pres)
-        z_list.append(hght)
+        z_list.append(hght_val)
         t_list.append(temp)
-        td_list.append(dwpt)
+        td_list.append(dwpt_val)
         u_list.append(u)
         v_list.append(v)
 
@@ -353,14 +342,14 @@ def parse_wyoming_csv(
         source="Wyoming Radiosonde (CSV)",
         station_id=station_id or "UNKNOWN",
         station_name=station_name or f"WMO {station_id}",
-        lat=lat,
-        lon=lon,
+        lat=0.0 if lat is None else float(lat),
+        lon=0.0 if lon is None else float(lon),
         valid_time=valid_time,
         init_time=None,
         p_hpa=[round(float(p_arr[i]), 1) for i in idx],
         t_c=[round(float(t_list[i]), 2) for i in idx],
-        td_c=[round(float(td_list[i]), 2) for i in idx],
-        z_m=[round(float(z_list[i]), 1) for i in idx],
+        td_c=[round(float(td_list[i]), 2) if np.isfinite(td_list[i]) else float("nan") for i in idx],
+        z_m=[round(float(z_list[i]), 1) if np.isfinite(z_list[i]) else float("nan") for i in idx],
         u_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in u_arr] if has_wind else None,
         v_ms=[round(float(x), 2) if np.isfinite(x) else float("nan") for x in v_arr] if has_wind else None,
     )
@@ -371,8 +360,8 @@ def fetch_wyoming_sounding(
     valid_dt: datetime,
     region: str = "naconf",
     station_name: str = "",
-    lat: float = 0.0,
-    lon: float = 0.0,
+    lat: float | None = None,
+    lon: float | None = None,
     cache_dir: Path | None = None,
     timeout: float = 20.0,
     use_cache: bool = True,
@@ -401,8 +390,10 @@ def fetch_wyoming_sounding(
     if station_meta:
         station_name = station_name or station_meta["name"]
         region = region or station_meta["region"]
-        lat = lat or float(station_meta["lat"])
-        lon = lon or float(station_meta["lon"])
+        if lat is None:
+            lat = float(station_meta["lat"])
+        if lon is None:
+            lon = float(station_meta["lon"])
         icao_code = station_meta.get("icao")
 
     wyoming_url = "https://weather.uwyo.edu/wsgi/sounding"
@@ -427,20 +418,25 @@ def fetch_wyoming_sounding(
                 try:
                     resp = client.get(wyoming_url, params=params)
                     if resp.status_code == 200 and "pressure_hPa" in resp.text:
-                        profile = parse_wyoming_csv(
-                            resp.text,
-                            station_id=stnm_clean,
-                            station_name=station_name,
-                            valid_time=valid_iso,
-                            lat=lat,
-                            lon=lon,
-                        )
-                        break
+                        try:
+                            profile = parse_wyoming_csv(
+                                resp.text,
+                                station_id=stnm_clean,
+                                station_name=station_name,
+                                valid_time=valid_iso,
+                                lat=lat,
+                                lon=lon,
+                            )
+                            break
+                        except ValueError as exc:
+                            last_err = exc
+                            got_not_found = True
+                            break
                     if resp.status_code == 503 and attempt < 3:
                         time.sleep(2.0 * (attempt + 1))
                         continue
                     last_err = RuntimeError(f"Wyoming ({src_opt}) HTTP {resp.status_code}: {resp.text[:120].strip()}")
-                    if resp.status_code in (400, 404):
+                    if resp.status_code in (200, 400, 404):
                         got_not_found = True
                     break
                 except Exception as exc:

@@ -556,6 +556,8 @@ def extract_nd_slice(
         if entry is None:
             raise KeyError(f"Variable not found: {var_key}")
         da = dataset_mgr.datasets[entry.ds_index][entry.var_name]
+        ds_locks = getattr(dataset_mgr, "_ds_locks", None)
+        ds_lock = ds_locks.get(entry.ds_index) if isinstance(ds_locks, dict) else None
         var_name = entry.var_name
         units = entry.units
         long_name = str(da.attrs.get("long_name") or da.attrs.get("GRIB_name") or var_name)
@@ -617,7 +619,11 @@ def extract_nd_slice(
         work, tag = _apply_reduction(work, dname, mode, idx, start, end, step=step)
         reduction_tags.append(tag)
 
-    work = work.load()
+    if ds_lock is not None:
+        with ds_lock:
+            work = work.load()
+    else:
+        work = work.load()
 
     def _axis_coord(dname: str) -> tuple[np.ndarray, list[str], str, bool, str]:
         coord = work.coords[dname] if dname in work.coords else None

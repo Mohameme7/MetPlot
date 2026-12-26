@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,18 +14,32 @@ from MetPlot.Downloader.Parsers.ModelAbstract import WeatherModel
 from MetPlot.models import MODELS, catalog_files, get_model, load_catalog
 from modeldownloads import open_download_modal
 from pages.satellite_panel import build_satellite_download_panel
-from state import CoordsHTML, download_app_state, nomads_content, open_in_plotter, preset_store, state
+from state import CoordsHTML, download_app_state, open_in_plotter, preset_store, state
 
 
 MODEL_CATALOG_FILES: dict[str, tuple[str, str]] = {
     spec.label: catalog_files(spec.id) for spec in MODELS
 }
 _model_catalog_cache: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+_nomads_html_cache: tuple[float, bytes] | None = None
+_NOMADS_TTL_SEC = 600.0
 
 
 def build_model_parser(model_name: str) -> WeatherModel:
     """Instantiate the WeatherModel parser corresponding to a UI model catalog name."""
-    return get_model(model_name, html=nomads_content)
+    global _nomads_html_cache
+    if str(model_name).strip().lower() == "gfs":
+        now = time.monotonic()
+        if _nomads_html_cache is not None and (now - _nomads_html_cache[0]) < _NOMADS_TTL_SEC:
+            return get_model(model_name, html=_nomads_html_cache[1])
+        import httpx
+        from MetPlot.Downloader.Parsers.NomadsUtils import NomadsParse
+
+        resp = httpx.get(NomadsParse.BASEURL, follow_redirects=True, timeout=15.0)
+        resp.raise_for_status()
+        _nomads_html_cache = (now, resp.content)
+        return get_model(model_name, html=resp.content)
+    return get_model(model_name)
 
 
 def _fetch_model_and_runs(model_name: str) -> tuple[WeatherModel, dict[str, list[str]]]:
@@ -100,14 +115,19 @@ def downloader_page() -> None:
             if inp is not None:
                 download_app_state.coords[side] = inp.value
 
-    def _get_subregion() -> list[int] | None:
+    def _get_subregion() -> list[float] | None:
         vals = [str(dl_state.coord_inputs.get(k).value or "").strip() for k in ("top", "bottom", "left", "right")]
-        if all(vals):
-            try:
-                return [int(float(v)) for v in vals]
-            except ValueError:
-                return None
-        return None
+        if not any(vals):
+            return None
+        if not all(vals):
+            return None
+        try:
+            top_v, bot_v, left_v, right_v = [round(float(v), 3) for v in vals]
+        except ValueError:
+            return None
+        if top_v <= bot_v or not (-90.0 <= bot_v < top_v <= 90.0) or not (-180.0 <= left_v <= 180.0 and -180.0 <= right_v <= 180.0):
+            return None
+        return [top_v, bot_v, left_v, right_v]
 
     def _uid_options() -> dict[str, str]:
         return {uid: f"{uid} — {info.get('label', uid)}" for uid, info in preset_store.unified_ids.items()}

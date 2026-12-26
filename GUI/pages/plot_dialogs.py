@@ -530,6 +530,7 @@ async def open_export_dialog(ctx: SimpleNamespace) -> None:
                     "cropDataOnly": bool(crop_data_cb.value),
                     "bbox": bbox,
                     "subframes": subf,
+                    "fps": fps_val,
                     "exportWidth": exp_w,
                     "exportHeight": exp_h,
                     "paneWidth": int(layout_info["pane_w"]),
@@ -592,216 +593,17 @@ async def open_trajectory_dialog(ctx: SimpleNamespace) -> None:
     )
     auto_w = _find_var(("w", "vvel", "omega", "wz", "dzdt", "vertical_velocity"), prefer_multi=True, fallback=None)
 
-    with ui.dialog() as tdlg, ui.card().style("min-width: 470px; max-width: 560px; padding: 18px;"):
-        with ui.row().classes("w-full items-center justify-between"):
-            ui.label("3D Air Parcel Trajectory Follower (RK4 + Omega)").style("font-size: 16px; font-weight: 700;")
-            ui.button(
-                "Load 3D Demo",
-                icon="science",
-                on_click=lambda: _launch_demo(),
-                color="#0284c7",
-            ).props("dense size=sm").tooltip("Load synthetic 4D baroclinic cyclone + Warm Conveyor Belt Omega demo")
-
-        ui.label(
-            "Trace 2D isobaric or 3D kinematic (U, V, ω=dp/dt) airmass trajectories with 4th-order Runge-Kutta integration."
-        ).style("font-size: 11px; color: #94a3b8; margin-bottom: 4px;")
-
-        async def _launch_demo():
-            tdlg.close()
-            if hasattr(ctx, "load_trajectory_demo_action"):
-                await ctx.load_trajectory_demo_action()
+    with ui.dialog() as tdlg, ui.card().style("min-width: 500px; max-width: 580px; padding: 18px;"):
+        ui.label("Trajectory & Core Tracker").style("font-size: 16px; font-weight: 700;")
 
         if not has_data:
             ui.label(
-                "No dataset is currently loaded. Load a multi-level GRIB/NetCDF with U, V (and optional Omega/W), "
-                "or click 'Load 3D Demo' to launch an interactive 4D Warm Conveyor Belt demonstration."
+                "No dataset is currently loaded. Load a GRIB/NetCDF dataset first to trace air parcels or track feature cores."
             ).style("font-size: 12px; color: #cbd5e1; margin: 10px 0;")
             with ui.row().classes("w-full justify-end gap-2 mt-2"):
                 ui.button("Close", on_click=tdlg.close, color="#27272a").props("dense")
-                ui.button("Launch 3D Omega Demo", icon="science", on_click=_launch_demo, color="#ef4444").props("dense")
             tdlg.open()
             return
-
-        dir_sel = ui.select(
-            label="Direction",
-            options={
-                "forward": "Forward (Where airmass goes →)",
-                "backward": "Backward (Where airmass came from ←)",
-                "both": "Both Forward & Backward (← →)",
-            },
-            value=ps.traj_cfg.get("direction", "forward"),
-        ).props("dense outlined").classes("w-full")
-
-        with ui.row().classes("w-full gap-2"):
-            tu_sel = ui.select(
-                label="U-Wind",
-                options=v_opts,
-                value=ps.traj_cfg.get("u_key") if ps.traj_cfg.get("u_key") in v_opts else auto_u,
-                with_input=True,
-            ).props("dense outlined").classes("flex-1")
-            tv_sel = ui.select(
-                label="V-Wind",
-                options=v_opts,
-                value=ps.traj_cfg.get("v_key") if ps.traj_cfg.get("v_key") in v_opts else auto_v,
-                with_input=True,
-            ).props("dense outlined").classes("flex-1")
-
-        saved_w = ps.traj_cfg.get("w_key")
-        init_w = saved_w if (saved_w and saved_w in v_opts) else auto_w
-        init_use_3d = bool(ps.traj_cfg.get("use_3d", init_w is not None))
-
-        use_3d_sw = ui.switch(
-            "3D Vertical Motion using Omega (ω = dp/dt in Pa/s)",
-            value=init_use_3d and (init_w is not None),
-        ).props("dense")
-
-        w_row = ui.row().classes("w-full gap-2 items-center")
-        with w_row:
-            tw_sel = ui.select(
-                label="Omega / Vertical Velocity (ω)",
-                options=v_opts,
-                value=init_w if init_w in v_opts else (keys[0] if keys else None),
-                with_input=True,
-            ).props("dense outlined").classes("flex-1")
-
-        lvl_box = ui.column().classes("w-full gap-1")
-        saved_dims = dict(ps.traj_cfg.get("dim_indices") or {})
-        dim_state: dict[str, int] = dict(saved_dims)
-        p_level_state: dict[str, object] = {"dim": None, "pressure": ps.traj_cfg.get("start_pressure_hpa")}
-
-        def _is_pressure_dim(ed: dict) -> bool:
-            dn = str(ed.get("dim", "")).lower()
-            ul = str(ed.get("units", "")).lower()
-            return dn in ("isobaricinhpa", "isobaricinpa", "plev", "pressure", "level", "pl", "pres", "lev") or any(
-                u in ul for u in ("hpa", "pa", "mb")
-            )
-
-        def _parse_hpa(val_str: str, units_str: str) -> float | None:
-            try:
-                v = float(val_str)
-            except (TypeError, ValueError):
-                return None
-            ul = str(units_str or "").lower()
-            if ("pa" in ul and "hpa" not in ul and "mb" not in ul) or v > 2000.0:
-                v /= 100.0
-            return v
-
-        def _refresh_lvl():
-            lvl_box.clear()
-            dim_state.clear()
-            p_level_state["dim"] = None
-            vi = ctx.get_var_info(tu_sel.value)
-            if not vi or not vi.get("extra_dims"):
-                return
-            with lvl_box:
-                for ed in vi["extra_dims"]:
-                    dn = ed["dim"]
-                    vals = ed.get("values") or []
-                    if not vals:
-                        continue
-                    is_p = _is_pressure_dim(ed)
-                    opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(vals)}
-                    cur_i = int(saved_dims.get(dn, 0))
-                    if is_p and p_level_state.get("pressure") is not None:
-                        target_p = float(p_level_state["pressure"])
-                        parsed = [_parse_hpa(v, ed.get("units", "")) for v in vals]
-                        best_i = min(
-                            range(len(vals)),
-                            key=lambda idx: abs((parsed[idx] if parsed[idx] is not None else 1e9) - target_p),
-                        )
-                        cur_i = best_i
-                    cur_i = max(0, min(len(vals) - 1, cur_i))
-                    dim_state[dn] = cur_i
-                    if is_p:
-                        p_level_state["dim"] = dn
-                        p_level_state["pressure"] = _parse_hpa(vals[cur_i], ed.get("units", ""))
-
-                    lbl = f"Start Pressure ({dn})" if (is_p and use_3d_sw.value) else f"Level / {dn}"
-
-                    def _make_cb(dim_name: str, is_pres: bool, dim_vals: list, dim_units: str):
-                        def _cb(e):
-                            idx_v = int(e.value or 0)
-                            dim_state[dim_name] = idx_v
-                            saved_dims[dim_name] = idx_v
-                            if is_pres and 0 <= idx_v < len(dim_vals):
-                                p_level_state["pressure"] = _parse_hpa(dim_vals[idx_v], dim_units)
-                        return _cb
-
-                    ui.select(
-                        label=lbl,
-                        options=opts,
-                        value=cur_i,
-                        with_input=True,
-                        on_change=_make_cb(dn, is_p, vals, ed.get("units", "")),
-                    ).props("dense outlined").classes("w-full")
-
-        def _sync_3d_vis(_=None):
-            is3 = bool(use_3d_sw.value)
-            w_row.set_visibility(is3)
-            vclust_sw.set_visibility(is3)
-            if is3 and color_sel.value == "time":
-                color_sel.set_value("pressure")
-            elif not is3 and color_sel.value in ("pressure", "omega"):
-                color_sel.set_value("time")
-            _refresh_lvl()
-
-        with ui.row().classes("w-full gap-2 items-center mt-1"):
-            max_days_in = ui.number(
-                label="Max Days (0 = full file)",
-                value=float(ps.traj_cfg.get("max_days", 5.0)),
-                min=0,
-                max=60,
-                step=1,
-            ).props("dense outlined").classes("flex-1")
-            color_sel = ui.select(
-                label="Color Track By",
-                options={
-                    "pressure": "Pressure / Altitude (hPa)",
-                    "time": "Elapsed Time",
-                    "speed": "Wind Speed (m/s)",
-                    "omega": "Vertical Velocity ω (Pa/s)",
-                },
-                value=ps.traj_cfg.get("color_mode", "pressure" if use_3d_sw.value else "time"),
-            ).props("dense outlined").classes("flex-1")
-
-        with ui.row().classes("w-full gap-3 items-center"):
-            clust_sw = ui.switch("5-Parcel Cluster (±0.6°)", value=bool(ps.traj_cfg.get("cluster", False))).props("dense")
-            vclust_sw = ui.switch(
-                "Vertical Spread (±75 hPa)",
-                value=bool(ps.traj_cfg.get("vertical_cluster", False)),
-            ).props("dense")
-
-        follow_dlg_sw = ui.switch(
-            "Follow-Cam Animation (keep map / 3D globe centered on parcel as time plays & exports)",
-            value=bool(ps.traj_follow_cam),
-        ).props("dense")
-
-        tu_sel.on_value_change(lambda _: _refresh_lvl())
-        use_3d_sw.on_value_change(_sync_3d_vis)
-        _sync_3d_vis()
-
-        def _start_traj_pick():
-            is3 = bool(use_3d_sw.value)
-            ps.traj_follow_cam = bool(follow_dlg_sw.value)
-            ps.traj_cfg = {
-                "u_key": tu_sel.value,
-                "v_key": tv_sel.value,
-                "w_key": tw_sel.value if is3 else "",
-                "use_3d": is3,
-                "direction": dir_sel.value or "forward",
-                "dim_indices": dict(dim_state),
-                "start_pressure_hpa": p_level_state.get("pressure") if is3 else None,
-                "level_dim": p_level_state.get("dim") if is3 else None,
-                "cluster": bool(clust_sw.value),
-                "vertical_cluster": bool(vclust_sw.value) if is3 else False,
-                "max_days": float(max_days_in.value or 0.0),
-                "color_mode": color_sel.value or ("pressure" if is3 else "time"),
-            }
-            tdlg.close()
-            ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
-            ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setAnalysisPickMode', 'trajectory')")
-            mode_txt = "3D Omega" if is3 else "2D"
-            ui.notify(f"Click anywhere on the map to launch the {mode_txt} air parcel trajectory!", type="info")
 
         async def _clear_trajs():
             ps.trajectories = []
@@ -817,13 +619,431 @@ async def open_trajectory_dialog(ctx: SimpleNamespace) -> None:
             ctx.populate_style_editor()
             await ctx.sync_layers_to_gl(fit_bounds=False)
             tdlg.close()
-            ui.notify("Cleared all trajectories.", type="info")
+            ui.notify("Cleared all tracks & trajectories.", type="info")
 
-        with ui.row().classes("w-full justify-between items-center mt-3"):
-            ui.button("Clear All", on_click=_clear_trajs, color="#3f3f46").props("dense")
-            with ui.row().classes("gap-2"):
-                ui.button("Cancel", on_click=tdlg.close, color="#27272a").props("dense")
-                ui.button("Click Map to Trace", icon="near_me", on_click=_start_traj_pick, color="#ef4444").props("dense")
+        init_tab = "core" if ps.traj_cfg.get("tracker_tab") == "core" else "wind"
+        with ui.tabs().classes("w-full").props("dense active-color=red-5 indicator-color=red-5") as tracker_tabs:
+            tab_wind = ui.tab("wind", label="Wind Trajectory", icon="air")
+            tab_core = ui.tab("core", label="Core Tracker", icon="gps_fixed")
+
+        with ui.tab_panels(tracker_tabs, value=init_tab).classes("w-full bg-transparent"):
+            with ui.tab_panel(tab_wind).style("padding: 8px 0 0 0;"):
+                ui.label(
+                    "Trace 2D isobaric or 3D kinematic (U, V, ω=dp/dt) airmass trajectories with 4th-order Runge-Kutta integration."
+                ).style("font-size: 11px; color: #94a3b8; margin-bottom: 6px;")
+
+                dir_sel = ui.select(
+                    label="Direction",
+                    options={
+                        "forward": "Forward (Where airmass goes →)",
+                        "backward": "Backward (Where airmass came from ←)",
+                        "both": "Both Forward & Backward (← →)",
+                    },
+                    value=ps.traj_cfg.get("direction", "forward"),
+                ).props("dense outlined").classes("w-full")
+
+                with ui.row().classes("w-full gap-2 mt-1"):
+                    tu_sel = ui.select(
+                        label="U-Wind",
+                        options=v_opts,
+                        value=ps.traj_cfg.get("u_key") if ps.traj_cfg.get("u_key") in v_opts else auto_u,
+                        with_input=True,
+                    ).props("dense outlined").classes("flex-1")
+                    tv_sel = ui.select(
+                        label="V-Wind",
+                        options=v_opts,
+                        value=ps.traj_cfg.get("v_key") if ps.traj_cfg.get("v_key") in v_opts else auto_v,
+                        with_input=True,
+                    ).props("dense outlined").classes("flex-1")
+
+                saved_w = ps.traj_cfg.get("w_key")
+                init_w = saved_w if (saved_w and saved_w in v_opts) else auto_w
+                init_use_3d = bool(ps.traj_cfg.get("use_3d", init_w is not None))
+
+                use_3d_sw = ui.switch(
+                    "3D Vertical Motion using Omega (ω = dp/dt in Pa/s)",
+                    value=init_use_3d and (init_w is not None),
+                ).props("dense")
+
+                w_row = ui.row().classes("w-full gap-2 items-center")
+                with w_row:
+                    tw_sel = ui.select(
+                        label="Omega / Vertical Velocity (ω)",
+                        options=v_opts,
+                        value=init_w if init_w in v_opts else (keys[0] if keys else None),
+                        with_input=True,
+                    ).props("dense outlined").classes("flex-1")
+
+                lvl_box = ui.column().classes("w-full gap-1")
+                saved_dims = dict(ps.traj_cfg.get("dim_indices") or {})
+                dim_state: dict[str, int] = dict(saved_dims)
+                p_level_state: dict[str, object] = {"dim": None, "pressure": ps.traj_cfg.get("start_pressure_hpa")}
+
+                def _is_pressure_dim(ed: dict) -> bool:
+                    dn = str(ed.get("dim", "")).lower()
+                    ul = str(ed.get("units", "")).lower()
+                    return dn in ("isobaricinhpa", "isobaricinpa", "plev", "pressure", "level", "pl", "pres", "lev") or any(
+                        u in ul for u in ("hpa", "pa", "mb")
+                    )
+
+                def _parse_hpa(val_str: str, units_str: str) -> float | None:
+                    try:
+                        v = float(val_str)
+                    except (TypeError, ValueError):
+                        return None
+                    ul = str(units_str or "").lower()
+                    if ("pa" in ul and "hpa" not in ul and "mb" not in ul) or v > 2000.0:
+                        v /= 100.0
+                    return v
+
+                def _refresh_lvl():
+                    lvl_box.clear()
+                    dim_state.clear()
+                    p_level_state["dim"] = None
+                    vi = ctx.get_var_info(tu_sel.value)
+                    if not vi or not vi.get("extra_dims"):
+                        return
+                    with lvl_box:
+                        for ed in vi["extra_dims"]:
+                            dn = ed["dim"]
+                            vals = ed.get("values") or []
+                            if not vals:
+                                continue
+                            is_p = _is_pressure_dim(ed)
+                            opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(vals)}
+                            cur_i = int(saved_dims.get(dn, 0))
+                            if is_p and p_level_state.get("pressure") is not None:
+                                target_p = float(p_level_state["pressure"])
+                                parsed = [_parse_hpa(v, ed.get("units", "")) for v in vals]
+                                best_i = min(
+                                    range(len(vals)),
+                                    key=lambda idx: abs((parsed[idx] if parsed[idx] is not None else 1e9) - target_p),
+                                )
+                                cur_i = best_i
+                            cur_i = max(0, min(len(vals) - 1, cur_i))
+                            dim_state[dn] = cur_i
+                            if is_p:
+                                p_level_state["dim"] = dn
+                                p_level_state["pressure"] = _parse_hpa(vals[cur_i], ed.get("units", ""))
+
+                            lbl = f"Start Pressure ({dn})" if (is_p and use_3d_sw.value) else f"Level / {dn}"
+
+                            def _make_cb(dim_name: str, is_pres: bool, dim_vals: list, dim_units: str):
+                                def _cb(e):
+                                    idx_v = int(e.value or 0)
+                                    dim_state[dim_name] = idx_v
+                                    saved_dims[dim_name] = idx_v
+                                    if is_pres and 0 <= idx_v < len(dim_vals):
+                                        p_level_state["pressure"] = _parse_hpa(dim_vals[idx_v], dim_units)
+                                return _cb
+
+                            ui.select(
+                                label=lbl,
+                                options=opts,
+                                value=cur_i,
+                                with_input=True,
+                                on_change=_make_cb(dn, is_p, vals, ed.get("units", "")),
+                            ).props("dense outlined").classes("w-full")
+
+                def _sync_3d_vis(_=None):
+                    is3 = bool(use_3d_sw.value)
+                    w_row.set_visibility(is3)
+                    vclust_sw.set_visibility(is3)
+                    if is3 and color_sel.value == "time":
+                        color_sel.set_value("pressure")
+                    elif not is3 and color_sel.value in ("pressure", "omega"):
+                        color_sel.set_value("time")
+                    _refresh_lvl()
+
+                with ui.row().classes("w-full gap-2 items-center mt-1"):
+                    max_days_in = ui.number(
+                        label="Max Days (0 = full file)",
+                        value=float(ps.traj_cfg.get("max_days", 5.0)),
+                        min=0,
+                        max=60,
+                        step=1,
+                    ).props("dense outlined").classes("flex-1")
+                    color_sel = ui.select(
+                        label="Color Track By",
+                        options={
+                            "pressure": "Pressure / Altitude (hPa)",
+                            "time": "Elapsed Time",
+                            "speed": "Wind Speed (m/s)",
+                            "omega": "Vertical Velocity ω (Pa/s)",
+                        },
+                        value=ps.traj_cfg.get("color_mode", "pressure" if use_3d_sw.value else "time"),
+                    ).props("dense outlined").classes("flex-1")
+
+                with ui.row().classes("w-full gap-3 items-center"):
+                    clust_sw = ui.switch("5-Parcel Cluster (±0.6°)", value=bool(ps.traj_cfg.get("cluster", False))).props("dense")
+                    vclust_sw = ui.switch(
+                        "Vertical Spread (±75 hPa)",
+                        value=bool(ps.traj_cfg.get("vertical_cluster", False)),
+                    ).props("dense")
+
+                with ui.row().classes("w-full gap-2 items-center mt-1"):
+                    prog_dlg_sw = ui.switch(
+                        "Draw Line Over Time (animate track progressively as time plays)",
+                        value=bool(ps.traj_cfg.get("progressive_draw", False)),
+                    ).props("dense")
+
+                trail_dlg_sel = ui.select(
+                    label="Animated Trail Window",
+                    options={
+                        0: "Full Path (Keep Drawn)",
+                        12: "Last 12 hours (Fading Tail)",
+                        24: "Last 24 hours (Fading Tail)",
+                        48: "Last 48 hours (Fading Tail)",
+                        72: "Last 72 hours (Fading Tail)",
+                    },
+                    value=int(ps.traj_cfg.get("trail_hours", 0) or 0),
+                ).props("dense outlined").classes("w-full")
+                trail_dlg_sel.set_visibility(bool(prog_dlg_sw.value))
+                prog_dlg_sw.on_value_change(lambda e: trail_dlg_sel.set_visibility(bool(e.value)))
+
+                follow_dlg_sw = ui.switch(
+                    "Follow-Cam Animation (keep map / 3D globe centered on track as time plays & exports)",
+                    value=bool(ps.traj_follow_cam),
+                ).props("dense")
+
+                tu_sel.on_value_change(lambda _: _refresh_lvl())
+                use_3d_sw.on_value_change(_sync_3d_vis)
+                _sync_3d_vis()
+
+                def _start_traj_pick():
+                    is3 = bool(use_3d_sw.value)
+                    ps.traj_follow_cam = bool(follow_dlg_sw.value)
+                    ps.traj_cfg = {
+                        "tracker_tab": "wind",
+                        "u_key": tu_sel.value,
+                        "v_key": tv_sel.value,
+                        "w_key": tw_sel.value if is3 else "",
+                        "use_3d": is3,
+                        "direction": dir_sel.value or "forward",
+                        "dim_indices": dict(dim_state),
+                        "start_pressure_hpa": p_level_state.get("pressure") if is3 else None,
+                        "level_dim": p_level_state.get("dim") if is3 else None,
+                        "cluster": bool(clust_sw.value),
+                        "vertical_cluster": bool(vclust_sw.value) if is3 else False,
+                        "max_days": float(max_days_in.value or 0.0),
+                        "color_mode": color_sel.value or ("pressure" if is3 else "time"),
+                        "progressive_draw": bool(prog_dlg_sw.value),
+                        "trail_hours": int(trail_dlg_sel.value or 0),
+                    }
+                    tdlg.close()
+                    ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
+                    ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setAnalysisPickMode', 'trajectory')")
+                    mode_txt = "3D Omega" if is3 else "2D"
+                    ui.notify(f"Click anywhere on the map to launch the {mode_txt} air parcel trajectory!", type="info")
+
+                with ui.row().classes("w-full justify-between items-center mt-3"):
+                    ui.button("Clear All", on_click=_clear_trajs, color="#3f3f46").props("dense")
+                    with ui.row().classes("gap-2"):
+                        ui.button("Cancel", on_click=tdlg.close, color="#27272a").props("dense")
+                        ui.button("Click Map to Trace", icon="near_me", on_click=_start_traj_pick, color="#ef4444").props("dense")
+
+            with ui.tab_panel(tab_core).style("padding: 8px 0 0 0;"):
+                ui.label(
+                    "Track a moving scalar feature core (IVT core, cyclone MSLP low, vorticity max, precip core) across time."
+                ).style("font-size: 11px; color: #94a3b8; margin-bottom: 6px;")
+
+                core_cfg = getattr(ps, "core_track_cfg", None) or {}
+                act_layer = ctx.active_layer()
+                active_scalar_key = (
+                    act_layer.get("varKey")
+                    if (act_layer and act_layer.get("type") == "scalar" and act_layer.get("varKey") in v_opts)
+                    else None
+                )
+                saved_core_var = core_cfg.get("var_key")
+                auto_core_var = (
+                    saved_core_var
+                    if (saved_core_var and saved_core_var in v_opts)
+                    else (
+                        active_scalar_key
+                        or _find_var(("ivt", "ivt_1000_600", "msl", "prmsl", "vo", "absv", "tp"), prefer_multi=False, fallback=keys[0] if keys else "")
+                    )
+                )
+
+                core_var_sel = ui.select(
+                    label="Target Scalar Variable",
+                    options=v_opts,
+                    value=auto_core_var,
+                    with_input=True,
+                ).props("dense outlined").classes("w-full")
+
+                core_lvl_box = ui.column().classes("w-full gap-1 mt-1")
+                saved_core_dims: dict[str, int] = dict(core_cfg.get("dim_indices") or {})
+                if not saved_core_dims and act_layer and act_layer.get("type") == "scalar":
+                    saved_core_dims = dict(act_layer.get("dimIndices") or {})
+                core_dim_state: dict[str, int] = dict(saved_core_dims)
+
+                def _refresh_core_lvl():
+                    core_lvl_box.clear()
+                    core_dim_state.clear()
+                    vi = ctx.get_var_info(core_var_sel.value)
+                    if not vi or not vi.get("extra_dims"):
+                        return
+                    with core_lvl_box:
+                        for ed in vi["extra_dims"]:
+                            dn = ed["dim"]
+                            vals = ed.get("values") or []
+                            if not vals:
+                                continue
+                            opts = {i: f"{val} {ed.get('units', '')}".strip() for i, val in enumerate(vals)}
+                            cur_i = max(0, min(len(vals) - 1, int(saved_core_dims.get(dn, 0))))
+                            core_dim_state[dn] = cur_i
+
+                            def _make_core_cb(dim_name: str):
+                                def _cb(e):
+                                    idx_v = int(e.value or 0)
+                                    core_dim_state[dim_name] = idx_v
+                                    saved_core_dims[dim_name] = idx_v
+                                return _cb
+
+                            ui.select(
+                                label=f"Level / {dn}",
+                                options=opts,
+                                value=cur_i,
+                                with_input=True,
+                                on_change=_make_core_cb(dn),
+                            ).props("dense outlined").classes("w-full")
+
+                core_dir_sel = ui.select(
+                    label="Direction",
+                    options={
+                        "both": "Both Forward & Backward (← →)",
+                        "forward": "Forward (Where core goes →)",
+                        "backward": "Backward (Where core came from ←)",
+                    },
+                    value=core_cfg.get("direction", "both"),
+                ).props("dense outlined").classes("w-full mt-1")
+
+                min_like_names = {"msl", "prmsl", "pmsl", "pressure_at_mean_sea_level"}
+                init_vi = ctx.get_var_info(auto_core_var)
+                init_vname = str((init_vi or {}).get("var_name", "")).lower()
+                init_extr = core_cfg.get("extremum") or ("min" if init_vname in min_like_names else "max")
+
+                with ui.row().classes("w-full gap-2 mt-1"):
+                    core_extr_sel = ui.select(
+                        label="Feature Polarity",
+                        options={
+                            "max": "Maximum Core (IVT, Vort, Precip)",
+                            "min": "Minimum Core (MSLP Low / Cyclone)",
+                        },
+                        value=init_extr,
+                    ).props("dense outlined").classes("flex-1")
+                    core_center_sel = ui.select(
+                        label="Center Mode",
+                        options={
+                            "centroid": "Weighted Centroid (Smooth)",
+                            "peak": "Exact Peak / Min (Sub-grid)",
+                        },
+                        value=core_cfg.get("track_center", "centroid"),
+                    ).props("dense outlined").classes("flex-1")
+
+                with ui.row().classes("w-full gap-2 mt-1"):
+                    core_radius_in = ui.number(
+                        label="Search Radius (km)",
+                        value=float(core_cfg.get("search_radius_km", 600.0)),
+                        min=50,
+                        max=2500,
+                        step=50,
+                    ).props("dense outlined").classes("flex-1")
+                    saved_thr = core_cfg.get("threshold")
+                    core_thresh_in = ui.input(
+                        label="Cutoff Threshold (optional)",
+                        placeholder="e.g. 200 for IVT, blank = none",
+                        value="" if saved_thr is None else str(saved_thr),
+                    ).props("dense outlined").classes("flex-1")
+
+                with ui.row().classes("w-full gap-2 mt-1"):
+                    core_max_days_in = ui.number(
+                        label="Max Days (0 = full file)",
+                        value=float(core_cfg.get("max_days", 0.0)),
+                        min=0,
+                        max=60,
+                        step=1,
+                    ).props("dense outlined").classes("flex-1")
+                    core_color_sel = ui.select(
+                        label="Color Track By",
+                        options={
+                            "intensity": "Core Intensity (Peak Value)",
+                            "speed": "Translation Speed (m/s)",
+                            "time": "Elapsed Time",
+                        },
+                        value=core_cfg.get("color_mode", "intensity"),
+                    ).props("dense outlined").classes("flex-1")
+
+                core_prog_sw = ui.switch(
+                    "Draw Line Over Time (animate core track progressively as time plays)",
+                    value=bool(core_cfg.get("progressive_draw", False)),
+                ).props("dense")
+
+                core_trail_sel = ui.select(
+                    label="Animated Trail Window",
+                    options={
+                        0: "Full Path (Keep Drawn)",
+                        12: "Last 12 hours (Fading Tail)",
+                        24: "Last 24 hours (Fading Tail)",
+                        48: "Last 48 hours (Fading Tail)",
+                        72: "Last 72 hours (Fading Tail)",
+                    },
+                    value=int(core_cfg.get("trail_hours", 0) or 0),
+                ).props("dense outlined").classes("w-full")
+                core_trail_sel.set_visibility(bool(core_prog_sw.value))
+                core_prog_sw.on_value_change(lambda e: core_trail_sel.set_visibility(bool(e.value)))
+
+                core_follow_sw = ui.switch(
+                    "Follow-Cam Animation (keep map / 3D globe centered on core as time plays & exports)",
+                    value=bool(ps.traj_follow_cam),
+                ).props("dense")
+
+                def _on_core_var_change(_=None):
+                    _refresh_core_lvl()
+                    vi_now = ctx.get_var_info(core_var_sel.value)
+                    vn_now = str((vi_now or {}).get("var_name", "")).lower()
+                    if vn_now in min_like_names:
+                        core_extr_sel.set_value("min")
+                    elif "ivt" in vn_now:
+                        core_extr_sel.set_value("max")
+
+                core_var_sel.on_value_change(_on_core_var_change)
+                _refresh_core_lvl()
+
+                def _start_core_pick():
+                    raw_thr = str(core_thresh_in.value or "").strip()
+                    parsed_thr: float | None = None
+                    if raw_thr:
+                        try:
+                            parsed_thr = float(raw_thr)
+                        except ValueError:
+                            ui.notify(f"Invalid cutoff threshold '{raw_thr}'. Enter a number or leave blank.", type="warning")
+                            return
+                    ps.traj_follow_cam = bool(core_follow_sw.value)
+                    ps.traj_cfg["tracker_tab"] = "core"
+                    ps.core_track_cfg = {
+                        "var_key": core_var_sel.value or "",
+                        "direction": core_dir_sel.value or "both",
+                        "dim_indices": dict(core_dim_state),
+                        "extremum": core_extr_sel.value or "max",
+                        "track_center": core_center_sel.value or "centroid",
+                        "search_radius_km": float(core_radius_in.value or 600.0),
+                        "threshold": parsed_thr,
+                        "max_days": float(core_max_days_in.value or 0.0),
+                        "color_mode": core_color_sel.value or "intensity",
+                        "progressive_draw": bool(core_prog_sw.value),
+                        "trail_hours": int(core_trail_sel.value or 0),
+                    }
+                    tdlg.close()
+                    ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setTrajFollowCam', {json.dumps(ps.traj_follow_cam)})")
+                    ctx.run_js(f"window._metplotCallAll({ctx.mv_count()}, 'setAnalysisPickMode', 'core_track')")
+                    ui.notify("Click on or near any feature core on the map to track it!", type="info")
+
+                with ui.row().classes("w-full justify-between items-center mt-3"):
+                    ui.button("Clear All", on_click=_clear_trajs, color="#3f3f46").props("dense")
+                    with ui.row().classes("gap-2"):
+                        ui.button("Cancel", on_click=tdlg.close, color="#27272a").props("dense")
+                        ui.button("Click Core on Map", icon="gps_fixed", on_click=_start_core_pick, color="#ef4444").props("dense")
     tdlg.open()
 
 

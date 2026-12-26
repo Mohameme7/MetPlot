@@ -18,7 +18,7 @@ from MetPlot.Downloader.satellite import (
     download_goes_to_netcdf,
     generate_utc_timestamps,
 )
-from state import file_select_save, open_in_plotter
+from state import file_select_save, open_in_plotter, preset_store
 
 
 def _parse_utc_str(text: str) -> datetime:
@@ -341,6 +341,10 @@ def build_satellite_download_panel() -> ui.column:
                         cancel_ev,
                     )
                 sat_state["last_saved_path"] = str(saved)
+                try:
+                    preset_store.add_recent_file(str(saved))
+                except Exception:
+                    pass
                 prog_bar.set_value(1.0)
                 status_lbl.set_text(f"Saved {saved.name} ({saved.stat().st_size / (1024 * 1024):.1f} MB)")
                 open_plot_btn.set_visibility(True)

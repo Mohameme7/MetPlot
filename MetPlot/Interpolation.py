@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 import cfgrib
@@ -10,11 +10,16 @@ import xarray as xr
 
 # Target regular lon-lat grid definitions matching CDO ICON grid descriptions
 ICON_GRIDS: dict[float, dict[str, float | int]] = {
-    0.125: {"xsize": 2879, "ysize": 1441, "xfirst": -180.0, "xinc": 0.125, "yfirst": -90.0, "yinc": 0.125},
+    0.125: {"xsize": 2880, "ysize": 1441, "xfirst": -180.0, "xinc": 0.125, "yfirst": -90.0, "yinc": 0.125},
     0.25: {"xsize": 1440, "ysize": 721, "xfirst": -180.0, "xinc": 0.25, "yfirst": -90.0, "yinc": 0.25},
 }
-_ICON_KDTREE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_ICON_KDTREE_CACHE_LIMIT = 4
+_ICON_KDTREE_CACHE: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
 _ICON_CACHE_DIR = Path.home() / ".metplot_cache" / "icon_grids"
+
+_CATEGORICAL_VARS = frozenset({"ptype", "crain", "cfrzr", "cicep", "csnow", "ww", "wawa", "clct_mod"})
+_ANGULAR_VARS = frozenset({"wdir", "dirpw", "mwd", "wind_dir", "dwi"})
+_ACCUM_VARS = frozenset({"tp", "apcp", "acpcp", "ncpcp", "lsp", "cp", "ssr", "str", "ssrd", "strd"})
 
 
 def _latlon_to_xyz(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
@@ -131,10 +136,13 @@ def regrid_unstructured_dataset(ds: xr.Dataset, resolution: float = 0.25) -> xr.
         disk_idx_path = _ICON_CACHE_DIR / f"icon_idx_{n_pts}_{tag}.npy"
 
     if cache_key in _ICON_KDTREE_CACHE:
+        _ICON_KDTREE_CACHE.move_to_end(cache_key)
         idx_map, tgt_lats, tgt_lons = _ICON_KDTREE_CACHE[cache_key]
     elif disk_idx_path is not None and disk_idx_path.exists():
         idx_map = np.load(disk_idx_path)
         _ICON_KDTREE_CACHE[cache_key] = (idx_map, tgt_lats, tgt_lons)
+        while len(_ICON_KDTREE_CACHE) > _ICON_KDTREE_CACHE_LIMIT:
+            _ICON_KDTREE_CACHE.popitem(last=False)
     else:
         if not has_embedded:
             src_lat, src_lon = _fetch_dwd_icon_global_latlon(n_pts)
@@ -148,6 +156,8 @@ def regrid_unstructured_dataset(ds: xr.Dataset, resolution: float = 0.25) -> xr.
         if disk_idx_path is not None:
             np.save(disk_idx_path, idx_map)
         _ICON_KDTREE_CACHE[cache_key] = (idx_map, tgt_lats, tgt_lons)
+        while len(_ICON_KDTREE_CACHE) > _ICON_KDTREE_CACHE_LIMIT:
+            _ICON_KDTREE_CACHE.popitem(last=False)
 
     new_vars = {}
     for vname, da in ds.data_vars.items():
@@ -156,8 +166,18 @@ def regrid_unstructured_dataset(ds: xr.Dataset, resolution: float = 0.25) -> xr.
             continue
         other_dims = [d for d in da.dims if d != spatial_dim]
         da_ordered = da.transpose(*other_dims, spatial_dim)
-        arr = np.asarray(da_ordered.values)
-        regridded = arr[..., idx_map]
+        if other_dims and int(da_ordered.size) > 4_000_000:
+            out_dtype = np.float32 if np.issubdtype(da_ordered.dtype, np.floating) else da_ordered.dtype
+            outer_dim = other_dims[0]
+            outer_n = int(da_ordered.sizes[outer_dim])
+            inner_shape = tuple(int(da_ordered.sizes[d]) for d in other_dims[1:])
+            regridded = np.empty((outer_n, *inner_shape, tgt_lats.size, tgt_lons.size), dtype=out_dtype)
+            for i in range(outer_n):
+                slab = np.asarray(da_ordered.isel({outer_dim: i}).values, dtype=out_dtype)
+                regridded[i] = slab[..., idx_map]
+        else:
+            arr = np.asarray(da_ordered.values)
+            regridded = arr[..., idx_map]
         new_vars[vname] = (tuple(other_dims) + ("latitude", "longitude"), regridded, dict(da.attrs))
 
     new_coords = {
@@ -209,13 +229,19 @@ def consolidate_grib_datasets(datasets: list[xr.Dataset]) -> list[xr.Dataset]:
     if len(datasets) <= 1:
         return list(datasets)
 
-    groups: dict[tuple[tuple[str, ...], str], list[xr.Dataset]] = defaultdict(list)
-    order: list[tuple[tuple[str, ...], str]] = []
+    groups: dict[tuple[tuple[str, ...], str, str], list[xr.Dataset]] = defaultdict(list)
+    order: list[tuple[tuple[str, ...], str, str]] = []
 
     for i, ds in enumerate(datasets):
         var_key = tuple(sorted(str(k) for k in ds.data_vars))
         lvl_type = GribInterpolator._level_name(ds, i)
-        gkey = (var_key, lvl_type)
+        data_type = ""
+        for v in ds.data_vars.values():
+            dt = v.attrs.get("GRIB_dataType")
+            if dt in ("cf", "pf"):
+                data_type = str(dt)
+                break
+        gkey = (var_key, lvl_type, data_type)
         if gkey not in groups:
             order.append(gkey)
         groups[gkey].append(ds)
@@ -262,7 +288,14 @@ class GribInterpolator:
             str(self.file_path),
             backend_kwargs={"indexpath": ""},
         )
-        regridded = [regrid_unstructured_dataset(ds, resolution=self.icon_res) for ds in raw]
+        from MetPlot.grids import normalize_dataset_grid
+
+        regridded = []
+        for ds in raw:
+            if _is_unstructured_dataset(ds) is not None:
+                regridded.append(regrid_unstructured_dataset(ds, resolution=self.icon_res))
+            else:
+                regridded.append(normalize_dataset_grid(ds)[0])
         self.datasets = consolidate_grib_datasets(regridded)
         return self
 
@@ -282,26 +315,86 @@ class GribInterpolator:
             return True
         return False
 
+    @staticmethod
+    def _debucket_accumulated(da: xr.DataArray, time_dim: str) -> xr.DataArray:
+        """Convert bucket-resetting accumulations along time_dim into monotonic cumulative totals."""
+        vals = np.asarray(da.values, dtype=np.float64)
+        axis = da.dims.index(time_dim)
+        if vals.shape[axis] < 2:
+            return da
+        moved = np.moveaxis(vals, axis, 0)
+        diffs = np.diff(moved, axis=0)
+        if not np.any(np.isfinite(diffs) & (diffs < -1e-4)):
+            return da
+        cum = np.empty_like(moved)
+        cum[0] = np.where(np.isfinite(moved[0]), np.maximum(moved[0], 0.0), moved[0])
+        for i in range(1, moved.shape[0]):
+            cur = moved[i]
+            prev = moved[i - 1]
+            delta = cur - prev
+            reset = np.isfinite(delta) & (delta < -1e-4)
+            inc = np.where(reset, np.maximum(cur, 0.0), np.maximum(delta, 0.0))
+            cum[i] = np.where(np.isfinite(cur), cum[i - 1] + inc, np.nan)
+        out = np.moveaxis(cum, 0, axis)
+        return xr.DataArray(out, dims=da.dims, coords=da.coords, attrs=dict(da.attrs), name=da.name)
+
+    def _interp_variable(self, vname: str, da: xr.DataArray, time_dim: str, target_coords: Any) -> xr.DataArray:
+        """Interpolate a single DataArray using step-type-aware semantics (accum, categorical, angular, linear)."""
+        vlow = str(vname).lower()
+        step_type = str(da.attrs.get("GRIB_stepType", "")).strip().lower()
+        units = str(da.attrs.get("units", "")).strip().lower()
+
+        if vlow in _CATEGORICAL_VARS or np.issubdtype(da.dtype, np.integer):
+            out = da.interp({time_dim: target_coords}, method="nearest")
+            return out.astype(da.dtype) if np.issubdtype(da.dtype, np.integer) else out
+
+        if vlow in _ANGULAR_VARS and units in ("", "degree", "degrees", "deg", "degree true"):
+            rad = np.deg2rad(da.astype(np.float64))
+            sin_i = np.sin(rad).interp({time_dim: target_coords}, method="linear")
+            cos_i = np.cos(rad).interp({time_dim: target_coords}, method="linear")
+            ang = (np.rad2deg(np.arctan2(sin_i, cos_i)) + 360.0) % 360.0
+            ang.attrs = dict(da.attrs)
+            return ang.astype(np.float32)
+
+        if step_type == "accum" or vlow in _ACCUM_VARS:
+            mono = self._debucket_accumulated(da, time_dim)
+            out = mono.interp({time_dim: target_coords}, method="linear")
+            out = xr.where(out < 0.0, 0.0, out)
+            out.attrs = dict(da.attrs)
+            return out.astype(np.float32)
+
+        out = da.interp({time_dim: target_coords}, method="linear")
+        if np.issubdtype(out.dtype, np.floating):
+            out = out.astype(np.float32)
+        return out
+
     def _interpolate(self, ds: xr.Dataset) -> xr.Dataset:
         if not self._is_interpolatable(ds):
             return ds
         if "step" in ds.dims:
             new_steps = pd.timedelta_range(ds.step.min().values, ds.step.max().values, freq=self.freq)
-            ds = ds.drop_vars("valid_time", errors="ignore")  # stale coordinate, rebuilt below
-            ds = ds.interp(step=new_steps, method="linear")
-            for v in ds.data_vars:
-                if np.issubdtype(ds[v].dtype, np.floating):
-                    ds[v] = ds[v].astype(np.float32)
-            ds = ds.assign_coords(valid_time=ds.time + ds.step)  # real timestamps
-            return ds.swap_dims({"step": "valid_time"})  # index by date instead of step
+            ds = ds.drop_vars("valid_time", errors="ignore")
+            interp_vars = {
+                v: self._interp_variable(str(v), ds[v], "step", new_steps)
+                for v in ds.data_vars
+            }
+            out_ds = xr.Dataset(interp_vars, attrs=dict(ds.attrs))
+            for cname, cval in ds.coords.items():
+                if cname not in out_ds.coords and "step" not in cval.dims:
+                    out_ds = out_ds.assign_coords({cname: cval})
+            out_ds = out_ds.assign_coords(valid_time=out_ds.time + out_ds.step)
+            return out_ds.swap_dims({"step": "valid_time"})
 
-        # Already indexed by valid_time (e.g., consolidated mixed-interval precip)
         new_times = pd.date_range(ds.valid_time.min().values, ds.valid_time.max().values, freq=self.freq)
-        ds = ds.interp(valid_time=new_times, method="linear")
-        for v in ds.data_vars:
-            if np.issubdtype(ds[v].dtype, np.floating):
-                ds[v] = ds[v].astype(np.float32)
-        return ds
+        interp_vars = {
+            v: self._interp_variable(str(v), ds[v], "valid_time", new_times)
+            for v in ds.data_vars
+        }
+        out_ds = xr.Dataset(interp_vars, attrs=dict(ds.attrs))
+        for cname, cval in ds.coords.items():
+            if cname not in out_ds.coords and "valid_time" not in cval.dims:
+                out_ds = out_ds.assign_coords({cname: cval})
+        return out_ds
 
     def run(self) -> list[xr.Dataset]:
         consolidated = consolidate_grib_datasets(self.datasets)
@@ -346,12 +439,22 @@ def regrid_to_netcdf(
     ext = src.suffix.lower()
 
     if ext in (".grib", ".grib2", ".grb", ".grb2"):
+        from MetPlot.utils.grib64 import patch_cfgrib_64bit_offsets
+
+        patch_cfgrib_64bit_offsets()
         raw = cfgrib.open_datasets(str(src), backend_kwargs={"indexpath": ""})
     else:
         raw = [xr.open_dataset(str(src))]
 
     try:
-        regridded = [regrid_unstructured_dataset(ds, resolution=resolution) for ds in raw]
+        from MetPlot.grids import normalize_dataset_grid
+
+        regridded = []
+        for ds in raw:
+            if _is_unstructured_dataset(ds) is not None:
+                regridded.append(regrid_unstructured_dataset(ds, resolution=resolution))
+            else:
+                regridded.append(normalize_dataset_grid(ds)[0])
         datasets = consolidate_grib_datasets(regridded)
         if interp_freq:
             gi = GribInterpolator(src, freq=interp_freq, icon_res=resolution)

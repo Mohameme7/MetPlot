@@ -95,7 +95,10 @@ class UKMO(ModelParse):
             if not xml_text:
                 break
 
-            for key in re.findall(r"<Key>([^<]+)</Key>", xml_text):
+            for raw_key in re.findall(r"<Key>([^<]+)</Key>", xml_text):
+                import html as _html
+
+                key = _html.unescape(raw_key)
                 fname = key.rsplit("/", 1)[-1]
                 m = re.match(r"\d{8}T\d{4}Z-PT(\d{4})H(\d{2})M-(.+)\.nc$", fname)
                 if m:
@@ -104,7 +107,9 @@ class UKMO(ModelParse):
             is_truncated = "<IsTruncated>true</IsTruncated>" in xml_text
             m_tok = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", xml_text)
             if is_truncated and m_tok:
-                token = m_tok.group(1)
+                import html as _html
+
+                token = _html.unescape(m_tok.group(1))
             else:
                 break
 
@@ -147,6 +152,7 @@ class UKMOUSE(UKMO, WeatherModel):
         super().__init__()
         self._last_sel: Selection | None = None
         self._last_url_vars: list[str] = []
+        self._sel_url_vars: dict[int, list[str]] = {}
 
     def run_options(self) -> dict[str, list[str]]:
         return self.get_available_runs()
@@ -179,6 +185,7 @@ class UKMOUSE(UKMO, WeatherModel):
 
         self._last_sel = sel
         self._last_url_vars = url_vars
+        self._sel_url_vars[id(sel)] = list(url_vars)
         return urls
 
     def estimate_size(self, urls: list[str], sel: Selection) -> int:
@@ -199,26 +206,10 @@ class UKMOUSE(UKMO, WeatherModel):
 
     @staticmethod
     def _crop_dataset(ds: xr.Dataset, subregion: list) -> xr.Dataset:
+        from MetPlot.Downloader.FileHandler import _crop_xarray_dataset
+
         top, bottom, left, right = [float(x) for x in subregion]
-        lat_lo, lat_hi = min(bottom, top), max(bottom, top)
-        lon_lo, lon_hi = min(left, right), max(left, right)
-
-        if "latitude" in ds.coords:
-            lats = ds.coords["latitude"].values
-            if lats.size >= 2 and lats[0] > lats[-1]:
-                ds = ds.sel(latitude=slice(lat_hi, lat_lo))
-            else:
-                ds = ds.sel(latitude=slice(lat_lo, lat_hi))
-
-        if "longitude" in ds.coords:
-            lons = ds.coords["longitude"].values
-            if lons.size >= 2:
-                if lons.min() >= 0 and (lon_lo < 0 or lon_hi < 0):
-                    lon_lo = lon_lo % 360.0
-                    lon_hi = lon_hi % 360.0
-                if lon_lo <= lon_hi:
-                    ds = ds.sel(longitude=slice(lon_lo, lon_hi))
-        return ds
+        return _crop_xarray_dataset(ds, top, bottom, left, right)
 
     def _open_chunk_path(self, path: str | os.PathLike[str], catalog_var: str, sel: Selection | None) -> xr.Dataset | None:
         """Open a single downloaded UKMO NetCDF file from disk, subsetting levels and bbox."""
@@ -297,7 +288,12 @@ class UKMOUSE(UKMO, WeatherModel):
             else xr.merge(per_var_merged, compat="override", join="outer")
         )
         try:
-            merged.to_netcdf(str(output_path))
+            encoding: dict[str, dict] = {}
+            if "time" in merged.coords and np.issubdtype(merged["time"].dtype, np.datetime64):
+                merged["time"].encoding.pop("units", None)
+                merged["time"].encoding.pop("dtype", None)
+                encoding["time"] = {"units": "hours since 1970-01-01T00:00:00", "dtype": "int64"}
+            merged.to_netcdf(str(output_path), encoding=encoding or None)
             return True
         finally:
             merged.close()
@@ -310,12 +306,17 @@ class UKMOUSE(UKMO, WeatherModel):
     ) -> bool:
         """Merge downloaded UKMO NetCDF files directly from disk into output_path."""
         active_sel = sel if sel is not None else self._last_sel
+        url_vars = (
+            self._sel_url_vars.get(id(sel), self._last_url_vars)
+            if sel is not None
+            else self._last_url_vars
+        )
         by_var: dict[str, list[xr.Dataset]] = defaultdict(list)
         try:
             for i, path in enumerate(chunk_paths):
                 if not path or not os.path.isfile(path):
                     continue
-                catalog_var = self._last_url_vars[i] if i < len(self._last_url_vars) else f"var_{i}"
+                catalog_var = url_vars[i] if i < len(url_vars) else f"var_{i}"
                 try:
                     ds = self._open_chunk_path(path, catalog_var, active_sel)
                     if ds is not None:

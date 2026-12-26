@@ -14,10 +14,10 @@ from MetPlot.Variables import catalog_path
 
 
 def is_run(run) -> bool:
-    return run.endswith('/') and run.strip('/').isdigit()
+    return isinstance(run, str) and run.endswith('/') and run.strip('/').isdigit()
 
 class GEM(ModelParse):
-    BASEURL = 'https://dd.weather.gc.ca/'
+    BASEURL = 'https://dd.weather.gc.ca'
 
     MODELS = {
         'GEM': {
@@ -39,32 +39,29 @@ class GEM(ModelParse):
 
     def __init__(self, model : str):
         self.requestclient = RequestClient()
-        if self.MODELS.get(model.upper()) is None:
+        self.model_key = model.upper()
+        if self.MODELS.get(self.model_key) is None:
             raise ValueError(f"Model {model} not supported")
-        self.model = self.MODELS.get(model.upper())
-        self.html = self.requestclient.SendRequest('get', url=GEM.BASEURL,
+        self.model = self.MODELS.get(self.model_key)
+        self.html = self.requestclient.SendRequest('get', url=f"{GEM.BASEURL}/",
                                                    follow_redirects=True).response_text
 
     def get_available_runs(self) -> dict:
-        """
-       Parses all available runs available on the CMC Server
-       :return: List of CMC Runs available, eg : [00, 12, 18]
-       """
+        """Parse available CMC run dates and initialization cycles."""
         runs_and_dates = {}
         soup = BeautifulSoup(self.html, 'html.parser')
-        dates = [a.get('href').strip('/') for a in soup.find_all('a') if is_run(a.get('href'))]
+        dates = sorted(
+            {a.get('href').strip('/') for a in soup.find_all('a') if is_run(a.get('href'))}
+        )
+        recent_dates = set(dates[-2:])
+        model_path = self.model['path'].strip('/')
         for date in dates:
-            if date in [dates[-1], dates[-2]]:
-                model_test = self.requestclient.SendRequest('get', url=f'https://dd.weather.gc.ca/{date}/WXO-DD/'
-                                                                       f'{self.model['path']}'
-                                                                       ,
-                                                            follow_redirects=True)
-                print(f'https://dd.weather.gc.ca/{date}/WXO-DD/'
-                                                                       f'{self.model}')
-
-
-                runs_req = self.requestclient.SendRequest('get', url=f"{GEM.BASEURL}/{date}/WXO-DD/{self.model['path']}",
-                                                          follow_redirects=True)
+            if date in recent_dates:
+                runs_req = self.requestclient.SendRequest(
+                    'get',
+                    url=f"{GEM.BASEURL}/{date}/WXO-DD/{model_path}/",
+                    follow_redirects=True,
+                )
                 runs_soup = BeautifulSoup(runs_req.response_text, 'html.parser')
                 runs = [
                     a["href"].rstrip("/")
@@ -78,15 +75,13 @@ class GEM(ModelParse):
         return runs_and_dates
 
     def get_forecast_hours(self, run_date, run) -> list:
-        """
-
-        :param run: Desired run to get forecast hours for
-        :return: List of forecast hours of that run
-        :raises InvalidRun if run is invalid
-        """
-        request = self.requestclient.SendRequest('get',
-                                                 url=f"{GEM.BASEURL}/{run_date}/WXO-DD/{self.model['path']}/{run}",
-                                                 follow_redirects=True)
+        """Return available forecast hours for a CMC run, or raise InvalidRun."""
+        model_path = self.model['path'].strip('/')
+        request = self.requestclient.SendRequest(
+            'get',
+            url=f"{GEM.BASEURL}/{run_date}/WXO-DD/{model_path}/{run}/",
+            follow_redirects=True,
+        )
         if not request.success:
             raise InvalidRun("Run not found")
 
@@ -120,7 +115,7 @@ class GEM(ModelParse):
 class GEMUSE(GEM, WeatherModel):
     def __init__(self, model : str):
         super().__init__(model=model)
-        with open(catalog_path(f'CMC/{model}', 'MERGED_PARAMS.json'), encoding='utf-8') as f:
+        with open(catalog_path(f'CMC/{self.model_key}', 'MERGED_PARAMS.json'), encoding='utf-8') as f:
             self.info = json.load(f)
 
     def build_urls(self, sel: Selection) -> list[str]:

@@ -128,13 +128,3 @@ def initialize_coords(on_change_cb: Callable[[], None] | None = None) -> dict[st
 
     ui.on("metplot_coords_drawn", _on_coords_drawn)
     return local_inputs
-
-
-@app.get("/update_coordinates/{top}/{bottom}/{left}/{right}")
-def update_coordinates(top: float, bottom: float, left: float, right: float) -> dict[str, str]:
-    """Legacy GET endpoint keeping state.inputs synchronized with drawn map bounds."""
-    if state.inputs:
-        for key, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
-            if key in state.inputs and state.inputs[key] is not None:
-                state.inputs[key].value = str(val)
-    return {"message": "ok"}

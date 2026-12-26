@@ -24,6 +24,28 @@ from plotting_backend import (
 from presets_and_formulas import PresetStore
 
 
+def test_session_publication_survives_interruption_and_late_saves(tmp_path: Path, monkeypatch) -> None:
+    store = PresetStore(tmp_path / "presets.json")
+    path = tmp_path / "example.nc"
+    path.touch()
+    first = {"loaded_files": [str(path)], "time_float": 1.5}
+    final = dict(first, time_float=7.25)
+    store.persist_plot_session(first)
+
+    def fail_replace(*args):
+        raise OSError("Interrupted save")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="Interrupted save"):
+            store.persist_plot_session(final)
+    assert store.load_last_session()["time_float"] == 1.5
+    store.persist_plot_session(final, closing=True)
+    store.persist_plot_session(first)
+    assert store.load_last_session()["time_float"] == 7.25
+    assert store.get_recent_session(str(path)) == final
+
+
 def test_reverse_cmap_stops_symmetry_and_order() -> None:
     """Reversing colormap stops flips normalized positions and double-reversing restores original."""
     turbo = BUILTIN_COLORMAPS["Turbo"]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 from typing import Any
 
@@ -114,18 +114,32 @@ def _estimate_pwat_mm(p_hpa: np.ndarray, td_c: np.ndarray) -> float | None:
     return round(max(pwat, 0.0), 1)
 
 
+def _to_utc_naive(dt: datetime | None) -> datetime | None:
+    """Normalize aware/naive datetimes to naive UTC for safe subtraction."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def _bulk_shear_0_6km_ms(
     z_m: np.ndarray,
     u_ms: np.ndarray | None,
     v_ms: np.ndarray | None,
+    p_hpa: np.ndarray | None = None,
 ) -> float | None:
-    """Compute 0-6 km AGL bulk wind shear magnitude (m/s)."""
+    """Compute 0-6 km AGL bulk wind shear magnitude (m/s), filling missing heights in ln(P) when available."""
     if u_ms is None or v_ms is None:
         return None
-    valid = np.isfinite(z_m) & np.isfinite(u_ms) & np.isfinite(v_ms)
+    z_eff = np.asarray(z_m, dtype=np.float64).copy()
+    if p_hpa is not None and np.any(~np.isfinite(z_eff)):
+        filled = _interp_in_logp(np.asarray(p_hpa, dtype=np.float64), np.asarray(p_hpa, dtype=np.float64), z_eff)
+        z_eff = np.where(np.isfinite(z_eff), z_eff, filled)
+    valid = np.isfinite(z_eff) & np.isfinite(u_ms) & np.isfinite(v_ms)
     if np.sum(valid) < 2:
         return None
-    z = z_m[valid]
+    z = z_eff[valid]
     u = u_ms[valid]
     v = v_ms[valid]
     order = np.argsort(z)
@@ -335,19 +349,17 @@ def compute_sounding_skill(
         except ValueError:
             persistence_ss = None
 
-    obs_valid_dt = _parse_iso_dt(obs.valid_time)
-    fcst_valid_dt = _parse_iso_dt(fcst.valid_time)
+    obs_valid_dt = _to_utc_naive(_parse_iso_dt(obs.valid_time))
+    fcst_valid_dt = _to_utc_naive(_parse_iso_dt(fcst.valid_time))
     valid_dt = fcst_valid_dt or obs_valid_dt
-    init_dt = _parse_iso_dt(fcst.init_time)
+    init_dt = _to_utc_naive(_parse_iso_dt(fcst.init_time))
     lead_hours: float | None = None
     if valid_dt is not None and init_dt is not None:
         lead_hours = round((valid_dt - init_dt).total_seconds() / 3600.0, 1)
 
     time_mismatch_hours: float | None = None
     if obs_valid_dt is not None and fcst_valid_dt is not None:
-        o_dt = obs_valid_dt.replace(tzinfo=None)
-        f_dt = fcst_valid_dt.replace(tzinfo=None)
-        time_mismatch_hours = round((f_dt - o_dt).total_seconds() / 3600.0, 2)
+        time_mismatch_hours = round((fcst_valid_dt - obs_valid_dt).total_seconds() / 3600.0, 2)
 
     is_analysis = lead_hours is not None and abs(lead_hours) < 1.0
     warnings: list[str] = []
@@ -371,11 +383,13 @@ def compute_sounding_skill(
         np.asarray(obs.z_m, dtype=np.float64),
         np.asarray(obs.u_ms, dtype=np.float64) if obs.u_ms is not None else None,
         np.asarray(obs.v_ms, dtype=np.float64) if obs.v_ms is not None else None,
+        p_hpa=np.asarray(obs.p_hpa, dtype=np.float64),
     )
     fcst_shear = _bulk_shear_0_6km_ms(
         np.asarray(fcst.z_m, dtype=np.float64),
         np.asarray(fcst.u_ms, dtype=np.float64) if fcst.u_ms is not None else None,
         np.asarray(fcst.v_ms, dtype=np.float64) if fcst.v_ms is not None else None,
+        p_hpa=np.asarray(fcst.p_hpa, dtype=np.float64),
     )
 
     def _safe_round(val: float | None, digits: int = 2) -> float | None:

@@ -6,7 +6,6 @@ import logging
 import os
 import sys
 
-import requests
 import webview
 from nicegui import app, ui
 
@@ -21,12 +20,7 @@ template_path = os.path.join(BASE_DIR, "templates", "CoordsMAP.html")
 plot_template_path = os.path.join(BASE_DIR, "templates", "PlotMAP.html")
 CoordsHTML = open(template_path, encoding="utf-8").read()
 
-try:
-    _resp = requests.get("https://nomads.ncep.noaa.gov/gribfilter.php?ds=gfs_0p25", timeout=10)
-    nomads_content = _resp.content
-except Exception as exc:
-    logging.warning("Could not prefetch NOMADS GFS page: %s", exc)
-    nomads_content = b""
+nomads_content: bytes | None = None
 
 # Shared backend managers
 dataset_mgr = DatasetManager()
@@ -37,9 +31,12 @@ preset_store = PresetStore()
 def configure_plot_playback() -> None:
     """Apply the persisted playback settings to the shared frame pipeline."""
     limit = disk_limit_gb(preset_store.get_setting("playback_disk_gb", DEFAULT_DISK_GB))
+    disk_enabled = bool(preset_store.get_setting("playback_disk_enabled", True))
+    prewarm_enabled = bool(preset_store.get_setting("playback_prewarm_enabled", True))
     dataset_mgr.configure_playback(
         str(preset_store.get_setting("playback_profile", "balanced")),
-        limit if preset_store.get_setting("playback_disk_enabled", True) else 0,
+        limit if disk_enabled else 0,
+        prewarm_enabled=prewarm_enabled,
     )
 
 
